@@ -232,6 +232,44 @@ The core functions can be used directly within Rust projects. For example, use `
 
 Install the Python package and use the exposed functions to compute vector similarity or perform bootstrapped analysis, as demonstrated in the example above.
 
+### Reproducible random sampling
+
+Pass an optional `seed` (an unsigned 64-bit integer, including zero) to either
+Python JSON function to reproduce the complete calculation:
+
+```python
+params = {
+    "x": x.tolist(),
+    "y": y.tolist(),
+    "sample_size": 1000,
+    "number_of_bootstraps": 200,
+    "similarity_measure": "all",
+    "seed": 42,
+}
+result = json.loads(fvs.py_compute_bootstrapped_similarity_stats(json.dumps(params)))
+```
+
+The seed controls paired bootstrap resampling, distance-correlation subsampling,
+and the Jensen-Shannon shuffled baseline. Each replicate and measure has an
+independent random stream. Selecting one measure produces the same score and
+bootstrap summary as selecting `"all"` with that seed. Results are independent of
+Rayon worker count and concurrent Python calls for the same library build.
+Identical streams across dependency upgrades or different floating-point platforms
+are not guaranteed. Omit `seed` (or set it to `null`) for fresh random sampling.
+
+Rust callers can use `compute_vector_similarity_stats_seeded` and
+`compute_bootstrapped_similarity_stats_seeded`, which take the same arguments as
+the original functions followed by a `u64` seed. `SimilarityMeasure` and
+`score_similarity` provide typed selection without a JSON round trip; the two
+randomized scalar measures also expose `_with_rng` variants for caller-owned RNGs.
+The original Rust signatures and JSON result shapes remain available.
+
+Bootstrap computation keeps numerical scores until the final summary rather than
+allocating a JSON object per replicate. The Python wrappers release the GIL while
+Rust computes, allowing other Python threads to progress. Python selectors must
+name a supported measure or `"all"`; unknown names and non-string selectors raise
+`ValueError`. An absent or `null` selector continues to mean all measures.
+
 ### Non-finite and undefined values
 
 Input vectors must have equal lengths; the Rust APIs assert this precondition, and

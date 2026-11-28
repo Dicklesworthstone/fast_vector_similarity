@@ -1,12 +1,12 @@
 mod distance;
 mod hoeffding;
+mod stats;
 
-use ndarray_rand::RandomExt;
-use ndarray_rand::rand_distr::Uniform;
+pub use stats::{score_similarity, ParseSimilarityMeasureError, SimilarityMeasure};
+
 use ndarray::prelude::*;
 use ndarray::Array1;
 use rayon::prelude::*;
-use serde_json::json;
 use rand::prelude::SliceRandom;
 use rand::seq::IteratorRandom;
 use pyo3::exceptions::PyValueError;
@@ -224,6 +224,16 @@ pub fn kendall_tau(x: &[f64], y: &[f64]) -> f64 {
 
 /// Returns NaN for empty inputs or any NaN or infinite observation.
 pub fn jensen_shannon_dependency_measure(x: &Array1<f64>, y: &Array1<f64>) -> f64 {
+    jensen_shannon_dependency_measure_with_rng(x, y, &mut rand::thread_rng())
+}
+
+/// Computes the dependency measure using the supplied RNG for its shuffled
+/// independence baseline. Input validation and binning match the unseeded API.
+pub fn jensen_shannon_dependency_measure_with_rng<R: rand::Rng + ?Sized>(
+    x: &Array1<f64>,
+    y: &Array1<f64>,
+    rng: &mut R,
+) -> f64 {
     assert_eq!(x.len(), y.len());
     if x.is_empty() || has_non_finite(x.iter().chain(y.iter())) {
         return f64::NAN;
@@ -285,8 +295,7 @@ pub fn jensen_shannon_dependency_measure(x: &Array1<f64>, y: &Array1<f64>) -> f6
 
     // Shuffling bin labels is equivalent to shuffling y, and reuses the same
     // discretization without repeating range scans or floating-point binning.
-    let mut rng = rand::thread_rng();
-    y_bins.shuffle(&mut rng);
+    y_bins.shuffle(rng);
 
     let jsd_independent = compute_jsd(&y_bins);
 
@@ -298,13 +307,22 @@ pub fn jensen_shannon_dependency_measure(x: &Array1<f64>, y: &Array1<f64>) -> f6
 /// the randomly selected subset. Uses O(m) working storage for at most 1000
 /// sampled observations while preserving the biased centered-distance estimate.
 pub fn approximate_distance_correlation(x: &Array1<f64>, y: &Array1<f64>) -> f64 {
+    approximate_distance_correlation_with_rng(x, y, &mut rand::thread_rng())
+}
+
+/// Computes distance correlation using the supplied RNG to choose paired
+/// observations when the inputs exceed the 1000-observation sampling cap.
+pub fn approximate_distance_correlation_with_rng<R: rand::Rng + ?Sized>(
+    x: &Array1<f64>,
+    y: &Array1<f64>,
+    rng: &mut R,
+) -> f64 {
     assert_eq!(x.len(), y.len());
     if x.is_empty() || y.is_empty() || has_non_finite(x.iter().chain(y.iter())) {
         return f64::NAN;
     }
     let subset_size = 1000.min(x.len());
-    let mut rng = rand::thread_rng();
-    let subset_indices: Vec<usize> = (0..x.len()).choose_multiple(&mut rng, subset_size);
+    let subset_indices: Vec<usize> = (0..x.len()).choose_multiple(rng, subset_size);
     let mut x_subset = x.select(Axis(0), &subset_indices);
     let mut y_subset = y.select(Axis(0), &subset_indices);
     // Distance correlation is invariant under independent translation and
@@ -436,53 +454,25 @@ pub fn normalized_mutual_information(x: &Array1<f64>, y: &Array1<f64>) -> f64 {
 
 /// Computes the requested measures, representing undefined results as JSON null.
 /// Empty inputs or any non-finite observation make every requested measure null.
+/// Use the seeded variant when repeated calls must use identical random samples.
 pub fn compute_vector_similarity_stats(
     vector_1: &Array1<f64>,
     vector_2: &Array1<f64>,
     similarity_measure: Option<&str>,
 ) -> serde_json::Value {
-    assert_eq!(vector_1.len(), vector_2.len());
-    let input_vector_dimensions = vector_1.len();
-    let invalid_input =
-        vector_1.is_empty() || has_non_finite(vector_1.iter().chain(vector_2.iter()));
-
-    let similarity_measure = similarity_measure.unwrap_or("all");
-    let mut computations: Vec<(Box<dyn Fn() -> f64 + Send + Sync>, &str)> = Vec::new();
-    if similarity_measure == "spearman_rho" || similarity_measure == "all" {
-        computations.push((Box::new(|| spearman_rho(&logical_values(vector_1), &logical_values(vector_2))), "spearman_rho"));
-    }
-    if similarity_measure == "kendall_tau" || similarity_measure == "all" {
-        computations.push((Box::new(|| kendall_tau(&logical_values(vector_1), &logical_values(vector_2))), "kendall_tau"));
-    }
-    if similarity_measure == "approximate_distance_correlation" || similarity_measure == "all" {
-        computations.push((Box::new(|| approximate_distance_correlation(&vector_1, &vector_2)), "approximate_distance_correlation"));
-    }
-    if similarity_measure == "jensen_shannon_dependency_measure" || similarity_measure == "all" {
-        computations.push((Box::new(|| jensen_shannon_dependency_measure(&vector_1, &vector_2)), "jensen_shannon_dependency_measure"));
-    }
-    if similarity_measure == "normalized_mutual_information" || similarity_measure == "all" {
-        computations.push((Box::new(|| normalized_mutual_information(&vector_1, &vector_2)), "normalized_mutual_information"));
-    }
-    if similarity_measure == "hoeffding_d" || similarity_measure == "all" {
-        computations.push((Box::new(|| exact_hoeffdings_d_func(&vector_1, &vector_2)), "hoeffding_d"));
-    }
-    let mut similarity_stats = json!({
-        "input_vector_dimensions": input_vector_dimensions,
-    });
-    // Collect the results into a temporary vector
-    let results: Vec<(&str, f64)> = computations
-        .into_par_iter()
-        .map(|(func, key)| (key, if invalid_input { f64::NAN } else { func() }))
-        .collect();
-    // Update the similarity_stats JSON object
-    for (key, value) in results {
-        similarity_stats[key] = json!(value);
-    }
-    similarity_stats
+    stats::vector_stats(vector_1, vector_2, similarity_measure, None)
 }
 
-fn generate_bootstrap_sample_func(original_length_of_input: usize, sample_size: usize) -> Array1<usize> {
-    Array1::random(sample_size, Uniform::new(0, original_length_of_input))
+/// Reproducible statistics with independent random streams for each measure.
+/// For a fixed library version, results do not depend on Rayon thread count or
+/// whether a measure is selected individually or as part of `all`.
+pub fn compute_vector_similarity_stats_seeded(
+    vector_1: &Array1<f64>,
+    vector_2: &Array1<f64>,
+    similarity_measure: Option<&str>,
+    seed: u64,
+) -> serde_json::Value {
+    stats::vector_stats(vector_1, vector_2, similarity_measure, Some(seed))
 }
 
 fn compute_average_and_stdev_of_25th_to_75th_percentile_func(input_vector: &Array1<f64>) -> (f64, f64) {
@@ -515,54 +505,54 @@ pub fn compute_bootstrapped_similarity_stats(
     number_of_bootstraps: usize,
     similarity_measure: Option<&str>,
 ) -> serde_json::Value {
-    let original_length_of_input = x.len();
-    assert_eq!(original_length_of_input, y.len());
-    let invalid_input = x.is_empty()
-        || sample_size == 0
-        || has_non_finite(x.iter().chain(y.iter()));
-    let apply_bootstrap_similarity_stats_func = |_| {
-        let bootstrap_sample_indices = generate_bootstrap_sample_func(original_length_of_input, sample_size);
-        let x_bootstrap_sample: Array1<f64> = bootstrap_sample_indices.iter().map(|&idx| x[idx]).collect();
-        let y_bootstrap_sample: Array1<f64> = bootstrap_sample_indices.iter().map(|&idx| y[idx]).collect();
-        compute_vector_similarity_stats(&x_bootstrap_sample, &y_bootstrap_sample, similarity_measure)
-    };
-    let list_of_similarity_stats: Vec<serde_json::Value> = if invalid_input {
-        Vec::new()
-    } else {
-        (0..number_of_bootstraps)
-            .into_par_iter()
-            .map(apply_bootstrap_similarity_stats_func)
-            .collect()
-    };
-    let similarity_measures = vec![
-        "spearman_rho",
-        "kendall_tau",
-        "approximate_distance_correlation",
-        "jensen_shannon_dependency_measure",
-        "hoeffding_d",
-        "normalized_mutual_information",
-    ];
-    let mut bootstrapped_similarity_stats = json!({
-        "number_of_bootstraps": number_of_bootstraps,
-        "sample_size": sample_size,
-    });
-    for key in similarity_measures {
-        if similarity_measure.is_none() || similarity_measure == Some(key) || similarity_measure == Some("all") {
-            let values: Vec<f64> = list_of_similarity_stats
-                .iter()
-                .map(|item| item[key].as_f64().unwrap_or(f64::NAN))
-                .collect();
-            let (robust_average, stdev) = compute_average_and_stdev_of_25th_to_75th_percentile_func(&Array1::from(values));
-            bootstrapped_similarity_stats[key] = json!(robust_average);
-            bootstrapped_similarity_stats[format!("stdev_{}", key)] = json!(stdev);
-        }
-    }
-    bootstrapped_similarity_stats
+    stats::bootstrap_stats(x, y, sample_size, number_of_bootstraps, similarity_measure, None)
+}
+
+/// Reproducible paired bootstrap, including every metric's internal randomness.
+/// Each replicate has independent sampling and metric streams, so scheduling and
+/// selecting additional measures do not change a requested measure's result.
+pub fn compute_bootstrapped_similarity_stats_seeded(
+    x: &Array1<f64>,
+    y: &Array1<f64>,
+    sample_size: usize,
+    number_of_bootstraps: usize,
+    similarity_measure: Option<&str>,
+    seed: u64,
+) -> serde_json::Value {
+    stats::bootstrap_stats(
+        x, y, sample_size, number_of_bootstraps, similarity_measure, Some(seed),
+    )
 }
 
 fn parse_json_params(json_params: &str) -> PyResult<Value> {
-    serde_json::from_str(json_params)
-        .map_err(|error| PyValueError::new_err(format!("Invalid JSON parameters: {error}")))
+    let params: Value = serde_json::from_str(json_params)
+        .map_err(|error| PyValueError::new_err(format!("Invalid JSON parameters: {error}")))?;
+    if !params.is_object() {
+        return Err(PyValueError::new_err("JSON parameters must be an object"));
+    }
+    Ok(params)
+}
+
+fn parse_similarity_measure(params: &Value) -> PyResult<Option<&str>> {
+    match params.get("similarity_measure") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) if name == "all" => Ok(Some(name)),
+        Some(Value::String(name)) => name.parse::<SimilarityMeasure>()
+            .map(|_| Some(name.as_str()))
+            .map_err(|error| PyValueError::new_err(error.to_string())),
+        Some(_) => Err(PyValueError::new_err(
+            "similarity_measure must be a supported measure name or 'all'",
+        )),
+    }
+}
+
+fn parse_seed(params: &Value) -> PyResult<Option<u64>> {
+    match params.get("seed") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+            PyValueError::new_err("seed must be an unsigned 64-bit integer")
+        }),
+    }
 }
 
 fn parse_vector(params: &Value, name: &str) -> PyResult<Array1<f64>> {
@@ -599,35 +589,35 @@ fn check_vector_lengths(x: &Array1<f64>, y: &Array1<f64>) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn py_compute_vector_similarity_stats(_py: Python, json_params: &str) -> PyResult<String> {
+fn py_compute_vector_similarity_stats(py: Python, json_params: &str) -> PyResult<String> {
     let params = parse_json_params(json_params)?;
     let vector_1 = parse_vector(&params, "vector_1")?;
     let vector_2 = parse_vector(&params, "vector_2")?;
     check_vector_lengths(&vector_1, &vector_2)?;
-    let similarity_measure = params.get("similarity_measure").and_then(|v| v.as_str());
+    let similarity_measure = parse_similarity_measure(&params)?;
+    let seed = parse_seed(&params)?;
 
-    let result = compute_vector_similarity_stats(&vector_1, &vector_2, similarity_measure);
-    Ok(result.to_string())
+    Ok(py.allow_threads(|| {
+        stats::vector_stats(&vector_1, &vector_2, similarity_measure, seed).to_string()
+    }))
 }
 
 #[pyfunction]
-fn py_compute_bootstrapped_similarity_stats(_py: Python, json_params: &str) -> PyResult<String> {
+fn py_compute_bootstrapped_similarity_stats(py: Python, json_params: &str) -> PyResult<String> {
     let params = parse_json_params(json_params)?;
     let x = parse_vector(&params, "x")?;
     let y = parse_vector(&params, "y")?;
     check_vector_lengths(&x, &y)?;
     let sample_size = parse_positive_size(&params, "sample_size")?;
     let number_of_bootstraps = parse_positive_size(&params, "number_of_bootstraps")?;
-    let similarity_measure = params.get("similarity_measure").and_then(|v| v.as_str());
+    let similarity_measure = parse_similarity_measure(&params)?;
+    let seed = parse_seed(&params)?;
 
-    let result = compute_bootstrapped_similarity_stats(
-        &x,
-        &y,
-        sample_size,
-        number_of_bootstraps,
-        similarity_measure,
-    );
-    Ok(result.to_string())
+    Ok(py.allow_threads(|| {
+        stats::bootstrap_stats(
+            &x, &y, sample_size, number_of_bootstraps, similarity_measure, seed,
+        ).to_string()
+    }))
 }
 
 #[pymodule]
