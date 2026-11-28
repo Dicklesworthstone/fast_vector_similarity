@@ -16,6 +16,7 @@ The library implements a range of classical and modern similarity measures, incl
 4. **Jensen-Shannon Dependency Measure (`jensen_shannon_dependency_measure`)** (revised for improved utility in dependency measurement)
 5. **Hoeffding's D Measure (`hoeffding_d`)**
 6. **Normalized Mutual Information (`normalized_mutual_information`)** (newly introduced for analyzing variable dependence)
+7. **Cosine Similarity (`cosine_similarity`)** (scale-safe directional similarity for embeddings)
 
 ### Bootstrapping Technique
 
@@ -41,12 +42,13 @@ The library now includes a benchmarking suite that verifies the correctness of t
 
 ## Python Bindings
 
-Seamless integration with Python is possible via bindings that expose core functionality. The library provides two key functions for Python users:
+Seamless integration with Python is possible via bindings that expose core functionality. The library provides three functions for Python users:
 
 - `py_compute_vector_similarity_stats`: For computing various vector similarity measures.
 - `py_compute_bootstrapped_similarity_stats`: For bootstrapping-based similarity calculations.
+- `py_compute_batch_similarity_stats`: For parallel query-to-corpus scoring or top-k search in one call.
 
-Both functions return results in JSON format, making them easy to work with in Python environments.
+All three functions return results in JSON format, making them easy to work with in Python environments.
 
 ## Installation
 
@@ -232,10 +234,94 @@ The core functions can be used directly within Rust projects. For example, use `
 
 Install the Python package and use the exposed functions to compute vector similarity or perform bootstrapped analysis, as demonstrated in the example above.
 
+### Batch scoring and top-k embedding search
+
+Use one call to compare a query with a matrix of candidate rows. Cosine similarity
+is the default for this API. It measures direction: aligned vectors score `1`,
+orthogonal vectors score `0`, and opposite vectors score `-1`. The existing
+statistical dependence measures remain available by name; their interpretation
+differs from cosine, and all search rankings place larger scores first.
+
+```python
+import json
+import fast_vector_similarity as fvs
+
+params = {
+    "query": [1.0, 0.0, 0.0],
+    "candidates": [
+        [2.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+    ],
+    "similarity_measure": "cosine_similarity",
+    "top_k": 2,
+    "seed": 42,
+}
+result = json.loads(fvs.py_compute_batch_similarity_stats(json.dumps(params)))
+# result["matches"] == [{"index": 0, "score": 1.0}, {"index": 2, "score": 1.0}]
+
+params.pop("top_k")
+scores = json.loads(fvs.py_compute_batch_similarity_stats(json.dumps(params)))["scores"]
+# [1.0, 0.0, 1.0, -1.0, None]
+```
+
+Without `top_k`, `scores` preserves the candidate row order and represents an
+undefined score as `null`. With `top_k`, `matches` contains at most that many
+finite scores in descending order; exact score ties use the lower original row
+index first. Undefined rows are excluded from ranking. Zero `top_k` and an empty
+corpus return no matches. The response includes `input_vector_dimensions`,
+`number_of_candidates`, and `similarity_measure`, plus the requested `top_k` for
+ranked results. A missing or `null` measure defaults to cosine; `"all"` is not a
+single ranking measure and is rejected by this API.
+
+Every row must have the same dimension as the query, and all supplied coordinates
+must be finite JSON numbers. All rows are validated even with `top_k: 0`. A zero
+or empty query has undefined cosine scores. Cosine independently scales vectors
+before multiplying and uses compensated sums, avoiding overflow for finite large
+values and preserving vectors made entirely of subnormal values. Cosine is also
+available through the existing pairwise and bootstrap functions.
+
+The batch implementation parallelizes rows. Its cosine path prepares the query
+once and reads candidate rows directly. Top-k scans the full corpus but keeps
+bounded heaps instead of building and sorting all scores: result storage is
+`O(workers * min(k, rows))`, plus the input matrix and metric working storage.
+It is an exact scan under the selected metric; distance correlation retains its
+1000-observation approximation and JSD retains its shuffled baseline.
+
+For randomized metrics, `seed` fixes independent streams by original candidate
+index. Batch scores and top-k scores agree for the same corpus, measure, and seed,
+regardless of worker count. Reordering rows assigns different streams; a batch
+row's stream is distinct from a standalone pairwise call with the same root seed.
+For the README's DataFrame workflow, pass `embeddings_df.to_numpy().tolist()` as
+`candidates` once and map each returned `index` back to `embeddings_df.index`.
+
+Rust callers can avoid JSON entirely:
+
+```rust
+use fast_vector_similarity::{
+    batch_similarity, cosine_similarity, top_k_similarity, SimilarityMeasure,
+};
+use ndarray::array;
+
+let query = array![1.0, 0.0];
+let candidates = array![[2.0, 0.0], [0.0, 1.0], [-1.0, 0.0]];
+let scores = batch_similarity(&query, &candidates, SimilarityMeasure::CosineSimilarity, None);
+let matches = top_k_similarity(&query, &candidates, 2, SimilarityMeasure::CosineSimilarity, None);
+assert_eq!(scores, vec![1.0, 0.0, -1.0]);
+assert_eq!(matches[0].index, 0);
+assert_eq!(cosine_similarity(&[1.0, 0.0], &[-2.0, 0.0]), -1.0);
+```
+
+Rust shape mismatches assert, as in the existing scalar APIs. Non-finite rows
+produce `NaN` in batch scores and are excluded from top-k. Reversed, strided, and
+column-major `ndarray` layouts preserve logical coordinates and row indices.
+
 ### Reproducible random sampling
 
-Pass an optional `seed` (an unsigned 64-bit integer, including zero) to either
-Python JSON function to reproduce the complete calculation:
+Pass an optional `seed` (an unsigned 64-bit integer, including zero) to the pairwise or
+bootstrap Python JSON function to reproduce the complete calculation:
 
 ```python
 params = {
@@ -262,13 +348,15 @@ Rust callers can use `compute_vector_similarity_stats_seeded` and
 the original functions followed by a `u64` seed. `SimilarityMeasure` and
 `score_similarity` provide typed selection without a JSON round trip; the two
 randomized scalar measures also expose `_with_rng` variants for caller-owned RNGs.
-The original Rust signatures and JSON result shapes remain available.
+The original Rust signatures and result keys remain available. Selecting `"all"`
+now also includes `cosine_similarity` (and its bootstrap standard deviation).
 
 Bootstrap computation keeps numerical scores until the final summary rather than
 allocating a JSON object per replicate. The Python wrappers release the GIL while
-Rust computes, allowing other Python threads to progress. Python selectors must
-name a supported measure or `"all"`; unknown names and non-string selectors raise
-`ValueError`. An absent or `null` selector continues to mean all measures.
+Rust computes, allowing other Python threads to progress. Pairwise and bootstrap
+selectors must name a supported measure or `"all"`; unknown names and non-string
+selectors raise `ValueError`. For those functions, an absent or `null` selector
+continues to mean all measures; the batch function defaults to cosine.
 
 ### Non-finite and undefined values
 
@@ -290,7 +378,8 @@ Finite inputs can still yield an undefined statistic. Spearman's rho and Kendall
 tau-b are undefined when either vector is constant or there are fewer than two
 observations. Hoeffding's D requires at least five observations, including within
 each bootstrap sample. NMI is undefined when both vectors are constant because
-their total marginal entropy is zero. These results are `NaN` directly and `null`
+their total marginal entropy is zero. Cosine is undefined when either vector has
+zero norm or no coordinates. These results are `NaN` directly and `null`
 through the JSON APIs, including bootstrapping. Sampling with replacement can create a
 constant replicate even from nonconstant source vectors.
 

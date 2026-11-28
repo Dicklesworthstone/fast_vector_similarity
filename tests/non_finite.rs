@@ -6,13 +6,14 @@ use fast_vector_similarity::{
 use ndarray::Array1;
 use serde_json::Value;
 
-const MEASURES: [&str; 6] = [
+const MEASURES: [&str; 7] = [
     "spearman_rho",
     "kendall_tau",
     "approximate_distance_correlation",
     "jensen_shannon_dependency_measure",
     "hoeffding_d",
     "normalized_mutual_information",
+    "cosine_similarity",
 ];
 
 fn scalar_results(x: &Array1<f64>, y: &Array1<f64>) -> [(&'static str, f64); 6] {
@@ -154,7 +155,7 @@ fn json_stats_preserve_requested_keys_and_metadata_for_invalid_input() {
             for selection in [None, Some("all")] {
                 let result = compute_vector_similarity_stats(x, y, selection);
                 assert_eq!(result["input_vector_dimensions"], finite.len());
-                assert_eq!(result.as_object().unwrap().len(), 7);
+                assert_eq!(result.as_object().unwrap().len(), MEASURES.len() + 1);
                 for measure in MEASURES {
                     assert_null_measure(&result, measure);
                 }

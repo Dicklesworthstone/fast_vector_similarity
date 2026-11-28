@@ -55,7 +55,7 @@ class NumericalStabilityTests(unittest.TestCase):
             fvs.py_compute_vector_similarity_stats(json.dumps(params, allow_nan=False))
         )
         self.assertEqual(result["input_vector_dimensions"], len(x))
-        self.assertEqual(len(result), 7 if selection in (None, "all") else 2)
+        self.assertEqual(len(result), 8 if selection in (None, "all") else 2)
         if selection in (None, "all"):
             # The shuffled JSD baseline is random; only its finite range is a
             # deterministic expectation for these nonempty finite inputs.
@@ -185,7 +185,7 @@ class NumericalStabilityTests(unittest.TestCase):
                     )
                     self.assertEqual(result["sample_size"], 8)
                     self.assertEqual(result["number_of_bootstraps"], 8)
-                    self.assertEqual(len(result), 14 if selection == "all" else 4)
+                    self.assertEqual(len(result), 16 if selection == "all" else 4)
                     for measure in (NMI, DISTANCE, JSD):
                         if selection not in ("all", measure):
                             self.assertNotIn(measure, result)

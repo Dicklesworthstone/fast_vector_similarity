@@ -56,6 +56,7 @@ class ReproducibilityTests(unittest.TestCase):
                 "jensen_shannon_dependency_measure",
                 "hoeffding_d",
                 "normalized_mutual_information",
+                "cosine_similarity",
             ]:
                 with self.subTest(function=function.__name__, measure=name):
                     selected = json.loads(function(json.dumps(dict(params, similarity_measure=name))))

@@ -1,7 +1,11 @@
+mod cosine;
 mod distance;
 mod hoeffding;
+mod search;
 mod stats;
 
+pub use cosine::cosine_similarity;
+pub use search::{batch_similarity, top_k_similarity, SimilarityMatch};
 pub use stats::{score_similarity, ParseSimilarityMeasureError, SimilarityMeasure};
 
 use ndarray::prelude::*;
@@ -588,6 +592,51 @@ fn check_vector_lengths(x: &Array1<f64>, y: &Array1<f64>) -> PyResult<()> {
     Ok(())
 }
 
+fn parse_candidates(params: &Value, dimensions: usize) -> PyResult<Array2<f64>> {
+    let rows = params["candidates"].as_array().ok_or_else(|| {
+        PyValueError::new_err("candidates must be an array of finite-number arrays")
+    })?;
+    let capacity = rows.len().checked_mul(dimensions).ok_or_else(|| {
+        PyValueError::new_err("candidate matrix exceeds addressable memory")
+    })?;
+    // Validate every row shape before reserving the dense matrix. A malformed
+    // matrix with many short rows must not allocate rows * query dimensions.
+    for (row_index, row) in rows.iter().enumerate() {
+        let row = row.as_array().ok_or_else(|| {
+            PyValueError::new_err(format!("candidates[{row_index}] must be an array"))
+        })?;
+        if row.len() != dimensions {
+            return Err(PyValueError::new_err(format!(
+                "candidates[{row_index}] has {} dimensions; query has {dimensions}",
+                row.len(),
+            )));
+        }
+    }
+    let mut values = Vec::with_capacity(capacity);
+    for (row_index, row) in rows.iter().enumerate() {
+        let row = row.as_array().expect("candidate row shape was validated");
+        for (column, value) in row.iter().enumerate() {
+            values.push(value.as_f64().filter(|value| value.is_finite()).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "candidates[{row_index}][{column}] must be a finite number",
+                ))
+            })?);
+        }
+    }
+    Array2::from_shape_vec((rows.len(), dimensions), values)
+        .map_err(|error| PyValueError::new_err(format!("Invalid candidate matrix: {error}")))
+}
+
+fn parse_top_k(params: &Value) -> PyResult<Option<usize>> {
+    match params.get("top_k") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(|| PyValueError::new_err("top_k must be a non-negative integer")),
+    }
+}
+
 #[pyfunction]
 fn py_compute_vector_similarity_stats(py: Python, json_params: &str) -> PyResult<String> {
     let params = parse_json_params(json_params)?;
@@ -620,10 +669,49 @@ fn py_compute_bootstrapped_similarity_stats(py: Python, json_params: &str) -> Py
     }))
 }
 
+/// Score a query against candidate rows in one Python/Rust call. An optional
+/// top_k selects bounded-storage ranking instead of returning every score.
+#[pyfunction]
+fn py_compute_batch_similarity_stats(py: Python, json_params: &str) -> PyResult<String> {
+    let params = parse_json_params(json_params)?;
+    let query = parse_vector(&params, "query")?;
+    let candidates = parse_candidates(&params, query.len())?;
+    let measure = match params.get("similarity_measure") {
+        None | Some(Value::Null) => SimilarityMeasure::CosineSimilarity,
+        Some(Value::String(name)) => name.parse::<SimilarityMeasure>()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?,
+        Some(_) => return Err(PyValueError::new_err(
+            "similarity_measure must name one supported measure",
+        )),
+    };
+    let seed = parse_seed(&params)?;
+    let top_k = parse_top_k(&params)?;
+
+    Ok(py.allow_threads(|| {
+        let mut result = serde_json::json!({
+            "input_vector_dimensions": query.len(),
+            "number_of_candidates": candidates.nrows(),
+            "similarity_measure": measure.as_str(),
+        });
+        if let Some(k) = top_k {
+            let matches: Vec<_> = top_k_similarity(&query, &candidates, k, measure, seed)
+                .into_iter()
+                .map(|entry| serde_json::json!({ "index": entry.index, "score": entry.score }))
+                .collect();
+            result["top_k"] = serde_json::json!(k);
+            result["matches"] = serde_json::json!(matches);
+        } else {
+            result["scores"] = serde_json::json!(batch_similarity(&query, &candidates, measure, seed));
+        }
+        result.to_string()
+    }))
+}
+
 #[pymodule]
 fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_compute_vector_similarity_stats, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_bootstrapped_similarity_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(py_compute_batch_similarity_stats, m)?)?;
     Ok(())
 }
 

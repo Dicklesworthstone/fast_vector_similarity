@@ -41,7 +41,7 @@ class RankStatisticsTests(unittest.TestCase):
                         params["similarity_measure"] = selection
                     result = json.loads(fvs.py_compute_vector_similarity_stats(json.dumps(params)))
                     self.assertEqual(result["input_vector_dimensions"], len(x))
-                    self.assertEqual(len(result), 2 if selection in RANK_MEASURES else 7)
+                    self.assertEqual(len(result), 2 if selection in RANK_MEASURES else 8)
                     for measure in RANK_MEASURES:
                         if selection in (None, "all", measure):
                             self.assert_rank_score(result[measure], expected[measure])

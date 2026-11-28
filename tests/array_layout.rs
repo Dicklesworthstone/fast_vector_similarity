@@ -5,13 +5,14 @@ use fast_vector_similarity::{
 };
 use ndarray::{s, Array1};
 
-const MEASURES: [&str; 6] = [
+const MEASURES: [&str; 7] = [
     "spearman_rho",
     "kendall_tau",
     "approximate_distance_correlation",
     "jensen_shannon_dependency_measure",
     "hoeffding_d",
     "normalized_mutual_information",
+    "cosine_similarity",
 ];
 
 fn reversed_storage(values: &[f64]) -> Array1<f64> {
@@ -84,7 +85,7 @@ fn all_array_metrics_and_dispatchers_use_logical_observation_order() {
         for selection in [None, Some("all")] {
             let actual = compute_vector_similarity_stats(&x, &y, selection);
             assert_eq!(actual["input_vector_dimensions"], x_values.len());
-            assert_eq!(actual.as_object().unwrap().len(), 7);
+            assert_eq!(actual.as_object().unwrap().len(), MEASURES.len() + 1);
             for measure in MEASURES {
                 assert_close(
                     actual[measure]
