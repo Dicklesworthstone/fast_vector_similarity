@@ -160,31 +160,60 @@ pub fn top_k_similarity(
     if !scorer.valid_query {
         return Vec::new();
     }
-    let workers = rayon::current_num_threads().min(rows);
-    let chunk = rows / workers;
-    let remainder = rows % workers;
-    let heap = (0..workers)
-        .into_par_iter()
-        .map(|worker| {
-            // Balanced contiguous partitions avoid creating a heap per row or
-            // a potentially unbounded number of Rayon split-task heaps.
-            let start = worker * chunk + worker.min(remainder);
-            let end = start + chunk + usize::from(worker < remainder);
-            let mut heap = BinaryHeap::with_capacity(k.min(end - start));
-            for index in start..end {
-                let score = scorer.score(index, candidates.row(index));
-                if score.is_finite() {
-                    retain_best(&mut heap, RankedMatch(SimilarityMatch { index, score }), k);
+    select_top_k(rows, k, true, |index| {
+        scorer.score(index, candidates.row(index))
+    })
+}
+
+/// Bounded selection shared by one-shot search and reusable indexes. Disabling
+/// row parallelism lets a multi-query caller parallelize queries without
+/// allocating nested sets of worker heaps.
+pub(crate) fn select_top_k(
+    rows: usize,
+    k: usize,
+    parallel: bool,
+    score: impl Fn(usize) -> f64 + Sync,
+) -> Vec<SimilarityMatch> {
+    let k = k.min(rows);
+    if k == 0 {
+        return Vec::new();
+    }
+    let scan = |start: usize, end: usize| {
+        let mut heap = BinaryHeap::with_capacity(k.min(end - start));
+        for index in start..end {
+            let score = score(index);
+            if score.is_finite() {
+                retain_best(&mut heap, RankedMatch(SimilarityMatch { index, score }), k);
+            }
+        }
+        heap
+    };
+    let workers = if parallel {
+        rayon::current_num_threads().min(rows)
+    } else {
+        1
+    };
+    let heap = if workers == 1 {
+        scan(0, rows)
+    } else {
+        let chunk = rows / workers;
+        let remainder = rows % workers;
+        (0..workers)
+            .into_par_iter()
+            .map(|worker| {
+                // Balanced contiguous partitions avoid creating a heap per row or
+                // a potentially unbounded number of Rayon split-task heaps.
+                let start = worker * chunk + worker.min(remainder);
+                let end = start + chunk + usize::from(worker < remainder);
+                scan(start, end)
+            })
+            .reduce(BinaryHeap::new, |mut left, right| {
+                for candidate in right {
+                    retain_best(&mut left, candidate, k);
                 }
-            }
-            heap
-        })
-        .reduce(BinaryHeap::new, |mut left, right| {
-            for candidate in right {
-                retain_best(&mut left, candidate, k);
-            }
-            left
-        });
+                left
+            })
+    };
     let mut matches: Vec<_> = heap.into_iter().map(|entry| entry.0).collect();
     matches.sort_unstable_by(|left, right| {
         right

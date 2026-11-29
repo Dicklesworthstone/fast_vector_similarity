@@ -1,0 +1,262 @@
+//! Native Python access to an owned, reusable cosine corpus.
+
+use crate::{CosineIndex, SimilarityMatch};
+use ndarray::{Array1, Array2};
+use pyo3::buffer::PyBuffer;
+use pyo3::exceptions::{PyAttributeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyBool;
+
+// PyBuffer::to_vec copies bytes without converting endianness. Check this
+// explicitly as well as PyO3's element-format check before interpreting them.
+fn native_format(format: &[u8]) -> bool {
+    match format.first() {
+        Some(b'>') | Some(b'!') => cfg!(target_endian = "big"),
+        Some(b'<') => cfg!(target_endian = "little"),
+        _ => true,
+    }
+}
+
+fn check_rank(shape: &[usize], rank: usize, name: &str) -> PyResult<()> {
+    if shape.len() != rank {
+        return Err(PyValueError::new_err(format!(
+            "{name} must have {rank} dimensions; got {}",
+            shape.len(),
+        )));
+    }
+    Ok(())
+}
+
+// Copy Python-owned memory while holding the GIL, then release the exporter.
+// Computation never reads borrowed Python storage while the GIL is released.
+// to_vec follows logical C order for Fortran, reversed, and strided buffers.
+fn float_buffer(
+    py: Python<'_>,
+    value: &PyAny,
+    rank: usize,
+    name: &str,
+) -> PyResult<Option<(Vec<usize>, Vec<f64>)>> {
+    if let Ok(buffer) = PyBuffer::<f64>::get(value) {
+        check_rank(buffer.shape(), rank, name)?;
+        if native_format(buffer.format().to_bytes()) {
+            return Ok(Some((buffer.shape().to_vec(), buffer.to_vec(py)?)));
+        }
+    }
+    if let Ok(buffer) = PyBuffer::<f32>::get(value) {
+        check_rank(buffer.shape(), rank, name)?;
+        if native_format(buffer.format().to_bytes()) {
+            let values = buffer.to_vec(py)?.into_iter().map(f64::from).collect();
+            return Ok(Some((buffer.shape().to_vec(), values)));
+        }
+    }
+    // This also handles nonnative-endian NumPy arrays through numeric scalar
+    // conversion, rather than ever interpreting their raw bytes as native data.
+    Ok(None)
+}
+
+// Array exporters can carry dimensions even when they contain no values. Keep
+// that schema for the scalar-conversion fallback too (for example >f8 arrays).
+fn array_shape(value: &PyAny, rank: usize, name: &str) -> PyResult<Option<Vec<usize>>> {
+    match value.getattr("shape") {
+        Ok(shape) => {
+            let shape: Vec<usize> = shape
+                .extract()
+                .map_err(|_| PyValueError::new_err(format!("{name} has an invalid array shape")))?;
+            check_rank(&shape, rank, name)?;
+            Ok(Some(shape))
+        }
+        Err(error) if error.is_instance_of::<PyAttributeError>(value.py()) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn finite_values(values: &[f64], name: &str) -> PyResult<()> {
+    if let Some(index) = values.iter().position(|value| !value.is_finite()) {
+        return Err(PyValueError::new_err(format!(
+            "{name} contains a non-finite number at flattened index {index}",
+        )));
+    }
+    Ok(())
+}
+
+fn vector(py: Python<'_>, value: &PyAny, name: &str) -> PyResult<Array1<f64>> {
+    if let Some((_, values)) = float_buffer(py, value, 1, name)? {
+        finite_values(&values, name)?;
+        return Ok(Array1::from(values));
+    }
+    let shape = array_shape(value, 1, name)?;
+    let items: Vec<&PyAny> = value.extract().map_err(|_| {
+        PyValueError::new_err(format!("{name} must be a sequence of finite numbers"))
+    })?;
+    let values: PyResult<Vec<f64>> = items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            if !item.is_instance_of::<PyBool>() {
+                if let Ok(number) = item.extract::<f64>() {
+                    if number.is_finite() {
+                        return Ok(number);
+                    }
+                }
+            }
+            Err(PyValueError::new_err(format!(
+                "{name}[{index}] must be a finite number",
+            )))
+        })
+        .collect();
+    let values = values?;
+    if let Some(shape) = shape {
+        check_dimensions(values.len(), shape[0], name)?;
+    }
+    Ok(Array1::from(values))
+}
+
+fn check_dimensions(actual: usize, expected: usize, name: &str) -> PyResult<()> {
+    if actual != expected {
+        return Err(PyValueError::new_err(format!(
+            "{name} has {actual} coordinates; expected {expected}",
+        )));
+    }
+    Ok(())
+}
+
+fn matrix(
+    py: Python<'_>,
+    value: &PyAny,
+    name: &str,
+    dimensions: Option<usize>,
+) -> PyResult<Array2<f64>> {
+    if let Some((shape, values)) = float_buffer(py, value, 2, name)? {
+        if let Some(expected) = dimensions {
+            check_dimensions(shape[1], expected, name)?;
+        }
+        finite_values(&values, name)?;
+        return Array2::from_shape_vec((shape[0], shape[1]), values)
+            .map_err(|error| PyValueError::new_err(format!("Invalid {name} matrix: {error}")));
+    }
+    let shape = array_shape(value, 2, name)?;
+    if let (Some(shape), Some(expected)) = (&shape, dimensions) {
+        check_dimensions(shape[1], expected, name)?;
+    }
+    let rows: Vec<&PyAny> = value.extract().map_err(|_| {
+        PyValueError::new_err(format!("{name} must be a sequence of finite-number rows"))
+    })?;
+    let row_count = rows.len();
+    if let Some(shape) = &shape {
+        check_dimensions(row_count, shape[0], name)?;
+    }
+    let mut dimensions = dimensions.or_else(|| shape.as_ref().map(|shape| shape[1]));
+    let mut values = Vec::new();
+    for (index, row) in rows.into_iter().enumerate() {
+        let row_name = format!("{name}[{index}]");
+        let row = vector(py, row, &row_name)?;
+        let expected = *dimensions.get_or_insert(row.len());
+        check_dimensions(row.len(), expected, &row_name)?;
+        values.extend(row);
+    }
+    Array2::from_shape_vec((row_count, dimensions.unwrap_or(0)), values)
+        .map_err(|error| PyValueError::new_err(format!("Invalid {name} matrix: {error}")))
+}
+
+fn optional_scores(scores: Vec<f64>) -> Vec<Option<f64>> {
+    scores
+        .into_iter()
+        .map(|score| score.is_finite().then_some(score))
+        .collect()
+}
+
+fn matches(matches: Vec<SimilarityMatch>) -> Vec<(usize, f64)> {
+    matches
+        .into_iter()
+        .map(|entry| (entry.index, entry.score))
+        .collect()
+}
+
+/// Immutable exact cosine search over a corpus copied and prepared once.
+///
+/// Accepts nested numeric sequences or float32/float64 array buffers, including
+/// NumPy arrays. All coordinates must be finite. Zero rows remain in the corpus
+/// but have undefined scores. The index owns its data; changing the source has
+/// no effect. An empty sequence needs dimensions=N to retain an N-dimensional
+/// schema; a two-dimensional empty array carries its own shape.
+#[pyclass(name = "CosineIndex", module = "fast_vector_similarity", frozen)]
+pub(crate) struct PyCosineIndex {
+    inner: CosineIndex,
+}
+
+#[pymethods]
+impl PyCosineIndex {
+    #[new]
+    #[pyo3(signature = (candidates, *, dimensions=None))]
+    fn new(py: Python<'_>, candidates: &PyAny, dimensions: Option<usize>) -> PyResult<Self> {
+        let candidates = matrix(py, candidates, "candidates", dimensions)?;
+        Ok(py.allow_threads(|| Self {
+            inner: CosineIndex::new(&candidates),
+        }))
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "CosineIndex(rows={}, dimensions={})",
+            self.inner.len(),
+            self.inner.dimensions(),
+        )
+    }
+
+    #[getter]
+    fn dimensions(&self) -> usize {
+        self.inner.dimensions()
+    }
+
+    /// Score every corpus row in its original order; undefined scores are None.
+    fn scores(&self, py: Python<'_>, query: &PyAny) -> PyResult<Vec<Option<f64>>> {
+        let query = vector(py, query, "query")?;
+        check_dimensions(query.len(), self.inner.dimensions(), "query")?;
+        Ok(py.allow_threads(|| optional_scores(self.inner.scores(&query))))
+    }
+
+    /// Return up to k (row_index, score) tuples, descending by score, then
+    /// ascending by original row index. Undefined scores are excluded.
+    #[pyo3(signature = (query, k=10))]
+    fn top_k(&self, py: Python<'_>, query: &PyAny, k: usize) -> PyResult<Vec<(usize, f64)>> {
+        let query = vector(py, query, "query")?;
+        check_dimensions(query.len(), self.inner.dimensions(), "query")?;
+        Ok(py.allow_threads(|| matches(self.inner.top_k(&query, k))))
+    }
+
+    /// Score multiple query rows in one call, preserving query and corpus order.
+    /// The full result contains len(queries) * len(self) scores.
+    fn scores_many(&self, py: Python<'_>, queries: &PyAny) -> PyResult<Vec<Vec<Option<f64>>>> {
+        let queries = matrix(py, queries, "queries", Some(self.inner.dimensions()))?;
+        Ok(py.allow_threads(|| {
+            self.inner
+                .scores_many(&queries)
+                .into_iter()
+                .map(optional_scores)
+                .collect()
+        }))
+    }
+
+    /// Return a top-k list for each query, preserving query order and avoiding
+    /// the full query-by-corpus score matrix. Safe for concurrent callers.
+    #[pyo3(signature = (queries, k=10))]
+    fn top_k_many(
+        &self,
+        py: Python<'_>,
+        queries: &PyAny,
+        k: usize,
+    ) -> PyResult<Vec<Vec<(usize, f64)>>> {
+        let queries = matrix(py, queries, "queries", Some(self.inner.dimensions()))?;
+        Ok(py.allow_threads(|| {
+            self.inner
+                .top_k_many(&queries, k)
+                .into_iter()
+                .map(matches)
+                .collect()
+        }))
+    }
+}

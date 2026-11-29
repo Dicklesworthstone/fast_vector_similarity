@@ -1,10 +1,13 @@
 mod cosine;
 mod distance;
 mod hoeffding;
+mod index;
+mod python_index;
 mod search;
 mod stats;
 
 pub use cosine::cosine_similarity;
+pub use index::CosineIndex;
 pub use search::{batch_similarity, top_k_similarity, SimilarityMatch};
 pub use stats::{score_similarity, ParseSimilarityMeasureError, SimilarityMeasure};
 
@@ -709,6 +712,7 @@ fn py_compute_batch_similarity_stats(py: Python, json_params: &str) -> PyResult<
 
 #[pymodule]
 fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
+    m.add_class::<python_index::PyCosineIndex>()?;
     m.add_function(wrap_pyfunction!(py_compute_vector_similarity_stats, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_bootstrapped_similarity_stats, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_batch_similarity_stats, m)?)?;

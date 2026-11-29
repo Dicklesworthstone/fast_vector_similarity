@@ -42,13 +42,16 @@ The library now includes a benchmarking suite that verifies the correctness of t
 
 ## Python Bindings
 
-Seamless integration with Python is possible via bindings that expose core functionality. The library provides three functions for Python users:
+The Python interface exposes three JSON functions and a reusable native search class:
 
 - `py_compute_vector_similarity_stats`: For computing various vector similarity measures.
 - `py_compute_bootstrapped_similarity_stats`: For bootstrapping-based similarity calculations.
 - `py_compute_batch_similarity_stats`: For parallel query-to-corpus scoring or top-k search in one call.
 
 All three functions return results in JSON format, making them easy to work with in Python environments.
+
+`CosineIndex` keeps a prepared corpus in Rust and returns native Python lists.
+Use it for repeated cosine searches without serializing the corpus for each query.
 
 ## Installation
 
@@ -317,6 +320,82 @@ assert_eq!(cosine_similarity(&[1.0, 0.0], &[-2.0, 0.0]), -1.0);
 Rust shape mismatches assert, as in the existing scalar APIs. Non-finite rows
 produce `NaN` in batch scores and are excluded from top-k. Reversed, strided, and
 column-major `ndarray` layouts preserve logical coordinates and row indices.
+
+### Reusable cosine index and native array inputs
+
+For repeated queries over the same embeddings, construct a `CosineIndex` once.
+It owns a snapshot of the corpus, prepares each candidate's scale and norm once,
+and reuses those values for every query. The Python class accepts nested numeric
+sequences and float32/float64 array buffers, including NumPy arrays. NumPy is
+optional. Results are native lists, without JSON encoding or decoding.
+
+```python
+import fast_vector_similarity as fvs
+
+index = fvs.CosineIndex([
+    [2.0, 0.0],
+    [0.0, 1.0],
+    [1.0, 0.0],
+    [-1.0, 0.0],
+    [0.0, 0.0],
+])
+
+assert len(index) == 5
+assert index.dimensions == 2
+assert index.top_k([1.0, 0.0], k=2) == [(0, 1.0), (2, 1.0)]
+assert index.scores([1.0, 0.0]) == [1.0, 0.0, 1.0, -1.0, None]
+
+# Query order is preserved; each result contains (original_row_index, score).
+matches = index.top_k_many([[1.0, 0.0], [-1.0, 0.0]], k=2)
+scores = index.scores_many([[1.0, 0.0], [-1.0, 0.0]])
+
+# For an empty list, retain the desired query dimension explicitly.
+empty_index = fvs.CosineIndex([], dimensions=768)
+```
+
+For a NumPy corpus, pass the array directly: `index = fvs.CosineIndex(embeddings)`.
+Native float32/float64 buffers are copied in logical row order; Fortran arrays,
+reversed axes, noncontiguous slices, and read-only arrays are supported. Float32
+values are promoted to float64. Nonnative-endian NumPy arrays use numeric
+conversion. An empty two-dimensional array retains its column count. An optional
+`dimensions` argument must agree with the corpus shape.
+
+All supplied Python coordinates must be finite. Wrong dimensions and invalid
+coordinates raise `ValueError`, including with `k=0`; every query row is validated.
+Zero vectors have undefined cosine scores: `scores` returns `None` at their
+original positions, and `top_k` excludes them. Ties prefer the smaller original
+row index. `k` defaults to 10, and values larger than the corpus return every
+finite match. An empty or zero query produces no ranked matches.
+
+Changing the original corpus after construction does not change the index.
+Python buffers are copied while holding the GIL, and numerical computation
+releases it. The immutable index can be queried concurrently. Multiple query
+rows are processed in parallel, with bounded top-k storage and no full score
+matrix. `scores_many` explicitly requests that full matrix and therefore uses
+`O(queries * rows)` output storage.
+
+The Rust API exposes the same reusable operations:
+
+```rust
+use fast_vector_similarity::CosineIndex;
+use ndarray::array;
+
+let corpus = array![[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]];
+let index = CosineIndex::new(&corpus);
+let matches = index.top_k(&array![1.0, 0.0], 2);
+assert_eq!(matches[0].index, 0);
+let results = index.top_k_many(&array![[1.0, 0.0], [-1.0, 0.0]], 2);
+assert_eq!(results[1][0].index, 2);
+```
+
+Rust callers receive `NaN` for undefined full scores; non-finite corpus rows
+retain their indices and are excluded from ranking. Dimension mismatches assert.
+Construction and queries support logical `ndarray` layouts. The cached
+coordinates and norms preserve the existing cosine arithmetic and rankings,
+including extreme finite values and subnormals. Index storage is
+`O(rows * dimensions)`, plus one norm per row. Each search still scans the
+complete corpus; this is an exact cosine index with no approximate-neighbor
+recall tradeoff. The existing batch JSON API remains available for every metric.
 
 ### Reproducible random sampling
 
