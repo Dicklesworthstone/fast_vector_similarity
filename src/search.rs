@@ -16,16 +16,20 @@ pub struct SimilarityMatch {
     pub score: f64,
 }
 
-struct QueryScorer<'a> {
+pub(crate) struct QueryScorer<'a> {
     query: &'a Array1<f64>,
     measure: SimilarityMeasure,
     seed: Option<u64>,
     cosine: Option<PreparedCosine>,
-    valid_query: bool,
+    pub(crate) valid_query: bool,
 }
 
 impl<'a> QueryScorer<'a> {
-    fn new(query: &'a Array1<f64>, measure: SimilarityMeasure, seed: Option<u64>) -> Self {
+    pub(crate) fn new(
+        query: &'a Array1<f64>,
+        measure: SimilarityMeasure,
+        seed: Option<u64>,
+    ) -> Self {
         let cosine = if measure == SimilarityMeasure::CosineSimilarity {
             PreparedCosine::new(query.iter().copied())
         } else {
@@ -45,12 +49,20 @@ impl<'a> QueryScorer<'a> {
         }
     }
 
-    fn score(&self, index: usize, candidate: ArrayView1<'_, f64>) -> f64 {
+    pub(crate) fn score(
+        &self,
+        index: usize,
+        candidate: ArrayView1<'_, f64>,
+        cosine_norm: Option<f64>,
+    ) -> f64 {
         if self.measure == SimilarityMeasure::CosineSimilarity {
             return self
                 .cosine
                 .as_ref()
-                .map_or(f64::NAN, |query| query.score(candidate.iter().copied()));
+                .map_or(f64::NAN, |query| match cosine_norm {
+                    Some(norm) => query.score_prepared(candidate.iter().copied(), norm),
+                    None => query.score(candidate.iter().copied()),
+                });
         }
         let seed = self
             .seed
@@ -91,7 +103,7 @@ pub fn batch_similarity(
     }
     (0..candidates.nrows())
         .into_par_iter()
-        .map(|index| scorer.score(index, candidates.row(index)))
+        .map(|index| scorer.score(index, candidates.row(index), None))
         .collect()
 }
 
@@ -161,13 +173,13 @@ pub fn top_k_similarity(
         return Vec::new();
     }
     select_top_k(rows, k, true, |index| {
-        scorer.score(index, candidates.row(index))
+        scorer.score(index, candidates.row(index), None)
     })
 }
 
-/// Bounded selection shared by one-shot search and reusable indexes. Disabling
-/// row parallelism lets a multi-query caller parallelize queries without
-/// allocating nested sets of worker heaps.
+/// Shared exact selection for raw and prepared corpora. A multi-query caller
+/// can scan each query serially while parallelizing a bounded number of query
+/// chunks, avoiding one worker-sized collection of heaps per query.
 pub(crate) fn select_top_k(
     rows: usize,
     k: usize,
@@ -178,7 +190,18 @@ pub(crate) fn select_top_k(
     if k == 0 {
         return Vec::new();
     }
-    let scan = |start: usize, end: usize| {
+    let workers = if parallel {
+        rayon::current_num_threads().min(rows)
+    } else {
+        1
+    };
+    let chunk = rows / workers;
+    let remainder = rows % workers;
+    let scan = |worker: usize| {
+        // Balanced contiguous partitions avoid creating a heap per row or
+        // a potentially unbounded number of Rayon split-task heaps.
+        let start = worker * chunk + worker.min(remainder);
+        let end = start + chunk + usize::from(worker < remainder);
         let mut heap = BinaryHeap::with_capacity(k.min(end - start));
         for index in start..end {
             let score = score(index);
@@ -188,25 +211,12 @@ pub(crate) fn select_top_k(
         }
         heap
     };
-    let workers = if parallel {
-        rayon::current_num_threads().min(rows)
-    } else {
-        1
-    };
     let heap = if workers == 1 {
-        scan(0, rows)
+        scan(0)
     } else {
-        let chunk = rows / workers;
-        let remainder = rows % workers;
         (0..workers)
             .into_par_iter()
-            .map(|worker| {
-                // Balanced contiguous partitions avoid creating a heap per row or
-                // a potentially unbounded number of Rayon split-task heaps.
-                let start = worker * chunk + worker.min(remainder);
-                let end = start + chunk + usize::from(worker < remainder);
-                scan(start, end)
-            })
+            .map(scan)
             .reduce(BinaryHeap::new, |mut left, right| {
                 for candidate in right {
                     retain_best(&mut left, candidate, k);

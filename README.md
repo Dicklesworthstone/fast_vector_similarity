@@ -42,7 +42,7 @@ The library now includes a benchmarking suite that verifies the correctness of t
 
 ## Python Bindings
 
-The Python interface exposes three JSON functions and a reusable native search class:
+The Python interface exposes three JSON functions and reusable native search classes:
 
 - `py_compute_vector_similarity_stats`: For computing various vector similarity measures.
 - `py_compute_bootstrapped_similarity_stats`: For bootstrapping-based similarity calculations.
@@ -52,6 +52,8 @@ All three functions return results in JSON format, making them easy to work with
 
 `CosineIndex` keeps a prepared corpus in Rust and returns native Python lists.
 Use it for repeated cosine searches without serializing the corpus for each query.
+`SimilarityIndex` extends the same search engine to every supported metric,
+including reproducible single-query and many-query scoring and ranking.
 
 ## Installation
 
@@ -405,6 +407,87 @@ after building the release extension and installing NumPy. The benchmark uses
 the bundled Shakespeare embeddings and a seeded synthetic corpus, verifies
 rankings against both the existing API and NumPy, and reports index construction
 separately from query latency. Its preencoded JSON baseline excludes serialization.
+
+### Reusable indexes for every similarity measure
+
+Build a `SimilarityIndex` once when a corpus will serve multiple queries. It owns
+a snapshot of the candidate matrix and fixes the metric at construction. Cosine
+is the default; its candidate scaling and compensated norms are computed once.
+Each search then prepares its query and computes compensated dot products against
+the cached corpus. Other measures use the shared metric implementation and the
+same seeded row streams as the JSON batch API.
+
+```python
+import numpy as np
+import fast_vector_similarity as fvs
+
+corpus = np.array([[2, 0], [0, 1], [1, 0], [-1, 0], [0, 0]], dtype=np.float32)
+index = fvs.SimilarityIndex(corpus)
+query = np.array([1, 0], dtype=np.float64)
+
+assert len(index) == 5
+assert index.dimensions == 2
+assert index.similarity_measure == "cosine_similarity"
+assert index.top_k(query, 2) == [(0, 1.0), (2, 1.0)]
+scores = index.scores(query)  # [1.0, 0.0, 1.0, -1.0, nan]
+
+queries = np.array([[1, 0], [0, 1]], dtype=np.float64)
+matches = index.top_k_many(queries, 2)
+# [[(0, 1.0), (2, 1.0)], [(1, 1.0), (0, 0.0)]]
+all_scores = index.scores_many(queries)  # one corpus-ordered list per query
+
+# Every supported measure is available, including reproducible random metrics:
+dependence = fvs.SimilarityIndex(corpus, "jensen_shannon_dependency_measure")
+replayed = dependence.top_k_many(queries, 2, seed=42)
+```
+
+The native input handling is shared with `CosineIndex`: numeric sequences and
+float buffers are accepted, including reversed, sliced, and column-major arrays.
+Native float32/float64 buffers use bulk copying; other numeric arrays, including
+non-native byte order, use numeric conversion. Inputs are snapshotted while
+the GIL is held; index preparation and searches release it. Later mutations of
+the source matrix do not change the index, and concurrent searches may share it.
+
+`SimilarityIndex` score lists use floating-point `nan` for undefined statistics, including
+zero cosine rows. Top-k returns `(original_row_index, score)` pairs, excluding
+undefined scores and breaking exact score ties by the lower row index. All
+supplied coordinates must be finite; malformed shapes, NaN/infinity, invalid
+metric names, and invalid sizes/seeds raise `ValueError`. Query validation still
+runs with `k=0` or an empty index. For an empty sequence corpus, use
+`SimilarityIndex([], dimensions=d)` to declare its width; a shaped empty buffer
+already carries this information. Empty query lists return empty results.
+
+The index is an exact scan under its chosen metric. `top_k_many` stores at most
+`queries * min(k, rows)` returned matches and does not allocate a full score
+matrix. Multiple queries run in bounded parallel chunks with one bounded heap
+per active chunk. A single query instead parallelizes corpus partitions. Metric
+working storage is additional. `scores_many` intentionally returns the full
+`queries * rows` score matrix. With a seed, each many-query result equals a
+separate single-query call using that same seed; splitting or reordering queries
+does not change their scores.
+
+Rust exposes the same reusable core:
+
+```rust
+use fast_vector_similarity::{SimilarityIndex, SimilarityMeasure};
+use ndarray::array;
+
+let index = SimilarityIndex::new(
+    array![[2.0, 0.0], [0.0, 1.0], [-1.0, 0.0]],
+    SimilarityMeasure::CosineSimilarity,
+);
+let matches = index.top_k(&array![1.0, 0.0], 2, None);
+let batches = index.top_k_many(&array![[1.0, 0.0], [0.0, 1.0]], 2, None);
+assert_eq!(matches[0].index, 0);
+assert_eq!(batches[1][0].index, 1);
+```
+
+The existing `CosineIndex` API delegates to this same search engine and retains
+its `None` convention for undefined Python scores and default `k=10`.
+
+Rust `SimilarityIndex` construction takes ownership of an `Array2`; it reuses that storage for
+cosine scaling and adds one norm per row. Rust methods retain the existing
+dimension-assertion and NaN contracts, including non-finite corpus rows.
 
 ### Reproducible random sampling
 

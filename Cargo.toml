@@ -7,22 +7,17 @@ edition = "2021"
 
 [dependencies]
 ndarray = { version = "0.15.6", features = ["rayon"] }
-ndarray-rand = "0.14.0"
-ndarray-linalg = "0.16.0"
-ndarray-stats = "0.5.1"
 rayon = "1.7.0"
-statrs = "0.16.0"
 rand = "0.8.5"
 serde_json = { version = "1.0.105", features = ["float_roundtrip"] }
-rand_distr = "0.4.3"
 pyo3 = { version = "0.19.2", features = ["extension-module"] }
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dev-dependencies]
+ndarray-rand = "0.14.0"
 criterion = "0.4"
-procfs = "0.13.1"  # For memory stats
 
 [[bench]]
 name = "benchmark"

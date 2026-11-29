@@ -1,161 +1,228 @@
-//! Reusable exact cosine search over an owned, preprocessed corpus.
+//! Reusable immutable corpora for single-query and many-query exact search.
 
-use crate::cosine::{prepare_coordinates, PreparedCosine};
-use crate::search::{select_top_k, SimilarityMatch};
-use ndarray::{Array1, Array2, ArrayView1};
+use crate::cosine::prepare_in_place;
+use crate::search::{select_top_k, QueryScorer};
+use crate::{SimilarityMatch, SimilarityMeasure};
+use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
 
-/// An immutable cosine index for repeatedly searching the same corpus.
+/// An owned corpus with a fixed similarity measure and stable row indices.
 ///
-/// Construction copies candidate rows in logical order, independently scales
-/// each row by its largest absolute coordinate, and caches its compensated
-/// norm. Later queries reuse this work without borrowing or modifying the
-/// caller's matrix. Storage is O(rows * dimensions), plus one norm per row.
+/// For cosine, construction scales each candidate row once and caches its
+/// compensated norm. Subsequent queries need only the compensated dot product
+/// and cached norm; neither corpus conversion nor normalization is repeated.
+/// Scaling takes place in the owned matrix, without retaining another raw copy.
+/// Other measures retain the original coordinates and use the same dispatch
+/// and per-candidate random streams as [`crate::batch_similarity`].
 ///
-/// Searches still examine every row; this is exact search, not an approximate
-/// nearest-neighbor index. Scores match [`crate::batch_similarity`] with cosine
-/// for the same inputs. Keeping scaled coordinates and norms separate preserves
-/// its floating-point arithmetic, including extreme and subnormal inputs.
+/// This is an exact scan, not an approximate-nearest-neighbor data structure.
+/// Each measure retains its own documented sampling or approximation. Reversed,
+/// strided, and column-major arrays are read in logical order. Invalid/zero
+/// cosine rows remain at their original positions with undefined scores.
 ///
-/// Empty, zero, or non-finite rows retain their original indices but have an
-/// undefined score. Full scores represent these as NaN; top-k excludes them.
-/// Queries follow the same rule. All methods assert matching dimensions, even
-/// for an empty corpus or zero requested matches. The index can be shared
-/// safely by concurrent callers.
-pub struct CosineIndex {
-    coordinates: Vec<f64>,
-    norms: Vec<f64>,
-    dimensions: usize,
+/// All search methods borrow the index immutably, allowing concurrent searches.
+/// A seed has exactly the same meaning as in the one-shot batch API. In the
+/// many-query methods it is reused independently for each query, so regrouping
+/// or reordering queries does not change any query's seeded results.
+pub struct SimilarityIndex {
+    candidates: Array2<f64>,
+    measure: SimilarityMeasure,
+    cosine_norms: Option<Vec<f64>>,
 }
 
-impl CosineIndex {
-    /// Own and prepare the matrix's logical rows, including nonstandard layouts.
-    pub fn new(candidates: &Array2<f64>) -> Self {
-        let dimensions = candidates.ncols();
-        let mut coordinates: Vec<f64> = candidates.iter().copied().collect();
-        let mut norms = vec![f64::NAN; candidates.nrows()];
-        if dimensions != 0 {
-            coordinates
-                .par_chunks_mut(dimensions)
-                .zip(norms.par_iter_mut())
-                .for_each(|(row, norm)| {
-                    *norm = prepare_coordinates(row).unwrap_or(f64::NAN);
-                });
-        }
+impl SimilarityIndex {
+    /// Take ownership of candidate rows and prepare them for repeated search.
+    /// Construction costs O(rows * dimensions) for cosine, with one additional
+    /// norm per row. Other metrics need no preparation or auxiliary corpus copy.
+    pub fn new(mut candidates: Array2<f64>, measure: SimilarityMeasure) -> Self {
+        let cosine_norms = if measure == SimilarityMeasure::CosineSimilarity {
+            Some(
+                candidates
+                    .axis_iter_mut(Axis(0))
+                    .into_par_iter()
+                    .map(prepare_in_place)
+                    .collect(),
+            )
+        } else {
+            None
+        };
         Self {
-            coordinates,
-            norms,
-            dimensions,
+            candidates,
+            measure,
+            cosine_norms,
         }
     }
 
-    /// Number of corpus rows, including rows with undefined cosine scores.
+    /// The number of corpus rows, including rows with undefined scores.
     pub fn len(&self) -> usize {
-        self.norms.len()
+        self.candidates.nrows()
     }
 
-    /// Whether the corpus contains no rows.
+    /// Whether the corpus has no rows.
     pub fn is_empty(&self) -> bool {
-        self.norms.is_empty()
+        self.len() == 0
     }
 
-    /// Required number of coordinates in every query.
+    /// The number of coordinates per row, including for an empty corpus.
     pub fn dimensions(&self) -> usize {
-        self.dimensions
+        self.candidates.ncols()
     }
 
-    /// Score all corpus rows, preserving original row order and undefined rows.
-    /// Corpus rows are evaluated in parallel after preparing the query once.
-    pub fn scores(&self, query: &Array1<f64>) -> Vec<f64> {
-        self.check_dimensions(query.len());
-        self.scores_for(query.view(), true)
-    }
-
-    /// Return at most `k` finite matches, descending by score and then ascending
-    /// by original row index. Selection uses bounded per-worker heaps, with
-    /// O(workers * min(k, rows)) temporary result storage.
-    pub fn top_k(&self, query: &Array1<f64>, k: usize) -> Vec<SimilarityMatch> {
-        self.check_dimensions(query.len());
-        self.top_k_for(query.view(), k, true)
-    }
-
-    /// Score a matrix of query rows, preserving query and corpus row order.
-    ///
-    /// Multiple queries run in parallel with sequential scans inside each query,
-    /// avoiding nested parallel scans. A single query uses parallel corpus rows.
-    /// The returned matrix uses O(queries * rows) storage.
-    pub fn scores_many(&self, queries: &Array2<f64>) -> Vec<Vec<f64>> {
-        self.check_dimensions(queries.ncols());
-        let parallel_rows = queries.nrows() == 1;
-        (0..queries.nrows())
-            .into_par_iter()
-            .map(|index| self.scores_for(queries.row(index), parallel_rows))
-            .collect()
-    }
-
-    /// Find the top `k` matches independently for each query row.
-    ///
-    /// Multiple queries run in parallel, each retaining one bounded heap. The
-    /// output uses O(queries * min(k, rows)) storage; temporary heaps use at most
-    /// O(workers * min(k, rows)). A single query parallelizes corpus rows instead.
-    pub fn top_k_many(&self, queries: &Array2<f64>, k: usize) -> Vec<Vec<SimilarityMatch>> {
-        self.check_dimensions(queries.ncols());
-        let parallel_rows = queries.nrows() == 1;
-        (0..queries.nrows())
-            .into_par_iter()
-            .map(|index| self.top_k_for(queries.row(index), k, parallel_rows))
-            .collect()
+    /// The fixed measure used by every search on this index.
+    pub fn measure(&self) -> SimilarityMeasure {
+        self.measure
     }
 
     fn check_dimensions(&self, dimensions: usize) {
         assert_eq!(
-            dimensions, self.dimensions,
-            "Query dimensions must match the index"
+            dimensions,
+            self.dimensions(),
+            "Candidate dimensions must match the query"
         );
     }
 
-    fn score_row(&self, query: &PreparedCosine, index: usize) -> f64 {
-        let norm = self.norms[index];
-        if !norm.is_finite() {
-            return f64::NAN;
-        }
-        let start = index * self.dimensions;
-        query.score_prepared(&self.coordinates[start..start + self.dimensions], norm)
+    fn score(&self, scorer: &QueryScorer<'_>, index: usize) -> f64 {
+        let norm = self.cosine_norms.as_ref().map(|norms| norms[index]);
+        scorer.score(index, self.candidates.row(index), norm)
     }
 
-    fn scores_for(&self, query: ArrayView1<'_, f64>, parallel: bool) -> Vec<f64> {
+    /// Score every corpus row in parallel, preserving original row order.
+    /// Undefined scores are NaN. Dimensions must agree even for an empty corpus.
+    /// A seed replays the corresponding one-shot batch scores exactly.
+    pub fn scores(&self, query: &Array1<f64>, seed: Option<u64>) -> Vec<f64> {
+        self.check_dimensions(query.len());
         if self.is_empty() {
             return Vec::new();
         }
-        let Some(query) = PreparedCosine::new(query.iter().copied()) else {
+        let scorer = QueryScorer::new(query, self.measure, seed);
+        if !scorer.valid_query {
             return vec![f64::NAN; self.len()];
-        };
-        if parallel {
-            (0..self.len())
-                .into_par_iter()
-                .map(|index| self.score_row(&query, index))
-                .collect()
-        } else {
-            (0..self.len())
-                .map(|index| self.score_row(&query, index))
-                .collect()
         }
+        (0..self.len())
+            .into_par_iter()
+            .map(|index| self.score(&scorer, index))
+            .collect()
     }
 
-    fn top_k_for(
+    /// Return up to k finite matches in descending score order; exact ties use
+    /// the lower original row index. Undefined rows are excluded. Dimensions
+    /// must agree even for an empty corpus or k = 0.
+    ///
+    /// Selection uses O(workers * min(k, rows)) working storage, plus returned
+    /// matches and metric/query working storage; no full score vector is built.
+    pub fn top_k(&self, query: &Array1<f64>, k: usize, seed: Option<u64>) -> Vec<SimilarityMatch> {
+        self.check_dimensions(query.len());
+        self.top_k_inner(query, k, seed, true)
+    }
+
+    fn top_k_inner(
         &self,
-        query: ArrayView1<'_, f64>,
+        query: &Array1<f64>,
         k: usize,
+        seed: Option<u64>,
         parallel: bool,
     ) -> Vec<SimilarityMatch> {
         if k == 0 || self.is_empty() {
             return Vec::new();
         }
-        let Some(query) = PreparedCosine::new(query.iter().copied()) else {
+        let scorer = QueryScorer::new(query, self.measure, seed);
+        if !scorer.valid_query {
             return Vec::new();
-        };
-        select_top_k(self.len(), k, parallel, |index| {
-            self.score_row(&query, index)
-        })
+        }
+        select_top_k(self.len(), k, parallel, |index| self.score(&scorer, index))
     }
+
+    /// Score a matrix of query rows, returning shape (queries, corpus rows).
+    /// For deterministic measures or an explicit seed, the result matches
+    /// calling [`Self::scores`] separately for each query. Undefined entries
+    /// are NaN. Both input axes retain logical order.
+    /// Dimensions are checked even when either matrix has no rows.
+    ///
+    /// The full output requires O(queries * corpus rows) storage. A bounded
+    /// number of query chunks runs in parallel; each active chunk has one owned
+    /// query and metric working storage. A single query uses corpus parallelism.
+    pub fn scores_many(&self, queries: &Array2<f64>, seed: Option<u64>) -> Array2<f64> {
+        self.check_dimensions(queries.ncols());
+        let count = queries.nrows();
+        if count == 1 {
+            return Array2::from_shape_vec(
+                (1, self.len()),
+                self.scores(&queries.row(0).to_owned(), seed),
+            )
+            .expect("one score per corpus row");
+        }
+        let mut output = Array2::zeros((count, self.len()));
+        if count == 0 || self.is_empty() {
+            return output;
+        }
+        let chunk_rows = query_chunk_rows(count);
+        // The result is standard-layout, and each chunk contains complete
+        // query rows. There are at most `current_num_threads()` chunks, even
+        // when a metric itself performs nested Rayon work.
+        output
+            .as_slice_mut()
+            .expect("new result has standard layout")
+            .par_chunks_mut(chunk_rows * self.len())
+            .enumerate()
+            .for_each(|(chunk, values)| {
+                for (offset, scores) in values.chunks_mut(self.len()).enumerate() {
+                    let query = queries.row(chunk * chunk_rows + offset).to_owned();
+                    let scorer = QueryScorer::new(&query, self.measure, seed);
+                    if !scorer.valid_query {
+                        scores.fill(f64::NAN);
+                        continue;
+                    }
+                    for (index, score) in scores.iter_mut().enumerate() {
+                        *score = self.score(&scorer, index);
+                    }
+                }
+            });
+        output
+    }
+
+    /// Rank each query against the same corpus without a query-by-corpus score
+    /// matrix. Results match repeated [`Self::top_k`] calls for deterministic
+    /// measures or an explicit seed, preserving query order and the original
+    /// corpus row indices.
+    /// Dimensions are checked even for no queries, no candidates, or k = 0.
+    ///
+    /// Output storage is O(queries * min(k, corpus rows)). For multiple queries,
+    /// at most `workers` chunks run concurrently, each scanning its queries in
+    /// order with one O(min(k, corpus rows)) heap and one prepared query at a
+    /// time. Metric working storage is additional. A single query instead uses
+    /// parallel corpus partitions, with O(workers * min(k, rows)) heap storage.
+    pub fn top_k_many(
+        &self,
+        queries: &Array2<f64>,
+        k: usize,
+        seed: Option<u64>,
+    ) -> Vec<Vec<SimilarityMatch>> {
+        self.check_dimensions(queries.ncols());
+        let count = queries.nrows();
+        if count == 1 {
+            return vec![self.top_k(&queries.row(0).to_owned(), k, seed)];
+        }
+        let mut output = vec![Vec::new(); count];
+        if count == 0 || k == 0 || self.is_empty() {
+            return output;
+        }
+        let chunk_rows = query_chunk_rows(count);
+        output
+            .par_chunks_mut(chunk_rows)
+            .enumerate()
+            .for_each(|(chunk, matches)| {
+                for (offset, result) in matches.iter_mut().enumerate() {
+                    let query = queries.row(chunk * chunk_rows + offset).to_owned();
+                    *result = self.top_k_inner(&query, k, seed, false);
+                }
+            });
+        output
+    }
+}
+
+// Ceiling division without adding count + workers, which could overflow.
+// The caller handles zero query counts before reaching this helper.
+fn query_chunk_rows(count: usize) -> usize {
+    let workers = rayon::current_num_threads().min(count);
+    count / workers + usize::from(count % workers != 0)
 }

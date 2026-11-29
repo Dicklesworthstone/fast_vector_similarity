@@ -1,5 +1,7 @@
 //! Scale-safe cosine similarity and reusable query preparation for batch search.
 
+use ndarray::ArrayViewMut1;
+
 #[derive(Default)]
 struct CompensatedSum {
     sum: f64,
@@ -62,7 +64,10 @@ pub(crate) struct PreparedCosine {
 impl PreparedCosine {
     pub(crate) fn new(values: impl IntoIterator<Item = f64>) -> Option<Self> {
         let mut coordinates: Vec<f64> = values.into_iter().collect();
-        let norm = prepare_coordinates(&mut coordinates)?;
+        let norm = prepare_in_place(ArrayViewMut1::from(&mut coordinates[..]));
+        if !norm.is_finite() {
+            return None;
+        }
         Some(Self { coordinates, norm })
     }
 
@@ -84,29 +89,38 @@ impl PreparedCosine {
         (products.total() / self.norm / squares.total().sqrt()).clamp(-1.0, 1.0)
     }
 
-    /// Score a row already prepared with [`prepare_coordinates`]. Keeping the
-    /// scaled coordinates and norm separate preserves the arithmetic order of
-    /// `score`, including cancellation and the ordering of nearly tied scores.
-    pub(crate) fn score_prepared(&self, coordinates: &[f64], norm: f64) -> f64 {
-        assert_eq!(self.coordinates.len(), coordinates.len());
+    /// Score coordinates already scaled by `prepare_in_place`. Keep the same
+    /// product and division order as `score`, so preparing a corpus does not
+    /// change exact score ties or the last bits of a result.
+    pub(crate) fn score_prepared<I>(&self, values: I, norm: f64) -> f64
+    where
+        I: Iterator<Item = f64> + ExactSizeIterator,
+    {
+        assert_eq!(self.coordinates.len(), values.len());
+        if !norm.is_finite() || norm <= 0.0 {
+            return f64::NAN;
+        }
         let mut products = CompensatedSum::default();
-        for (&query, &candidate) in self.coordinates.iter().zip(coordinates) {
+        for (&query, candidate) in self.coordinates.iter().zip(values) {
             products.add(query * candidate);
         }
         (products.total() / self.norm / norm).clamp(-1.0, 1.0)
     }
 }
 
-/// Scale finite, nonzero coordinates in place and return their scaled norm.
-/// Invalid rows are left untouched; their callers keep an undefined norm.
-pub(crate) fn prepare_coordinates(coordinates: &mut [f64]) -> Option<f64> {
-    let scale = finite_scale(coordinates.iter().copied())?;
+/// Scale a logical row in place and return its compensated norm. Invalid,
+/// empty, and zero rows retain their coordinates and get a NaN norm, allowing
+/// an index to preserve row positions without a second copy of the corpus.
+pub(crate) fn prepare_in_place(mut values: ArrayViewMut1<'_, f64>) -> f64 {
+    let Some(scale) = finite_scale(values.iter().copied()) else {
+        return f64::NAN;
+    };
     let mut squares = CompensatedSum::default();
-    for value in coordinates {
+    for value in values.iter_mut() {
         *value /= scale;
         squares.add(*value * *value);
     }
-    Some(squares.total().sqrt())
+    squares.total().sqrt()
 }
 
 fn finite_scale(values: impl Iterator<Item = f64>) -> Option<f64> {

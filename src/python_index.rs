@@ -1,6 +1,6 @@
 //! Native Python access to an owned, reusable cosine corpus.
 
-use crate::{CosineIndex, SimilarityMatch};
+use crate::{CosineIndex, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyAttributeError, PyValueError};
@@ -289,6 +289,155 @@ impl PyCosineIndex {
         Ok(py.allow_threads(|| {
             self.inner
                 .top_k_many(&queries, k)
+                .into_iter()
+                .map(matches)
+                .collect()
+        }))
+    }
+}
+
+fn nonnegative_size(value: &PyAny, name: &str) -> PyResult<usize> {
+    if !value.is_instance_of::<PyBool>() {
+        if let Ok(value) = value.extract::<usize>() {
+            return Ok(value);
+        }
+    }
+    Err(PyValueError::new_err(format!(
+        "{name} must be a non-negative integer"
+    )))
+}
+
+fn seed(value: Option<&PyAny>) -> PyResult<Option<u64>> {
+    let Some(value) = value.filter(|value| !value.is_none()) else {
+        return Ok(None);
+    };
+    if !value.is_instance_of::<PyBool>() {
+        if let Ok(value) = value.extract::<u64>() {
+            return Ok(Some(value));
+        }
+    }
+    Err(PyValueError::new_err(
+        "seed must be an unsigned 64-bit integer",
+    ))
+}
+
+fn query_vector(
+    py: Python<'_>,
+    value: &PyAny,
+    name: &str,
+    dimensions: usize,
+) -> PyResult<Array1<f64>> {
+    let query = vector(py, value, name)?;
+    check_dimensions(query.len(), dimensions, name)?;
+    Ok(query)
+}
+
+/// An immutable snapshot of a corpus for repeated exact similarity searches.
+///
+/// Accepts native float32/float64 buffers or nested real-number sequences.
+/// Cosine preparation is cached. Native scores use NaN for undefined rows;
+/// top-k returns (original_row_index, score) pairs and omits undefined rows.
+#[pyclass(name = "SimilarityIndex", module = "fast_vector_similarity", frozen)]
+pub(crate) struct PySimilarityIndex {
+    inner: SimilarityIndex,
+}
+
+#[pymethods]
+impl PySimilarityIndex {
+    #[new]
+    #[pyo3(signature = (candidates, similarity_measure = "cosine_similarity", *, dimensions = None))]
+    fn new(
+        py: Python<'_>,
+        candidates: &PyAny,
+        similarity_measure: &str,
+        dimensions: Option<&PyAny>,
+    ) -> PyResult<Self> {
+        let measure = similarity_measure
+            .parse::<SimilarityMeasure>()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let dimensions = dimensions
+            .filter(|value| !value.is_none())
+            .map(|value| nonnegative_size(value, "dimensions"))
+            .transpose()?;
+        let candidates = matrix(py, candidates, "candidates", dimensions)?;
+        Ok(Self {
+            inner: py.allow_threads(|| SimilarityIndex::new(candidates, measure)),
+        })
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[getter]
+    fn dimensions(&self) -> usize {
+        self.inner.dimensions()
+    }
+
+    #[getter]
+    fn similarity_measure(&self) -> &'static str {
+        self.inner.measure().as_str()
+    }
+
+    /// Score every corpus row in original order. Undefined scores are NaN.
+    #[pyo3(signature = (query, *, seed = None))]
+    fn scores(&self, py: Python<'_>, query: &PyAny, seed: Option<&PyAny>) -> PyResult<Vec<f64>> {
+        let query = query_vector(py, query, "query", self.inner.dimensions())?;
+        let seed = self::seed(seed)?;
+        Ok(py.allow_threads(|| self.inner.scores(&query, seed)))
+    }
+
+    /// Return at most k finite (row_index, score) pairs, best first.
+    #[pyo3(signature = (query, k, *, seed = None))]
+    fn top_k(
+        &self,
+        py: Python<'_>,
+        query: &PyAny,
+        k: &PyAny,
+        seed: Option<&PyAny>,
+    ) -> PyResult<Vec<(usize, f64)>> {
+        let query = query_vector(py, query, "query", self.inner.dimensions())?;
+        let k = nonnegative_size(k, "k")?;
+        let seed = self::seed(seed)?;
+        Ok(py.allow_threads(|| matches(self.inner.top_k(&query, k, seed))))
+    }
+
+    /// Score a query matrix, returning one corpus-ordered score list per query.
+    #[pyo3(signature = (queries, *, seed = None))]
+    fn scores_many(
+        &self,
+        py: Python<'_>,
+        queries: &PyAny,
+        seed: Option<&PyAny>,
+    ) -> PyResult<Vec<Vec<f64>>> {
+        let queries = matrix(py, queries, "queries", Some(self.inner.dimensions()))?;
+        let seed = self::seed(seed)?;
+        Ok(py.allow_threads(|| {
+            self.inner
+                .scores_many(&queries, seed)
+                .rows()
+                .into_iter()
+                .map(|row| row.to_vec())
+                .collect()
+        }))
+    }
+
+    /// Search a query matrix without materializing a query-by-corpus score matrix.
+    /// A seed gives the same scores as repeated single-query calls with that seed.
+    #[pyo3(signature = (queries, k, *, seed = None))]
+    fn top_k_many(
+        &self,
+        py: Python<'_>,
+        queries: &PyAny,
+        k: &PyAny,
+        seed: Option<&PyAny>,
+    ) -> PyResult<Vec<Vec<(usize, f64)>>> {
+        let queries = matrix(py, queries, "queries", Some(self.inner.dimensions()))?;
+        let k = nonnegative_size(k, "k")?;
+        let seed = self::seed(seed)?;
+        Ok(py.allow_threads(|| {
+            self.inner
+                .top_k_many(&queries, k, seed)
                 .into_iter()
                 .map(matches)
                 .collect()

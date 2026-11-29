@@ -8,7 +8,6 @@ use rand::Rng;
 use fast_vector_similarity::{spearman_rho, kendall_tau, approximate_distance_correlation, jensen_shannon_dependency_measure, exact_hoeffdings_d_func, normalized_mutual_information};
 use rand::SeedableRng; // To create a reproducible RNG
 use rand::rngs::StdRng;
-use procfs::Meminfo;
 
 fn generate_random_vectors(size: usize, rng: &mut StdRng) -> (Array1<f64>, Array1<f64>) {
     let vector_1: Array1<f64> = Array1::random_using(size, Uniform::new(0., 1.), rng);
@@ -58,11 +57,11 @@ fn generate_noisy_nonlinear_vectors(size: usize, rng: &mut StdRng) -> (Array1<f6
 }
 
 fn log_memory_usage() {
-    if let Ok(meminfo) = Meminfo::new() {
-        let rss = meminfo.active / 1024; // Convert to MB
-        println!("Memory Usage: RSS: {} MB", rss);
-    } else {
-        println!("Failed to retrieve memory usage stats.");
+    // Optional Linux process RSS, without a platform-specific dependency.
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(rss) = status.lines().find_map(|line| line.strip_prefix("VmRSS:")) {
+            println!("Memory Usage: RSS: {}", rss.trim());
+        }
     }
 }
 
