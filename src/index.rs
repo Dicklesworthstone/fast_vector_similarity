@@ -1,10 +1,11 @@
 //! Reusable immutable corpora for single-query and many-query exact search.
 
-use crate::cosine::prepare_in_place;
+use crate::cosine::prepare_in_place as prepare_cosine;
 use crate::search::{
     select_top_k_filtered, validate_dimensions, validate_many_exclusions, QueryScorer, SearchError,
     SearchOptions,
 };
+use crate::spearman::prepare_in_place as prepare_spearman;
 use crate::{SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
@@ -15,6 +16,9 @@ use rayon::prelude::*;
 /// compensated norm. Subsequent queries need only the compensated dot product
 /// and cached norm; neither corpus conversion nor normalization is repeated.
 /// Scaling takes place in the owned matrix, without retaining another raw copy.
+/// For Spearman, construction replaces rows with centered average ranks and
+/// caches their norms. Each subsequent query is ranked once; candidate scoring
+/// is an O(dimensions) dot product with no repeated sorting or row allocation.
 /// Other measures retain the original coordinates and use the same dispatch
 /// and per-candidate random streams as [`crate::batch_similarity`].
 ///
@@ -30,20 +34,30 @@ use rayon::prelude::*;
 pub struct SimilarityIndex {
     candidates: Array2<f64>,
     measure: SimilarityMeasure,
-    cosine_norms: Option<Vec<f64>>,
+    prepared_norms: Option<Vec<f64>>,
 }
 
 impl SimilarityIndex {
     /// Take ownership of candidate rows and prepare them for repeated search.
-    /// Construction costs O(rows * dimensions) for cosine, with one additional
-    /// norm per row. Other metrics need no preparation or auxiliary corpus copy.
+    /// Construction costs O(rows * dimensions) for cosine and
+    /// O(rows * dimensions * log dimensions) for Spearman. Both replace the
+    /// owned coordinates in place and retain one additional norm per row.
+    /// Other metrics need no preparation or auxiliary corpus copy.
     pub fn new(mut candidates: Array2<f64>, measure: SimilarityMeasure) -> Self {
-        let cosine_norms = if measure == SimilarityMeasure::CosineSimilarity {
+        let prepared_norms = if measure == SimilarityMeasure::CosineSimilarity {
             Some(
                 candidates
                     .axis_iter_mut(Axis(0))
                     .into_par_iter()
-                    .map(prepare_in_place)
+                    .map(prepare_cosine)
+                    .collect(),
+            )
+        } else if measure == SimilarityMeasure::SpearmanRho {
+            Some(
+                candidates
+                    .axis_iter_mut(Axis(0))
+                    .into_par_iter()
+                    .map(prepare_spearman)
                     .collect(),
             )
         } else {
@@ -52,7 +66,7 @@ impl SimilarityIndex {
         Self {
             candidates,
             measure,
-            cosine_norms,
+            prepared_norms,
         }
     }
 
@@ -85,7 +99,7 @@ impl SimilarityIndex {
     }
 
     fn score(&self, scorer: &QueryScorer<'_>, index: usize) -> f64 {
-        let norm = self.cosine_norms.as_ref().map(|norms| norms[index]);
+        let norm = self.prepared_norms.as_ref().map(|norms| norms[index]);
         scorer.score(index, self.candidates.row(index), norm)
     }
 

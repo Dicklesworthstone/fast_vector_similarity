@@ -416,8 +416,10 @@ Build a `SimilarityIndex` once when a corpus will serve multiple queries. It own
 a snapshot of the candidate matrix and fixes the metric at construction. Cosine
 is the default; its candidate scaling and compensated norms are computed once.
 Each search then prepares its query and computes compensated dot products against
-the cached corpus. Other measures use the shared metric implementation and the
-same seeded row streams as the JSON batch API.
+the cached corpus. Spearman indexes similarly cache centered average ranks and
+their norms, so later queries do not re-sort the candidate rows. Other measures
+use the shared metric implementation and the same seeded row streams as the JSON
+batch API.
 
 ```python
 import numpy as np
@@ -488,8 +490,41 @@ The existing `CosineIndex` API delegates to this same search engine and retains
 its `None` convention for undefined Python scores and default `k=10`.
 
 Rust `SimilarityIndex` construction takes ownership of an `Array2`; it reuses that storage for
-cosine scaling and adds one norm per row. Rust methods retain the existing
+cosine scaling or centered Spearman ranks and adds one norm per row. Rust methods retain the existing
 dimension-assertion and NaN contracts, including non-finite corpus rows.
+
+### Prepared Spearman search
+
+For repeated rank-correlation searches, select `"spearman_rho"` when building the
+index. Tied coordinates receive average ranks, and each row's centered ranks and
+norm are computed once. Queries are ranked once per search, then compared with
+the cached corpus using dot products. The scalar, raw batch, and prepared-index
+paths share the same rank and scoring kernels, preserving exact score bits and
+ranking ties.
+
+```python
+index = fvs.SimilarityIndex(
+    [[10, 20, 20, 40], [4, 3, 3, 1], [7, 7, 7, 7]],
+    "spearman_rho",
+)
+scores = index.scores([1, 2, 2, 4])  # approximately [1, -1, nan]
+matches = index.top_k([1, 2, 2, 4], 2, min_score=0.0)
+assert [row for row, score in matches] == [0]
+```
+
+For `R` rows and `D` coordinates, construction costs `O(R D log D)`. Each later
+query costs `O(D log D + R D)` for scoring, plus any top-k selection work; a sparse
+candidate selection replaces `R` with its selected-row count. Raw batch searches
+also reuse query ranks, but still rank each candidate. Constant vectors and
+vectors with fewer than two observations remain undefined, and all array layouts
+retain logical coordinate order. The index replaces its owned coordinates with
+ranks and stores one norm per row, without retaining a second corpus copy.
+
+`examples/benchmark_spearman_index.rs` compares the native Rust raw-batch and
+prepared-index paths in the same process, verifies identical outputs before
+timing, and reports construction separately from repeated query latency. It
+accepts corpus size, dimensionality, query count, repetitions, and worker count;
+run it through the repository's DSR quality workflow.
 
 ### Filtered retrieval and self-neighbor exclusion
 

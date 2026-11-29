@@ -1,6 +1,7 @@
 //! Parallel query-to-corpus scoring and bounded-storage exact top-k search.
 
 use crate::cosine::PreparedCosine;
+use crate::spearman::PreparedSpearman;
 use crate::{score_similarity, SimilarityMeasure};
 use ndarray::{Array1, Array2, ArrayView1};
 use rayon::prelude::*;
@@ -190,6 +191,7 @@ pub(crate) struct QueryScorer<'a> {
     measure: SimilarityMeasure,
     seed: Option<u64>,
     cosine: Option<PreparedCosine>,
+    spearman: Option<PreparedSpearman>,
     pub(crate) valid_query: bool,
 }
 
@@ -204,16 +206,22 @@ impl<'a> QueryScorer<'a> {
         } else {
             None
         };
-        let valid_query = if measure == SimilarityMeasure::CosineSimilarity {
-            cosine.is_some()
+        let spearman = if measure == SimilarityMeasure::SpearmanRho {
+            PreparedSpearman::new(query.iter().copied())
         } else {
-            !query.is_empty() && query.iter().all(|value| value.is_finite())
+            None
+        };
+        let valid_query = match measure {
+            SimilarityMeasure::CosineSimilarity => cosine.is_some(),
+            SimilarityMeasure::SpearmanRho => spearman.is_some(),
+            _ => !query.is_empty() && query.iter().all(|value| value.is_finite()),
         };
         Self {
             query,
             measure,
             seed,
             cosine,
+            spearman,
             valid_query,
         }
     }
@@ -222,13 +230,22 @@ impl<'a> QueryScorer<'a> {
         &self,
         index: usize,
         candidate: ArrayView1<'_, f64>,
-        cosine_norm: Option<f64>,
+        prepared_norm: Option<f64>,
     ) -> f64 {
         if self.measure == SimilarityMeasure::CosineSimilarity {
             return self
                 .cosine
                 .as_ref()
-                .map_or(f64::NAN, |query| match cosine_norm {
+                .map_or(f64::NAN, |query| match prepared_norm {
+                    Some(norm) => query.score_prepared(candidate.iter().copied(), norm),
+                    None => query.score(candidate.iter().copied()),
+                });
+        }
+        if self.measure == SimilarityMeasure::SpearmanRho {
+            return self
+                .spearman
+                .as_ref()
+                .map_or(f64::NAN, |query| match prepared_norm {
                     Some(norm) => query.score_prepared(candidate.iter().copied(), norm),
                     None => query.score(candidate.iter().copied()),
                 });
@@ -250,8 +267,9 @@ impl<'a> QueryScorer<'a> {
 /// A seed assigns a distinct deterministic stream to each original row index,
 /// independent of Rayon worker scheduling. The same seed and corpus produce
 /// matching scores in this function and [`top_k_similarity`]. Reordering the
-/// corpus changes the random streams assigned to its rows. Cosine prepares the
-/// query once and borrows each candidate without allocating a row copy.
+/// corpus changes the random streams assigned to its rows. Cosine and Spearman
+/// prepare the query once and read candidate coordinates without a row copy.
+/// Spearman still ranks each raw candidate; reusable indexes cache those ranks.
 pub fn batch_similarity(
     query: &Array1<f64>,
     candidates: &Array2<f64>,

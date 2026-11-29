@@ -486,7 +486,7 @@ fn query_vector(
 /// An immutable snapshot of a corpus for repeated exact similarity searches.
 ///
 /// Accepts native float32/float64 buffers or nested real-number sequences.
-/// Cosine preparation is cached. Native scores use NaN for undefined rows;
+/// Cosine and Spearman preparation is cached. Native scores use NaN for undefined rows;
 /// top-k returns (original_row_index, score) pairs and omits undefined rows.
 #[pyclass(name = "SimilarityIndex", module = "fast_vector_similarity", frozen)]
 pub(crate) struct PySimilarityIndex {

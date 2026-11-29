@@ -6,6 +6,7 @@ mod hoeffding;
 mod index;
 mod python_index;
 mod search;
+mod spearman;
 mod stats;
 
 pub use cosine::cosine_similarity;
@@ -85,9 +86,13 @@ fn logical_values(values: &Array1<f64>) -> Cow<'_, [f64]> {
 }
 
 fn average_rank(data: &[f64]) -> Vec<f64> {
-    let mut ranks: Vec<(usize, f64)> = data.iter().cloned().enumerate().collect();
+    average_rank_from_iter(data.iter().copied())
+}
+
+fn average_rank_from_iter(values: impl Iterator<Item = f64>) -> Vec<f64> {
+    let mut ranks: Vec<(usize, f64)> = values.enumerate().collect();
     ranks.par_sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut rank_values = vec![0.0; data.len()];
+    let mut rank_values = vec![0.0; ranks.len()];
     let mut i = 0;
     while i < ranks.len() {
         let mut end = i + 1;
@@ -107,29 +112,7 @@ fn average_rank(data: &[f64]) -> Vec<f64> {
 /// Returns NaN for fewer than two observations, a constant vector, or any
 /// non-finite observation. Inputs must have equal lengths.
 pub fn spearman_rho(x: &[f64], y: &[f64]) -> f64 {
-    assert_eq!(x.len(), y.len());
-    if x.len() < 2 || has_non_finite(x.iter().chain(y.iter())) {
-        return f64::NAN;
-    }
-    let n = x.len() as f64;
-    let rank_x = average_rank(x);
-    let rank_y = average_rank(y);
-
-    // Average ranks preserve the mean (n + 1) / 2 even when observations tie.
-    // The shortcut based on squared rank differences is only valid without ties.
-    let mean_rank = (n + 1.0) / 2.0;
-    let (mut covariance, mut variance_x, mut variance_y) = (0.0, 0.0, 0.0);
-    for (&rx, &ry) in rank_x.iter().zip(rank_y.iter()) {
-        let dx = rx - mean_rank;
-        let dy = ry - mean_rank;
-        covariance += dx * dy;
-        variance_x += dx * dx;
-        variance_y += dy * dy;
-    }
-    if variance_x == 0.0 || variance_y == 0.0 {
-        return f64::NAN;
-    }
-    (covariance / variance_x.sqrt() / variance_y.sqrt()).clamp(-1.0, 1.0)
+    spearman::correlation(x, y)
 }
 
 fn count_inversions(arr: &mut [f64]) -> u128 {
