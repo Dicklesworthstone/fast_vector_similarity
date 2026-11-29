@@ -5,7 +5,41 @@ use ndarray::{Array1, Array2};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyAttributeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBool;
+use pyo3::types::{PyBool, PyComplex, PyFloat, PyLong};
+
+// NumPy complex scalars permit float conversion by discarding the imaginary
+// component, and NumPy booleans are not instances of Python's bool type.
+// Validate their type before conversion, including inside object arrays or
+// ordinary lists. Reading dtype metadata does not require importing NumPy.
+fn real_numeric_type(value: &PyAny, name: &str) -> PyResult<()> {
+    let invalid = || {
+        PyValueError::new_err(format!(
+            "{name} must contain real numeric values, not boolean or complex values",
+        ))
+    };
+    if value.is_instance_of::<PyBool>() || value.is_instance_of::<PyComplex>() {
+        return Err(invalid());
+    }
+    if value.is_instance_of::<PyFloat>() || value.is_instance_of::<PyLong>() {
+        return Ok(());
+    }
+    match value
+        .getattr("dtype")
+        .and_then(|dtype| dtype.getattr("kind"))
+    {
+        Ok(kind) => {
+            let kind: &str = kind.extract().map_err(|_| invalid())?;
+            // Object arrays are checked element by element by the fallback.
+            if matches!(kind, "f" | "i" | "u" | "O") {
+                Ok(())
+            } else {
+                Err(invalid())
+            }
+        }
+        Err(error) if error.is_instance_of::<PyAttributeError>(value.py()) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
 
 // PyBuffer::to_vec copies bytes without converting endianness. Check this
 // explicitly as well as PyO3's element-format check before interpreting them.
@@ -80,6 +114,7 @@ fn finite_values(values: &[f64], name: &str) -> PyResult<()> {
 }
 
 fn vector(py: Python<'_>, value: &PyAny, name: &str) -> PyResult<Array1<f64>> {
+    real_numeric_type(value, name)?;
     if let Some((_, values)) = float_buffer(py, value, 1, name)? {
         finite_values(&values, name)?;
         return Ok(Array1::from(values));
@@ -92,11 +127,10 @@ fn vector(py: Python<'_>, value: &PyAny, name: &str) -> PyResult<Array1<f64>> {
         .into_iter()
         .enumerate()
         .map(|(index, item)| {
-            if !item.is_instance_of::<PyBool>() {
-                if let Ok(number) = item.extract::<f64>() {
-                    if number.is_finite() {
-                        return Ok(number);
-                    }
+            real_numeric_type(item, name)?;
+            if let Ok(number) = item.extract::<f64>() {
+                if number.is_finite() {
+                    return Ok(number);
                 }
             }
             Err(PyValueError::new_err(format!(
@@ -126,6 +160,7 @@ fn matrix(
     name: &str,
     dimensions: Option<usize>,
 ) -> PyResult<Array2<f64>> {
+    real_numeric_type(value, name)?;
     if let Some((shape, values)) = float_buffer(py, value, 2, name)? {
         if let Some(expected) = dimensions {
             check_dimensions(shape[1], expected, name)?;

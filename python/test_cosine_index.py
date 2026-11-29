@@ -148,6 +148,34 @@ class CosineIndexTests(unittest.TestCase):
 
 @unittest.skipIf(np is None, "NumPy is optional; native sequences remain supported")
 class CosineIndexNumpyTests(unittest.TestCase):
+    def test_complex_and_boolean_inputs_cannot_lose_type_information(self):
+        index = fvs.CosineIndex([[1.0, 2.0]])
+        wrappers = [list, np.array, lambda values: np.array(values, dtype=object)]
+        for invalid in [np.complex64(1 + 4j), np.complex128(2 + 0j),
+                        np.bool_(True), complex(1, 0)]:
+            for wrap in wrappers:
+                # Both coordinates retain the invalid type: mixing a NumPy
+                # boolean with a float would promote it before the API sees it.
+                query = wrap([invalid, invalid])
+                queries = wrap([[invalid, invalid]])
+                with self.subTest(value=invalid, wrapper=wrap):
+                    with self.assertRaises(ValueError):
+                        fvs.CosineIndex(queries)
+                    with self.assertRaises(ValueError):
+                        index.scores(query)
+                    with self.assertRaises(ValueError):
+                        index.top_k(query, 0)
+                    with self.assertRaises(ValueError):
+                        index.scores_many(queries)
+                    with self.assertRaises(ValueError):
+                        index.top_k_many(queries, 0)
+        for dtype in [np.complex64, np.complex128, np.bool_]:
+            with self.subTest(empty_dtype=dtype):
+                with self.assertRaises(ValueError):
+                    fvs.CosineIndex(np.empty((0, 2), dtype=dtype))
+                with self.assertRaises(ValueError):
+                    index.top_k_many(np.empty((0, 2), dtype=dtype), 0)
+
     def test_numpy_layouts_dtypes_and_readonly_buffers(self):
         corpus = np.array([[float((row * 3 + col * col) % 13) - 6.0
                             for col in range(18)] for row in range(11)])

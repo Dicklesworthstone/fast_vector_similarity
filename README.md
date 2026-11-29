@@ -360,12 +360,14 @@ values are promoted to float64. Nonnative-endian NumPy arrays use numeric
 conversion. An empty two-dimensional array retains its column count. An optional
 `dimensions` argument must agree with the corpus shape.
 
-All supplied Python coordinates must be finite. Wrong dimensions and invalid
+All supplied Python coordinates must be finite real numbers; complex and boolean
+inputs are rejected, including NumPy scalars and arrays. Wrong dimensions and invalid
 coordinates raise `ValueError`, including with `k=0`; every query row is validated.
 Zero vectors have undefined cosine scores: `scores` returns `None` at their
 original positions, and `top_k` excludes them. Ties prefer the smaller original
 row index. `k` defaults to 10, and values larger than the corpus return every
-finite match. An empty or zero query produces no ranked matches.
+finite match. A zero query produces no ranked matches. An empty query is valid
+for a zero-dimensional index and also produces no ranked matches.
 
 Changing the original corpus after construction does not change the index.
 Python buffers are copied while holding the GIL, and numerical computation
@@ -396,6 +398,13 @@ including extreme finite values and subnormals. Index storage is
 `O(rows * dimensions)`, plus one norm per row. Each search still scans the
 complete corpus; this is an exact cosine index with no approximate-neighbor
 recall tradeoff. The existing batch JSON API remains available for every metric.
+
+To compare repeated searches with the existing JSON API, run
+`python python/benchmark_cosine_index.py --threads 4 --repeats 9` from the repository
+after building the release extension and installing NumPy. The benchmark uses
+the bundled Shakespeare embeddings and a seeded synthetic corpus, verifies
+rankings against both the existing API and NumPy, and reports index construction
+separately from query latency. Its preencoded JSON baseline excludes serialization.
 
 ### Reproducible random sampling
 
@@ -436,6 +445,75 @@ Rust computes, allowing other Python threads to progress. Pairwise and bootstrap
 selectors must name a supported measure or `"all"`; unknown names and non-string
 selectors raise `ValueError`. For those functions, an absent or `null` selector
 continues to mean all measures; the batch function defaults to cosine.
+
+### Bootstrap percentile intervals
+
+Add `confidence_level` to a bootstrap request to return percentile bounds and
+replicate counts alongside the existing trimmed mean and standard deviation:
+
+```python
+import json
+import fast_vector_similarity as fvs
+
+x = [float(i + 1) for i in range(40)]
+y = [float(i + 1 + (i * 7) % 11) for i in range(40)]
+params = {
+    "x": x,
+    "y": y,
+    "sample_size": len(x),
+    "number_of_bootstraps": 499,
+    "similarity_measure": "cosine_similarity",
+    "seed": 42,
+    "confidence_level": 0.95,
+}
+result = json.loads(fvs.py_compute_bootstrapped_similarity_stats(json.dumps(params)))
+interval = result["bootstrap_intervals"]["cosine_similarity"]
+print(interval["lower"], interval["upper"])
+print(interval["finite_replicates"], interval["undefined_replicates"])
+```
+
+The confidence level must be a finite number strictly between zero and one.
+Omitting it, or setting it to `null`, preserves the existing response format.
+With intervals enabled, the response adds `confidence_level` and
+`bootstrap_intervals`, containing one entry per selected measure:
+
+| Interval field | Meaning |
+| --- | --- |
+| `lower` | Lower percentile bound, or `null` when undefined |
+| `upper` | Upper percentile bound, or `null` when undefined |
+| `finite_replicates` | Number of finite bootstrap scores |
+| `undefined_replicates` | Number of undefined bootstrap scores |
+
+For confidence `0.95`, the bounds are the 2.5th and 97.5th percentiles of the
+**complete, untrimmed** bootstrap distribution. Quantiles use linear interpolation
+at positions `p * (B - 1)` in the sorted scores. The existing mean and population
+standard deviation still describe the scores retained after removing
+`floor(B / 4)` from each tail. All outputs use the same paired resamples and metric
+streams, so enabling intervals or changing confidence does not change seeded
+scores. Each replicate is evaluated once.
+
+Any undefined replicate makes both interval bounds `null`; undefined scores are
+counted and never silently discarded. Fewer than two replicates also produce
+`null` bounds and summaries. One requested replicate is evaluated to provide
+accurate counts. Empty source vectors treat every requested replicate as
+undefined without evaluation. Python retains its existing requirement for
+positive sample sizes and bootstrap counts.
+
+For an ordinary n-out-of-n bootstrap, use `sample_size == len(x)`. Another size
+describes the statistic at that resample size and requires separate calibration
+for inference. These percentile bounds describe the sampled statistic;
+the trimmed summary is a separate quantity. Nominal confidence does not
+guarantee coverage, especially with small or degenerate samples, few replicates,
+dependent observations, or randomness inside approximate measures.
+
+Rust callers can use
+`compute_bootstrapped_similarity_stats_with_intervals(x, y, sample_size,
+number_of_bootstraps, similarity_measure, seed, confidence_level)`, where `seed`
+is `Option<u64>`. It returns `Result<Value, BootstrapIntervalError>` and preserves
+the equal-length assertion of the existing APIs. Invalid source values or a zero
+sample size mark all requested replicates undefined; zero requested replicates
+return zero counts. The original Rust bootstrap functions retain their signatures
+and result fields.
 
 ### Non-finite and undefined values
 

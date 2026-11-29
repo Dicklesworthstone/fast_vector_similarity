@@ -9,7 +9,10 @@ mod stats;
 pub use cosine::cosine_similarity;
 pub use index::CosineIndex;
 pub use search::{batch_similarity, top_k_similarity, SimilarityMatch};
-pub use stats::{score_similarity, ParseSimilarityMeasureError, SimilarityMeasure};
+pub use stats::{
+    compute_bootstrapped_similarity_stats_with_intervals, score_similarity,
+    BootstrapIntervalError, ParseSimilarityMeasureError, SimilarityMeasure,
+};
 
 use ndarray::prelude::*;
 use ndarray::Array1;
@@ -562,6 +565,16 @@ fn parse_seed(params: &Value) -> PyResult<Option<u64>> {
     }
 }
 
+fn parse_confidence_level(params: &Value) -> PyResult<Option<f64>> {
+    match params.get("confidence_level") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_f64()
+            .filter(|level| level.is_finite() && *level > 0.0 && *level < 1.0)
+            .map(Some)
+            .ok_or_else(|| PyValueError::new_err(BootstrapIntervalError.to_string())),
+    }
+}
+
 fn parse_vector(params: &Value, name: &str) -> PyResult<Array1<f64>> {
     let values = params[name].as_array().ok_or_else(|| {
         PyValueError::new_err(format!("{name} must be an array of finite numbers"))
@@ -664,12 +677,18 @@ fn py_compute_bootstrapped_similarity_stats(py: Python, json_params: &str) -> Py
     let number_of_bootstraps = parse_positive_size(&params, "number_of_bootstraps")?;
     let similarity_measure = parse_similarity_measure(&params)?;
     let seed = parse_seed(&params)?;
+    let confidence_level = parse_confidence_level(&params)?;
 
-    Ok(py.allow_threads(|| {
-        stats::bootstrap_stats(
-            &x, &y, sample_size, number_of_bootstraps, similarity_measure, seed,
-        ).to_string()
-    }))
+    py.allow_threads(|| {
+        match confidence_level {
+            Some(level) => compute_bootstrapped_similarity_stats_with_intervals(
+                &x, &y, sample_size, number_of_bootstraps, similarity_measure, seed, level,
+            ).map(|result| result.to_string()),
+            None => Ok(stats::bootstrap_stats(
+                &x, &y, sample_size, number_of_bootstraps, similarity_measure, seed,
+            ).to_string()),
+        }
+    }).map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
 /// Score a query against candidate rows in one Python/Rust call. An optional

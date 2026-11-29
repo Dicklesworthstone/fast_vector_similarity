@@ -193,25 +193,158 @@ pub(crate) fn bootstrap_stats(
     selection: Option<&str>,
     seed: Option<u64>,
 ) -> Value {
+    bootstrap_stats_impl(
+        x, y, sample_size, number_of_bootstraps, selection, seed, None,
+    )
+}
+
+/// The requested bootstrap confidence level is not a finite number strictly
+/// between zero and one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BootstrapIntervalError;
+
+impl fmt::Display for BootstrapIntervalError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("confidence_level must be a finite number strictly between 0 and 1")
+    }
+}
+
+impl Error for BootstrapIntervalError {}
+
+/// Computes the existing trimmed bootstrap summaries together with percentile
+/// intervals from the complete, untrimmed paired-bootstrap distribution.
+///
+/// The result adds `confidence_level` and `bootstrap_intervals` to the usual
+/// result. Each selected measure's interval contains `lower`, `upper`,
+/// `finite_replicates`, and `undefined_replicates`. Bounds use linear
+/// interpolation at probabilities `(1 - confidence_level) / 2` and
+/// `1 - (1 - confidence_level) / 2`, with positions `p * (B - 1)` in the sorted
+/// sample. A finite confidence level strictly between zero and one is required.
+///
+/// Any undefined replicate makes both bounds null; undefined scores are never
+/// discarded before calculating an interval. Fewer than two replicates also
+/// produce null bounds and summaries. A single requested replicate is evaluated
+/// so its finite/undefined count is meaningful. Empty or non-finite source
+/// vectors and a zero sample size cause all requested replicates to be treated
+/// as undefined without evaluating them. Zero replicates produce zero counts.
+/// Input vector lengths must match, as for the existing bootstrap APIs.
+///
+/// The seed, paired samples, metric streams, trimmed mean, and population
+/// standard deviation match the existing seeded API. Intervals use the same
+/// score matrix; they do not repeat resampling or metric evaluation. These are
+/// ordinary percentile intervals for the sampled statistic, not intervals for
+/// the trimmed mean, bias-corrected intervals, or a guarantee of coverage.
+/// Use `sample_size == x.len()` for an ordinary n-out-of-n bootstrap; a different
+/// size describes the statistic at that resample size and requires separate
+/// inferential calibration.
+/// Small or degenerate samples, small replicate counts, and metric-internal
+/// random approximations can affect their interpretation and coverage.
+pub fn compute_bootstrapped_similarity_stats_with_intervals(
+    x: &Array1<f64>,
+    y: &Array1<f64>,
+    sample_size: usize,
+    number_of_bootstraps: usize,
+    similarity_measure: Option<&str>,
+    seed: Option<u64>,
+    confidence_level: f64,
+) -> Result<Value, BootstrapIntervalError> {
+    if !confidence_level.is_finite() || confidence_level <= 0.0 || confidence_level >= 1.0 {
+        return Err(BootstrapIntervalError);
+    }
+    Ok(bootstrap_stats_impl(
+        x,
+        y,
+        sample_size,
+        number_of_bootstraps,
+        similarity_measure,
+        seed,
+        Some(confidence_level),
+    ))
+}
+
+// Values must be finite and sorted, with at least two observations. Interpolate
+// between adjacent order statistics; never trim the sample used for an interval.
+fn interpolated_quantile(sorted: &[f64], probability: f64) -> f64 {
+    let position = probability * (sorted.len() - 1) as f64;
+    let lower = position.floor() as usize;
+    let fraction = position - lower as f64;
+    if fraction == 0.0 || lower + 1 == sorted.len() {
+        return sorted[lower];
+    }
+    let left = sorted[lower];
+    let right = sorted[lower + 1];
+    if left.signum() == right.signum() {
+        left + (right - left) * fraction
+    } else {
+        // Avoid overflowing the difference for finite values of opposite sign.
+        left * (1.0 - fraction) + right * fraction
+    }
+}
+
+fn percentile_interval(values: &Array1<f64>, confidence_level: f64) -> Value {
+    let finite = values.iter().filter(|value| value.is_finite()).count();
+    let undefined = values.len() - finite;
+    let (lower, upper) = if undefined == 0 && values.len() >= 2 {
+        let mut sorted = values.to_vec();
+        sorted.par_sort_by(|left, right| left.partial_cmp(right).unwrap());
+        let tail = (1.0 - confidence_level) / 2.0;
+        (
+            json!(interpolated_quantile(&sorted, tail)),
+            json!(interpolated_quantile(&sorted, 1.0 - tail)),
+        )
+    } else {
+        (Value::Null, Value::Null)
+    };
+    json!({
+        "lower": lower,
+        "upper": upper,
+        "finite_replicates": finite,
+        "undefined_replicates": undefined,
+    })
+}
+
+fn bootstrap_stats_impl(
+    x: &Array1<f64>,
+    y: &Array1<f64>,
+    sample_size: usize,
+    number_of_bootstraps: usize,
+    selection: Option<&str>,
+    seed: Option<u64>,
+    confidence_level: Option<f64>,
+) -> Value {
     assert_eq!(x.len(), y.len());
     let measures = selected_measures(selection);
     let mut result = json!({
         "number_of_bootstraps": number_of_bootstraps,
         "sample_size": sample_size,
     });
+    if let Some(confidence_level) = confidence_level {
+        result["confidence_level"] = json!(confidence_level);
+        result["bootstrap_intervals"] = json!({});
+    }
     if measures.is_empty() {
         return result;
     }
-    // Validate every source observation before sampling. Fewer than two
-    // replicates cannot produce a summary, so avoid doing expensive work then.
+    // Validate every source observation before sampling. The legacy API skips
+    // evaluation with fewer than two replicates; the interval API evaluates a
+    // single replicate to report its finite/undefined count truthfully.
     if x.is_empty()
         || sample_size == 0
-        || number_of_bootstraps < 2
+        || number_of_bootstraps == 0
+        || (number_of_bootstraps < 2 && confidence_level.is_none())
         || has_non_finite(x.iter().chain(y.iter()))
     {
         for measure in measures {
             result[measure.as_str()] = Value::Null;
             result[format!("stdev_{measure}")] = Value::Null;
+            if confidence_level.is_some() {
+                result["bootstrap_intervals"][measure.as_str()] = json!({
+                    "lower": null,
+                    "upper": null,
+                    "finite_replicates": 0,
+                    "undefined_replicates": number_of_bootstraps,
+                });
+            }
         }
         return result;
     }
@@ -250,6 +383,74 @@ pub(crate) fn bootstrap_stats(
         let (mean, stdev) = compute_average_and_stdev_of_25th_to_75th_percentile_func(&values);
         result[measure.as_str()] = json!(mean);
         result[format!("stdev_{measure}")] = json!(stdev);
+        if let Some(confidence_level) = confidence_level {
+            result["bootstrap_intervals"][measure.as_str()] =
+                percentile_interval(&values, confidence_level);
+        }
     }
     result
+}
+
+#[cfg(test)]
+mod interval_tests {
+    use super::{interpolated_quantile, percentile_interval};
+    use ndarray::Array1;
+    use serde_json::json;
+
+    #[test]
+    fn percentile_bounds_interpolate_the_full_untrimmed_distribution() {
+        // For B=8, the 25th and 75th percentile positions are 1.75 and 5.25;
+        // the 5th and 95th positions are 0.35 and 6.65. These expectations are
+        // calculated from fixed order statistics, independently of resampling.
+        let values = Array1::from(vec![-100.0, -4.0, -1.0, 0.0, 2.0, 3.0, 5.0, 100.0]);
+        for (confidence, lower, upper) in [(0.5, -1.75, 3.5), (0.9, -66.4, 66.75)] {
+            let interval = percentile_interval(&values, confidence);
+            assert!((interval["lower"].as_f64().unwrap() - lower).abs() < 1e-12);
+            assert!((interval["upper"].as_f64().unwrap() - upper).abs() < 1e-12);
+            assert_eq!(interval["finite_replicates"], 8);
+            assert_eq!(interval["undefined_replicates"], 0);
+            let reversed = Array1::from_iter(values.iter().rev().copied());
+            assert_eq!(percentile_interval(&reversed, confidence), interval);
+        }
+        // Two replicates require interpolation, not selection of endpoint ranks.
+        assert_eq!(
+            percentile_interval(&Array1::from(vec![10.0, -10.0]), 0.5),
+            json!({"lower": -5.0, "upper": 5.0, "finite_replicates": 2,
+                   "undefined_replicates": 0}),
+        );
+    }
+
+    #[test]
+    fn an_undefined_tail_is_counted_and_invalidates_both_bounds() {
+        for undefined in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let values = Array1::from(vec![undefined, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0]);
+            assert_eq!(
+                percentile_interval(&values, 0.5),
+                json!({"lower": null, "upper": null, "finite_replicates": 7,
+                       "undefined_replicates": 1}),
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_rounding_and_extreme_finite_values_keep_bounds_defined() {
+        let sorted = [-f64::MAX, f64::MAX];
+        assert_eq!(interpolated_quantile(&sorted, 0.0), -f64::MAX);
+        assert_eq!(interpolated_quantile(&sorted, 1.0), f64::MAX);
+        assert_eq!(interpolated_quantile(&sorted, 0.5), 0.0);
+
+        // The smallest positive confidence rounds both probabilities to 0.5;
+        // the largest confidence below 1 can round the upper probability to 1.
+        // The median and last order statistic must remain valid in both cases.
+        let values = Array1::from(vec![-1.0, 0.0, 1.0]);
+        let narrow = percentile_interval(&values, f64::from_bits(1));
+        assert_eq!(narrow["lower"], 0.0);
+        assert_eq!(narrow["upper"], 0.0);
+        let wide = percentile_interval(&values, f64::from_bits(1.0_f64.to_bits() - 1));
+        assert!(wide["lower"].as_f64().unwrap() >= -1.0);
+        assert!(wide["lower"].as_f64().unwrap() < 0.0);
+        assert_eq!(wide["upper"], 1.0);
+        assert_eq!(wide["finite_replicates"], 3);
+        assert_eq!(wide["undefined_replicates"], 0);
+    }
 }
