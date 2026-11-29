@@ -417,9 +417,10 @@ a snapshot of the candidate matrix and fixes the metric at construction. Cosine
 is the default; its candidate scaling and compensated norms are computed once.
 Each search then prepares its query and computes compensated dot products against
 the cached corpus. Spearman indexes similarly cache centered average ranks and
-their norms, so later queries do not re-sort the candidate rows. Other measures
-use the shared metric implementation and the same seeded row streams as the JSON
-batch API.
+their norms, so later queries do not re-sort the candidate rows. NMI and JSD
+indexes store compact bin labels and marginal statistics instead of the raw
+floating-point corpus. Every path uses the shared metric implementation and the
+same seeded row streams as the JSON batch API.
 
 ```python
 import numpy as np
@@ -525,6 +526,60 @@ prepared-index paths in the same process, verifies identical outputs before
 timing, and reports construction separately from repeated query latency. It
 accepts corpus size, dimensionality, query count, repetitions, and worker count;
 run it through the repository's DSR quality workflow.
+
+### Prepared NMI and JSD search
+
+Indexes for `"normalized_mutual_information"` and
+`"jensen_shannon_dependency_measure"` prepare the fixed 20-bin discretization
+once per corpus row. Each query is binned once, and comparisons reuse the
+candidate labels, marginal probabilities, and entropy.
+
+```python
+corpus = [[0, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0], [0, 0, 1, 1, 2, 2]]
+query = [0, 1, 1, 2, 3, 5]
+
+nmi = fvs.SimilarityIndex(corpus, "normalized_mutual_information")
+scores = nmi.scores(query)
+matches = nmi.top_k(query, 2, candidate_indices=[0, 2])
+
+jsd = fvs.SimilarityIndex(corpus, "jensen_shannon_dependency_measure")
+replayed = jsd.top_k_many(
+    corpus, 2, seed=42, exclude_indices=list(range(len(corpus))),
+)
+assert replayed == jsd.top_k_many(
+    corpus, 2, seed=42, exclude_indices=list(range(len(corpus))),
+)
+```
+
+The persistent coordinate payload falls from eight-byte floats to **one-byte bin
+labels**, plus 20 marginal probabilities, one entropy, and container metadata
+per valid row. The original floating-point corpus is released after construction;
+it is not retained alongside the prepared data. Construction temporarily holds
+the input matrix and the growing prepared representation. Total memory savings
+depend on dimensionality because each row also has fixed metadata.
+
+NMI comparisons need one fixed 400-cell joint histogram. JSD uses a fixed joint
+histogram and a fresh copy of the candidate's compact labels for its shuffled
+baseline. Cached labels and marginals are immutable, so searches can share the
+same index concurrently. Preparation and scoring preserve the existing bin
+boundaries, entropy/divergence arithmetic order, constant-vector conventions,
+and seeded results. In particular, a filtered row keeps its original batch
+stream, followed by the same JSD stream used by scalar dispatch; filtering or
+regrouping queries does not alter its seeded score.
+
+Raw batch searches reuse the prepared query too, while preparing each raw
+candidate on demand. Scalar NMI retains a streaming path with fixed-size
+histograms and no per-observation label allocation; it shares entropy and
+normalization with the prepared kernel. Empty or non-finite Rust rows remain at their original positions with
+undefined scores; Python still rejects non-finite input. Constant rows are valid
+prepared data: NMI is undefined when both vectors have zero entropy, while JSD
+retains its existing zero-dependence convention.
+
+`examples/benchmark_histogram_index.rs` compares native Rust raw batch scoring
+with prepared NMI/JSD indexes, reports construction separately, and checks exact
+score bits before timing. Its default workload uses 512 rows, 1,536 coordinates,
+four queries, seven alternating repetitions, and two workers. Run it through
+the repository's DSR quality workflow.
 
 ### Streaming exact top-k for large corpora
 

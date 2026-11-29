@@ -1,6 +1,7 @@
 //! Reusable immutable corpora for single-query and many-query exact search.
 
 use crate::cosine::prepare_in_place as prepare_cosine;
+use crate::histogram::PreparedHistogram;
 use crate::search::{
     select_top_k_filtered, validate_dimensions, validate_many_exclusions, QueryScorer, SearchError,
     SearchOptions,
@@ -19,8 +20,10 @@ use rayon::prelude::*;
 /// For Spearman, construction replaces rows with centered average ranks and
 /// caches their norms. Each subsequent query is ranked once; candidate scoring
 /// is an O(dimensions) dot product with no repeated sorting or row allocation.
-/// Other measures retain the original coordinates and use the same dispatch
-/// and per-candidate random streams as [`crate::batch_similarity`].
+/// NMI and JSD replace raw coordinates with compact bin labels and cached
+/// marginal statistics. No original f64 corpus is retained for those measures.
+/// Other measures retain original coordinates. Every path preserves the same
+/// per-candidate random streams as [`crate::batch_similarity`].
 ///
 /// This is an exact scan, not an approximate-nearest-neighbor data structure.
 /// Each measure retains its own documented sampling or approximation. Reversed,
@@ -32,9 +35,21 @@ use rayon::prelude::*;
 /// many-query methods it is reused independently for each query, so regrouping
 /// or reordering queries does not change any query's seeded results.
 pub struct SimilarityIndex {
-    candidates: Array2<f64>,
+    corpus: Corpus,
     measure: SimilarityMeasure,
-    prepared_norms: Option<Vec<f64>>,
+}
+
+// Fixed-metric storage owns exactly one representation of the corpus. The
+// histogram variant deliberately drops the original f64 matrix after binning.
+enum Corpus {
+    Coordinates {
+        candidates: Array2<f64>,
+        prepared_norms: Option<Vec<f64>>,
+    },
+    Histograms {
+        rows: Vec<Option<PreparedHistogram>>,
+        dimensions: usize,
+    },
 }
 
 impl SimilarityIndex {
@@ -42,8 +57,27 @@ impl SimilarityIndex {
     /// Construction costs O(rows * dimensions) for cosine and
     /// O(rows * dimensions * log dimensions) for Spearman. Both replace the
     /// owned coordinates in place and retain one additional norm per row.
+    /// NMI and JSD construction costs O(rows * dimensions) plus fixed-size
+    /// marginal work. Their persistent coordinate payload is one byte per
+    /// observation plus per-row marginal metadata, with no raw f64 matrix.
     /// Other metrics need no preparation or auxiliary corpus copy.
     pub fn new(mut candidates: Array2<f64>, measure: SimilarityMeasure) -> Self {
+        if matches!(
+            measure,
+            SimilarityMeasure::NormalizedMutualInformation
+                | SimilarityMeasure::JensenShannonDependencyMeasure
+        ) {
+            let dimensions = candidates.ncols();
+            let rows = candidates
+                .axis_iter(Axis(0))
+                .into_par_iter()
+                .map(PreparedHistogram::new)
+                .collect();
+            return Self {
+                corpus: Corpus::Histograms { rows, dimensions },
+                measure,
+            };
+        }
         let prepared_norms = if measure == SimilarityMeasure::CosineSimilarity {
             Some(
                 candidates
@@ -64,15 +98,20 @@ impl SimilarityIndex {
             None
         };
         Self {
-            candidates,
+            corpus: Corpus::Coordinates {
+                candidates,
+                prepared_norms,
+            },
             measure,
-            prepared_norms,
         }
     }
 
     /// The number of corpus rows, including rows with undefined scores.
     pub fn len(&self) -> usize {
-        self.candidates.nrows()
+        match &self.corpus {
+            Corpus::Coordinates { candidates, .. } => candidates.nrows(),
+            Corpus::Histograms { rows, .. } => rows.len(),
+        }
     }
 
     /// Whether the corpus has no rows.
@@ -82,7 +121,10 @@ impl SimilarityIndex {
 
     /// The number of coordinates per row, including for an empty corpus.
     pub fn dimensions(&self) -> usize {
-        self.candidates.ncols()
+        match &self.corpus {
+            Corpus::Coordinates { candidates, .. } => candidates.ncols(),
+            Corpus::Histograms { dimensions, .. } => *dimensions,
+        }
     }
 
     /// The fixed measure used by every search on this index.
@@ -99,8 +141,18 @@ impl SimilarityIndex {
     }
 
     fn score(&self, scorer: &QueryScorer<'_>, index: usize) -> f64 {
-        let norm = self.prepared_norms.as_ref().map(|norms| norms[index]);
-        scorer.score(index, self.candidates.row(index), norm)
+        match &self.corpus {
+            Corpus::Coordinates {
+                candidates,
+                prepared_norms,
+            } => {
+                let norm = prepared_norms.as_ref().map(|norms| norms[index]);
+                scorer.score(index, candidates.row(index), norm)
+            }
+            Corpus::Histograms { rows, .. } => rows[index]
+                .as_ref()
+                .map_or(f64::NAN, |candidate| scorer.score_histogram(index, candidate)),
+        }
     }
 
     /// Score every corpus row in parallel, preserving original row order.

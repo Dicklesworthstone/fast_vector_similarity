@@ -118,6 +118,13 @@ pub(crate) fn derive_seed(seed: u64, stream: u64, index: u64) -> u64 {
     mix(mix(seed ^ stream) ^ index.wrapping_add(0x9e37_79b9_7f4a_7c15))
 }
 
+// Keep scalar and prepared JSD on exactly the same named random stream.
+// The caller first derives a batch row seed when scoring a corpus candidate.
+pub(crate) fn jsd_rng(seed: Option<u64>) -> StdRng {
+    let seed = seed.unwrap_or_else(rand::random);
+    StdRng::seed_from_u64(derive_seed(seed, JSD_STREAM, 0))
+}
+
 /// Evaluates one typed measure, with optional reproducible randomness.
 ///
 /// The same seed gives the same sampling/permutation stream in this library
@@ -139,9 +146,7 @@ pub fn score_similarity(
             approximate_distance_correlation_with_rng(x, y, &mut rng)
         }
         SimilarityMeasure::JensenShannonDependencyMeasure => {
-            let seed = seed.unwrap_or_else(rand::random);
-            let mut rng = StdRng::seed_from_u64(derive_seed(seed, JSD_STREAM, 0));
-            jensen_shannon_dependency_measure_with_rng(x, y, &mut rng)
+            jensen_shannon_dependency_measure_with_rng(x, y, &mut jsd_rng(seed))
         }
         SimilarityMeasure::HoeffdingD => exact_hoeffdings_d_func(x, y),
         SimilarityMeasure::NormalizedMutualInformation => normalized_mutual_information(x, y),

@@ -1,6 +1,7 @@
 //! Parallel query-to-corpus scoring and bounded-storage exact top-k search.
 
 use crate::cosine::PreparedCosine;
+use crate::histogram::PreparedHistogram;
 use crate::spearman::PreparedSpearman;
 use crate::{score_similarity, SimilarityMeasure};
 use ndarray::{Array1, Array2, ArrayView1};
@@ -187,12 +188,19 @@ pub(crate) fn validate_many_exclusions(
     Ok(())
 }
 
+enum QueryPreparation {
+    Invalid,
+    Raw,
+    Cosine(PreparedCosine),
+    Spearman(PreparedSpearman),
+    Histogram(PreparedHistogram),
+}
+
 pub(crate) struct QueryScorer<'a> {
     query: Cow<'a, Array1<f64>>,
     measure: SimilarityMeasure,
     seed: Option<u64>,
-    cosine: Option<PreparedCosine>,
-    spearman: Option<PreparedSpearman>,
+    preparation: QueryPreparation,
     pub(crate) valid_query: bool,
 }
 
@@ -210,29 +218,31 @@ impl<'a> QueryScorer<'a> {
         measure: SimilarityMeasure,
         seed: Option<u64>,
     ) -> Self {
-        let cosine = if measure == SimilarityMeasure::CosineSimilarity {
-            PreparedCosine::new(query.iter().copied())
-        } else {
-            None
-        };
-        let spearman = if measure == SimilarityMeasure::SpearmanRho {
-            PreparedSpearman::new(query.iter().copied())
-        } else {
-            None
-        };
-        let valid_query = match measure {
-            SimilarityMeasure::CosineSimilarity => cosine.is_some(),
-            SimilarityMeasure::SpearmanRho => spearman.is_some(),
-            _ => !query.is_empty() && query.iter().all(|value| value.is_finite()),
-        };
+        let preparation = match measure {
+            SimilarityMeasure::CosineSimilarity => PreparedCosine::new(query.iter().copied())
+                .map(QueryPreparation::Cosine),
+            SimilarityMeasure::SpearmanRho => PreparedSpearman::new(query.iter().copied())
+                .map(QueryPreparation::Spearman),
+            SimilarityMeasure::NormalizedMutualInformation
+            | SimilarityMeasure::JensenShannonDependencyMeasure =>
+                PreparedHistogram::new(query.view()).map(QueryPreparation::Histogram),
+            _ => (!query.is_empty() && query.iter().all(|value| value.is_finite()))
+                .then_some(QueryPreparation::Raw),
+        }
+        .unwrap_or(QueryPreparation::Invalid);
+        let valid_query = !matches!(&preparation, QueryPreparation::Invalid);
         Self {
             query,
             measure,
             seed,
-            cosine,
-            spearman,
+            preparation,
             valid_query,
         }
+    }
+
+    fn candidate_seed(&self, index: usize) -> Option<u64> {
+        self.seed
+            .map(|seed| crate::stats::derive_seed(seed, BATCH_STREAM, index as u64))
     }
 
     pub(crate) fn score(
@@ -241,33 +251,41 @@ impl<'a> QueryScorer<'a> {
         candidate: ArrayView1<'_, f64>,
         prepared_norm: Option<f64>,
     ) -> f64 {
-        if self.measure == SimilarityMeasure::CosineSimilarity {
-            return self
-                .cosine
-                .as_ref()
-                .map_or(f64::NAN, |query| match prepared_norm {
-                    Some(norm) => query.score_prepared(candidate.iter().copied(), norm),
-                    None => query.score(candidate.iter().copied()),
-                });
+        match &self.preparation {
+            QueryPreparation::Invalid => f64::NAN,
+            QueryPreparation::Cosine(query) => match prepared_norm {
+                Some(norm) => query.score_prepared(candidate.iter().copied(), norm),
+                None => query.score(candidate.iter().copied()),
+            },
+            QueryPreparation::Spearman(query) => match prepared_norm {
+                Some(norm) => query.score_prepared(candidate.iter().copied(), norm),
+                None => query.score(candidate.iter().copied()),
+            },
+            QueryPreparation::Histogram(_) => PreparedHistogram::new(candidate)
+                .map_or(f64::NAN, |candidate| self.score_histogram(index, &candidate)),
+            QueryPreparation::Raw => score_similarity(
+                self.query.as_ref(),
+                &candidate.to_owned(),
+                self.measure,
+                self.candidate_seed(index),
+            ),
         }
-        if self.measure == SimilarityMeasure::SpearmanRho {
-            return self
-                .spearman
-                .as_ref()
-                .map_or(f64::NAN, |query| match prepared_norm {
-                    Some(norm) => query.score_prepared(candidate.iter().copied(), norm),
-                    None => query.score(candidate.iter().copied()),
-                });
+    }
+
+    /// Score cached labels while preserving original row IDs and the scalar
+    /// JSD stream. Neither query nor candidate discretization is repeated.
+    pub(crate) fn score_histogram(&self, index: usize, candidate: &PreparedHistogram) -> f64 {
+        let QueryPreparation::Histogram(query) = &self.preparation else {
+            return f64::NAN;
+        };
+        match self.measure {
+            SimilarityMeasure::NormalizedMutualInformation => query.nmi(candidate),
+            SimilarityMeasure::JensenShannonDependencyMeasure => {
+                let mut rng = crate::stats::jsd_rng(self.candidate_seed(index));
+                query.jsd_with_rng(candidate, &mut rng)
+            }
+            _ => unreachable!("histogram preparation requires a histogram metric"),
         }
-        let seed = self
-            .seed
-            .map(|seed| crate::stats::derive_seed(seed, BATCH_STREAM, index as u64));
-        score_similarity(
-            self.query.as_ref(),
-            &candidate.to_owned(),
-            self.measure,
-            seed,
-        )
     }
 }
 
@@ -292,9 +310,10 @@ impl QueryScorer<'static> {
 /// A seed assigns a distinct deterministic stream to each original row index,
 /// independent of Rayon worker scheduling. The same seed and corpus produce
 /// matching scores in this function and [`top_k_similarity`]. Reordering the
-/// corpus changes the random streams assigned to its rows. Cosine and Spearman
-/// prepare the query once and read candidate coordinates without a row copy.
-/// Spearman still ranks each raw candidate; reusable indexes cache those ranks.
+/// corpus changes the random streams assigned to its rows. Cosine, Spearman,
+/// NMI, and JSD prepare the query once without copying raw candidate coordinates.
+/// Raw candidates still need preparation; reusable indexes cache their norms,
+/// centered ranks, or compact histogram labels and marginals.
 pub fn batch_similarity(
     query: &Array1<f64>,
     candidates: &Array2<f64>,

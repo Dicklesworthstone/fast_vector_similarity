@@ -3,6 +3,7 @@ mod cosine_index;
 mod distance;
 mod distance_fast;
 mod hoeffding;
+mod histogram;
 mod index;
 mod python_index;
 mod python_stats;
@@ -28,7 +29,6 @@ pub use stats::{
 use ndarray::prelude::*;
 use ndarray::Array1;
 use rayon::prelude::*;
-use rand::prelude::SliceRandom;
 use rand::seq::IteratorRandom;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -50,7 +50,7 @@ struct FiniteRange {
 }
 
 impl FiniteRange {
-    fn new(values: &Array1<f64>) -> Self {
+    fn new<S: ndarray::Data<Elem = f64>>(values: &ndarray::ArrayBase<S, Ix1>) -> Self {
         let (minimum, maximum) = values.iter().fold(
             (f64::INFINITY, f64::NEG_INFINITY),
             |(min, max), &value| (min.min(value), max.max(value)),
@@ -238,72 +238,13 @@ pub fn jensen_shannon_dependency_measure_with_rng<R: rand::Rng + ?Sized>(
     rng: &mut R,
 ) -> f64 {
     assert_eq!(x.len(), y.len());
-    if x.is_empty() || has_non_finite(x.iter().chain(y.iter())) {
-        return f64::NAN;
+    match (
+        histogram::PreparedHistogram::new(x.view()),
+        histogram::PreparedHistogram::new(y.view()),
+    ) {
+        (Some(x), Some(y)) => x.jsd_with_rng(&y, rng),
+        _ => f64::NAN,
     }
-    let n = x.len() as f64;
-    let num_bins: usize = 20;
-    let x_range = FiniteRange::new(x);
-    let y_range = FiniteRange::new(y);
-    let x_bins: Vec<usize> = x.iter().map(|&value| x_range.bin(value, num_bins)).collect();
-    let mut y_bins: Vec<usize> = y.iter().map(|&value| y_range.bin(value, num_bins)).collect();
-
-    let compute_jsd = |y_bins: &[usize]| -> f64 {
-
-        let mut joint_hist = vec![vec![0f64; num_bins]; num_bins];
-        let mut x_hist = vec![0f64; num_bins];
-        let mut y_hist = vec![0f64; num_bins];
-
-        x_bins.iter().zip(y_bins.iter()).for_each(|(&x_bin, &y_bin)| {
-            joint_hist[x_bin][y_bin] += 1.0;
-            x_hist[x_bin] += 1.0;
-            y_hist[y_bin] += 1.0;
-        });
-
-        let p_x: Vec<f64> = x_hist.iter().map(|&count| count / n).collect();
-        let p_y: Vec<f64> = y_hist.iter().map(|&count| count / n).collect();
-        let p_xy: Vec<Vec<f64>> = joint_hist.iter().map(|row| row.iter().map(|&count| count / n).collect()).collect();
-
-        let mut p_x_p_y = vec![vec![0f64; num_bins]; num_bins];
-        for i in 0..num_bins {
-            for j in 0..num_bins {
-                p_x_p_y[i][j] = p_x[i] * p_y[j];
-            }
-        }
-
-        let mut m = vec![vec![0f64; num_bins]; num_bins];
-        for i in 0..num_bins {
-            for j in 0..num_bins {
-                m[i][j] = 0.5 * (p_xy[i][j] + p_x_p_y[i][j]);
-            }
-        }
-
-        let mut kl1 = 0.0;
-        let mut kl2 = 0.0;
-        for i in 0..num_bins {
-            for j in 0..num_bins {
-                if p_xy[i][j] > 0.0 {
-                    kl1 += p_xy[i][j] * (p_xy[i][j] / m[i][j]).ln();
-                }
-                if p_x_p_y[i][j] > 0.0 {
-                    kl2 += p_x_p_y[i][j] * (p_x_p_y[i][j] / m[i][j]).ln();
-                }
-            }
-        }
-
-        0.5 * (kl1 + kl2) / std::f64::consts::LN_2
-    };
-
-    let jsd_observed = compute_jsd(&y_bins);
-
-    // Shuffling bin labels is equivalent to shuffling y, and reuses the same
-    // discretization without repeating range scans or floating-point binning.
-    y_bins.shuffle(rng);
-
-    let jsd_independent = compute_jsd(&y_bins);
-
-    let dependency = (jsd_observed - jsd_independent) / (1.0 - jsd_independent);
-    dependency.max(0.0).min(1.0) // Ensure the value is between 0 and 1
 }
 
 /// Full-data biased distance correlation in O(n log n) time and O(n) storage.
@@ -406,76 +347,7 @@ pub fn exact_hoeffdings_d_func(x: &Array1<f64>, y: &Array1<f64>) -> f64 {
 /// Returns NaN for empty inputs, any NaN or infinite observation, or zero total
 /// marginal entropy (both vectors constant). Inputs must have equal lengths.
 pub fn normalized_mutual_information(x: &Array1<f64>, y: &Array1<f64>) -> f64 {
-    assert_eq!(x.len(), y.len());
-    if x.is_empty() || has_non_finite(x.iter().chain(y.iter())) {
-        return f64::NAN;
-    }
-    let n = x.len() as f64;
-    let num_bins = 20;
-
-    let x_range = FiniteRange::new(x);
-    let y_range = FiniteRange::new(y);
-
-    // Initialize histograms using ndarray
-    let mut joint_hist = Array2::<usize>::zeros((num_bins, num_bins));
-    let mut x_hist = Array1::<usize>::zeros(num_bins);
-    let mut y_hist = Array1::<usize>::zeros(num_bins);
-
-    // Assign data to bins and compute histograms
-    x.iter().zip(y.iter()).for_each(|(&xi, &yi)| {
-        // Find bin index for xi and yi
-        let x_bin = x_range.bin(xi, num_bins);
-        let y_bin = y_range.bin(yi, num_bins);
-
-        joint_hist[(x_bin, y_bin)] += 1;
-        x_hist[x_bin] += 1;
-        y_hist[y_bin] += 1;
-    });
-
-    // Compute entropies
-    let h_x = x_hist
-        .iter()
-        .filter_map(|&count| {
-            if count > 0 {
-                let p = count as f64 / n;
-                Some(-p * p.ln())
-            } else {
-                None
-            }
-        })
-        .sum::<f64>();
-
-    let h_y = y_hist
-        .iter()
-        .filter_map(|&count| {
-            if count > 0 {
-                let p = count as f64 / n;
-                Some(-p * p.ln())
-            } else {
-                None
-            }
-        })
-        .sum::<f64>();
-
-    let h_xy = joint_hist
-        .iter()
-        .filter_map(|&count| {
-            if count > 0 {
-                let p = count as f64 / n;
-                Some(-p * p.ln())
-            } else {
-                None
-            }
-        })
-        .sum::<f64>();
-
-    let mi = h_x + h_y - h_xy;
-
-    // Compute NMI using average of entropies
-    if h_x + h_y == 0.0 {
-        return f64::NAN;
-    }
-    (mi / ((h_x + h_y) / 2.0)).clamp(0.0, 1.0)
+    histogram::nmi(x.view(), y.view())
 }
 
 /// Computes the requested measures, representing undefined results as JSON null.
