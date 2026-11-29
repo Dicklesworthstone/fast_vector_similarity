@@ -36,7 +36,7 @@ fn forbidden_numeric_type(value: &PyAny) -> PyResult<bool> {
     Ok(false)
 }
 
-fn seed(value: Option<&PyAny>) -> PyResult<Option<u64>> {
+pub(crate) fn seed(value: Option<&PyAny>) -> PyResult<Option<u64>> {
     let Some(value) = value.filter(|value| !value.is_none()) else {
         return Ok(None);
     };

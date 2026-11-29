@@ -6,13 +6,16 @@ mod hoeffding;
 mod index;
 mod python_index;
 mod python_stats;
+mod python_streaming;
 mod search;
 mod spearman;
 mod stats;
+mod streaming;
 
 pub use cosine::cosine_similarity;
 pub use cosine_index::CosineIndex;
 pub use index::SimilarityIndex;
+pub use streaming::{StreamingSearchError, StreamingTopK};
 pub use search::{
     batch_similarity, top_k_similarity, top_k_similarity_filtered, CandidateSelection,
     SearchError, SearchOptions, SimilarityMatch,
@@ -808,6 +811,7 @@ fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_class::<python_index::PyCandidateSelection>()?;
     m.add_class::<python_index::PyCosineIndex>()?;
     m.add_class::<python_index::PySimilarityIndex>()?;
+    m.add_class::<python_streaming::PyStreamingTopK>()?;
     m.add_function(wrap_pyfunction!(py_compute_vector_similarity_stats, m)?)?;
     m.add_function(wrap_pyfunction!(python_stats::compute_vector_similarity_stats, m)?)?;
     m.add_function(wrap_pyfunction!(python_stats::compute_bootstrapped_similarity_stats, m)?)?;

@@ -157,7 +157,7 @@ fn check_dimensions(actual: usize, expected: usize, name: &str) -> PyResult<()> 
     Ok(())
 }
 
-fn matrix(
+pub(crate) fn matrix(
     py: Python<'_>,
     value: &PyAny,
     name: &str,
@@ -446,7 +446,7 @@ impl PyCosineIndex {
     }
 }
 
-fn nonnegative_size(value: &PyAny, name: &str) -> PyResult<usize> {
+pub(crate) fn nonnegative_size(value: &PyAny, name: &str) -> PyResult<usize> {
     real_numeric_type(value, name)?;
     if !value.is_instance_of::<PyBool>() {
         if let Ok(value) = value.extract::<usize>() {

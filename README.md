@@ -526,6 +526,82 @@ timing, and reports construction separately from repeated query latency. It
 accepts corpus size, dimensionality, query count, repetitions, and worker count;
 run it through the repository's DSR quality workflow.
 
+### Streaming exact top-k for large corpora
+
+`StreamingTopK` searches successive candidate blocks without retaining the
+complete corpus. It prepares the query once, scans each block, and merges that
+block's best matches into a bounded running result. All eight metrics use the
+same scoring kernels as the existing batch and index APIs.
+
+```python
+import fast_vector_similarity as fvs
+
+search = fvs.StreamingTopK([1.0, 0.0], 3, "cosine_similarity", seed=42)
+search.add_block([[1.0, 0.0], [0.0, 1.0]])
+search.add_block([])  # empty blocks are valid and do not consume row IDs
+search.add_block([[2.0, 0.0], [-1.0, 0.0]])
+
+assert search.rows_seen == 4
+assert search.matches() == [(0, 1.0), (2, 1.0), (1, 0.0)]
+```
+
+For an existing NumPy file, a memory-mapped array can supply blocks without
+loading the entire candidate matrix into application memory:
+
+```python
+import numpy as np
+
+query = np.load("query.npy")
+candidates = np.load("embeddings.npy", mmap_mode="r")
+search = fvs.StreamingTopK(query, 20, "cosine_similarity")
+for start in range(0, len(candidates), 8192):
+    search.add_block(candidates[start:start + 8192])
+neighbors = search.matches()
+```
+
+Blocks form one corpus in append order. Returned IDs are global row positions
+in that concatenation; empty blocks add no rows, while rows with undefined
+scores still consume their original positions. Scores are ranked descending,
+with lower global IDs winning exact ties. For deterministic metrics or an
+explicit seed, arbitrary block boundaries produce the same results as a
+single full-corpus search. Randomized metrics derive their streams from global
+row IDs, not positions within a block.
+
+`matches()` returns the best results seen so far and can be called after any
+append. The query, measure, seed, and `k` remain fixed for the accumulator.
+Append blocks sequentially to an instance; independent accumulators can run
+concurrently. A dimension or input-validation error leaves its existing result
+and row count unchanged, including when `k=0`. Python uses the same finite
+real-number sequence and NumPy-buffer validation as the index APIs, snapshots
+each block before releasing the GIL, and does not retain that block afterward.
+
+Persistent accumulator storage is O(query dimensions + k). Processing a block
+adds O(workers × min(k, block rows)) selection storage and the metric's working
+storage; Python also owns the converted block during that call. Only the best
+matches are retained between calls. Applications control candidate memory by
+choosing their block size.
+
+Rust exposes `StreamingTopK` and `StreamingSearchError` directly:
+
+```rust
+use fast_vector_similarity::{StreamingTopK, SimilarityMeasure};
+use ndarray::array;
+
+let mut search = StreamingTopK::new(
+    array![1.0, 0.0], 2, SimilarityMeasure::CosineSimilarity, Some(42),
+);
+search.add_block(&array![[1.0, 0.0], [0.0, 1.0]]).unwrap();
+search.add_block(&array![[2.0, 0.0], [-1.0, 0.0]]).unwrap();
+assert_eq!(search.rows_seen(), 4);
+let matches = search.into_matches();
+assert_eq!(matches.iter().map(|entry| entry.index).collect::<Vec<_>>(), [0, 2]);
+```
+
+The Rust accumulator takes ownership of the query and borrows each candidate
+block. It accepts all logical ndarray layouts, preserves NaN/undefined-score
+semantics, and rejects dimension mismatches or row-count overflow before
+changing its state.
+
 ### Filtered retrieval and self-neighbor exclusion
 
 Search an eligible subset of an existing corpus without copying its rows or

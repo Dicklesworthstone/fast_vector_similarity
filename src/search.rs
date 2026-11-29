@@ -5,6 +5,7 @@ use crate::spearman::PreparedSpearman;
 use crate::{score_similarity, SimilarityMeasure};
 use ndarray::{Array1, Array2, ArrayView1};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::{error::Error, fmt};
@@ -187,7 +188,7 @@ pub(crate) fn validate_many_exclusions(
 }
 
 pub(crate) struct QueryScorer<'a> {
-    query: &'a Array1<f64>,
+    query: Cow<'a, Array1<f64>>,
     measure: SimilarityMeasure,
     seed: Option<u64>,
     cosine: Option<PreparedCosine>,
@@ -198,6 +199,14 @@ pub(crate) struct QueryScorer<'a> {
 impl<'a> QueryScorer<'a> {
     pub(crate) fn new(
         query: &'a Array1<f64>,
+        measure: SimilarityMeasure,
+        seed: Option<u64>,
+    ) -> Self {
+        Self::from_query(Cow::Borrowed(query), measure, seed)
+    }
+
+    fn from_query(
+        query: Cow<'a, Array1<f64>>,
         measure: SimilarityMeasure,
         seed: Option<u64>,
     ) -> Self {
@@ -253,7 +262,23 @@ impl<'a> QueryScorer<'a> {
         let seed = self
             .seed
             .map(|seed| crate::stats::derive_seed(seed, BATCH_STREAM, index as u64));
-        score_similarity(self.query, &candidate.to_owned(), self.measure, seed)
+        score_similarity(
+            self.query.as_ref(),
+            &candidate.to_owned(),
+            self.measure,
+            seed,
+        )
+    }
+}
+
+impl QueryScorer<'static> {
+    /// Own one query while reusing its preparation across successive blocks.
+    pub(crate) fn from_owned(
+        query: Array1<f64>,
+        measure: SimilarityMeasure,
+        seed: Option<u64>,
+    ) -> Self {
+        Self::from_query(Cow::Owned(query), measure, seed)
     }
 }
 
