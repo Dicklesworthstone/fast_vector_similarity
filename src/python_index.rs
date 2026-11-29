@@ -1,6 +1,9 @@
-//! Native Python access to an owned, reusable cosine corpus.
+//! Native Python access to reusable corpora and exact filtered search.
 
-use crate::{CosineIndex, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
+use crate::{
+    CandidateSelection, CosineIndex, SearchOptions, SimilarityIndex, SimilarityMatch,
+    SimilarityMeasure,
+};
 use ndarray::{Array1, Array2};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyAttributeError, PyValueError};
@@ -207,6 +210,127 @@ fn matches(matches: Vec<SimilarityMatch>) -> Vec<(usize, f64)> {
         .collect()
 }
 
+/// An immutable set of eligible original corpus rows, validated once for reuse.
+/// Duplicate indices are removed and the remaining indices are sorted. This
+/// stores row identifiers only; it neither copies nor changes a corpus.
+#[pyclass(name = "CandidateSelection", module = "fast_vector_similarity", frozen)]
+pub(crate) struct PyCandidateSelection {
+    inner: CandidateSelection,
+}
+
+#[pymethods]
+impl PyCandidateSelection {
+    #[new]
+    #[pyo3(signature = (indices, *, corpus_size))]
+    fn new(indices: &PyAny, corpus_size: &PyAny) -> PyResult<Self> {
+        let corpus_size = nonnegative_size(corpus_size, "corpus_size")?;
+        let indices = row_indices(indices, "indices")?;
+        let inner = CandidateSelection::new(corpus_size, indices)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[getter]
+    fn corpus_size(&self) -> usize {
+        self.inner.corpus_len()
+    }
+
+    #[getter]
+    fn indices(&self) -> Vec<usize> {
+        self.inner.indices().to_vec()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "CandidateSelection(rows={}, corpus_size={})",
+            self.inner.len(),
+            self.inner.corpus_len(),
+        )
+    }
+}
+
+enum CandidateFilter<'py> {
+    Owned(CandidateSelection),
+    Borrowed(PyRef<'py, PyCandidateSelection>),
+}
+
+impl CandidateFilter<'_> {
+    fn selection(&self) -> &CandidateSelection {
+        match self {
+            Self::Owned(selection) => selection,
+            Self::Borrowed(selection) => &selection.inner,
+        }
+    }
+}
+
+fn row_indices(value: &PyAny, name: &str) -> PyResult<Vec<usize>> {
+    array_shape(value, 1, name)?;
+    let items: Vec<&PyAny> = value.extract().map_err(|_| {
+        PyValueError::new_err(format!("{name} must be a sequence of non-negative integers"))
+    })?;
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| nonnegative_size(item, &format!("{name}[{index}]")))
+        .collect()
+}
+
+fn candidate_filter(
+    value: Option<&PyAny>,
+    corpus_size: usize,
+) -> PyResult<Option<CandidateFilter<'_>>> {
+    let Some(value) = value.filter(|value| !value.is_none()) else {
+        return Ok(None);
+    };
+    if value.is_instance_of::<PyCandidateSelection>() {
+        return Ok(Some(CandidateFilter::Borrowed(value.extract()?)));
+    }
+    let indices = row_indices(value, "candidate_indices")?;
+    let selection = CandidateSelection::new(corpus_size, indices)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(Some(CandidateFilter::Owned(selection)))
+}
+
+fn optional_index(value: Option<&PyAny>, name: &str) -> PyResult<Option<usize>> {
+    value
+        .filter(|value| !value.is_none())
+        .map(|value| nonnegative_size(value, name))
+        .transpose()
+}
+
+fn excluded_indices(value: Option<&PyAny>) -> PyResult<Option<Vec<Option<usize>>>> {
+    let Some(value) = value.filter(|value| !value.is_none()) else {
+        return Ok(None);
+    };
+    array_shape(value, 1, "exclude_indices")?;
+    let items: Vec<&PyAny> = value.extract().map_err(|_| {
+        PyValueError::new_err("exclude_indices must be a sequence of row indices or None")
+    })?;
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| optional_index(Some(item), &format!("exclude_indices[{index}]")))
+        .collect::<PyResult<Vec<_>>>()
+        .map(Some)
+}
+
+fn minimum_score(value: Option<&PyAny>) -> PyResult<Option<f64>> {
+    let Some(value) = value.filter(|value| !value.is_none()) else {
+        return Ok(None);
+    };
+    real_numeric_type(value, "min_score")?;
+    value
+        .extract::<f64>()
+        .ok()
+        .filter(|score| score.is_finite())
+        .map(Some)
+        .ok_or_else(|| PyValueError::new_err("min_score must be a finite real number"))
+}
+
 /// Immutable exact cosine search over a corpus copied and prepared once.
 ///
 /// Accepts nested numeric sequences or float32/float64 array buffers, including
@@ -256,11 +380,27 @@ impl PyCosineIndex {
 
     /// Return up to k (row_index, score) tuples, descending by score, then
     /// ascending by original row index. Undefined scores are excluded.
-    #[pyo3(signature = (query, k=10))]
-    fn top_k(&self, py: Python<'_>, query: &PyAny, k: usize) -> PyResult<Vec<(usize, f64)>> {
+    #[pyo3(signature = (query, k=10, *, candidate_indices=None, exclude_index=None, min_score=None))]
+    fn top_k(
+        &self,
+        py: Python<'_>,
+        query: &PyAny,
+        k: usize,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        min_score: Option<&PyAny>,
+    ) -> PyResult<Vec<(usize, f64)>> {
         let query = vector(py, query, "query")?;
         check_dimensions(query.len(), self.inner.dimensions(), "query")?;
-        Ok(py.allow_threads(|| matches(self.inner.top_k(&query, k))))
+        let selection = candidate_filter(candidate_indices, self.inner.len())?;
+        let options = SearchOptions {
+            selection: selection.as_ref().map(CandidateFilter::selection),
+            exclude_index: optional_index(exclude_index, "exclude_index")?,
+            min_score: minimum_score(min_score)?,
+        };
+        py.allow_threads(|| self.inner.top_k_filtered(&query, k, options))
+            .map(matches)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
     /// Score multiple query rows in one call, preserving query and corpus order.
@@ -278,25 +418,36 @@ impl PyCosineIndex {
 
     /// Return a top-k list for each query, preserving query order and avoiding
     /// the full query-by-corpus score matrix. Safe for concurrent callers.
-    #[pyo3(signature = (queries, k=10))]
+    #[pyo3(signature = (queries, k=10, *, candidate_indices=None, exclude_index=None, exclude_indices=None, min_score=None))]
     fn top_k_many(
         &self,
         py: Python<'_>,
         queries: &PyAny,
         k: usize,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        exclude_indices: Option<&PyAny>,
+        min_score: Option<&PyAny>,
     ) -> PyResult<Vec<Vec<(usize, f64)>>> {
         let queries = matrix(py, queries, "queries", Some(self.inner.dimensions()))?;
-        Ok(py.allow_threads(|| {
+        let selection = candidate_filter(candidate_indices, self.inner.len())?;
+        let options = SearchOptions {
+            selection: selection.as_ref().map(CandidateFilter::selection),
+            exclude_index: optional_index(exclude_index, "exclude_index")?,
+            min_score: minimum_score(min_score)?,
+        };
+        let exclusions = excluded_indices(exclude_indices)?;
+        py.allow_threads(|| {
             self.inner
-                .top_k_many(&queries, k)
-                .into_iter()
-                .map(matches)
-                .collect()
-        }))
+                .top_k_many_filtered(&queries, k, options, exclusions.as_deref())
+        })
+        .map(|results| results.into_iter().map(matches).collect())
+        .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 }
 
 fn nonnegative_size(value: &PyAny, name: &str) -> PyResult<usize> {
+    real_numeric_type(value, name)?;
     if !value.is_instance_of::<PyBool>() {
         if let Ok(value) = value.extract::<usize>() {
             return Ok(value);
@@ -388,18 +539,29 @@ impl PySimilarityIndex {
     }
 
     /// Return at most k finite (row_index, score) pairs, best first.
-    #[pyo3(signature = (query, k, *, seed = None))]
+    #[pyo3(signature = (query, k, *, seed=None, candidate_indices=None, exclude_index=None, min_score=None))]
     fn top_k(
         &self,
         py: Python<'_>,
         query: &PyAny,
         k: &PyAny,
         seed: Option<&PyAny>,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        min_score: Option<&PyAny>,
     ) -> PyResult<Vec<(usize, f64)>> {
         let query = query_vector(py, query, "query", self.inner.dimensions())?;
         let k = nonnegative_size(k, "k")?;
         let seed = self::seed(seed)?;
-        Ok(py.allow_threads(|| matches(self.inner.top_k(&query, k, seed))))
+        let selection = candidate_filter(candidate_indices, self.inner.len())?;
+        let options = SearchOptions {
+            selection: selection.as_ref().map(CandidateFilter::selection),
+            exclude_index: optional_index(exclude_index, "exclude_index")?,
+            min_score: minimum_score(min_score)?,
+        };
+        py.allow_threads(|| self.inner.top_k_filtered(&query, k, seed, options))
+            .map(matches)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
     /// Score a query matrix, returning one corpus-ordered score list per query.
@@ -424,23 +586,33 @@ impl PySimilarityIndex {
 
     /// Search a query matrix without materializing a query-by-corpus score matrix.
     /// A seed gives the same scores as repeated single-query calls with that seed.
-    #[pyo3(signature = (queries, k, *, seed = None))]
+    #[pyo3(signature = (queries, k, *, seed=None, candidate_indices=None, exclude_index=None, exclude_indices=None, min_score=None))]
     fn top_k_many(
         &self,
         py: Python<'_>,
         queries: &PyAny,
         k: &PyAny,
         seed: Option<&PyAny>,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        exclude_indices: Option<&PyAny>,
+        min_score: Option<&PyAny>,
     ) -> PyResult<Vec<Vec<(usize, f64)>>> {
         let queries = matrix(py, queries, "queries", Some(self.inner.dimensions()))?;
         let k = nonnegative_size(k, "k")?;
         let seed = self::seed(seed)?;
-        Ok(py.allow_threads(|| {
+        let selection = candidate_filter(candidate_indices, self.inner.len())?;
+        let options = SearchOptions {
+            selection: selection.as_ref().map(CandidateFilter::selection),
+            exclude_index: optional_index(exclude_index, "exclude_index")?,
+            min_score: minimum_score(min_score)?,
+        };
+        let exclusions = excluded_indices(exclude_indices)?;
+        py.allow_threads(|| {
             self.inner
-                .top_k_many(&queries, k, seed)
-                .into_iter()
-                .map(matches)
-                .collect()
-        }))
+                .top_k_many_filtered(&queries, k, seed, options, exclusions.as_deref())
+        })
+        .map(|results| results.into_iter().map(matches).collect())
+        .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 }

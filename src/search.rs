@@ -6,6 +6,7 @@ use ndarray::{Array1, Array2, ArrayView1};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::{error::Error, fmt};
 
 const BATCH_STREAM: u64 = 0x4241_5443_485f_524f;
 
@@ -14,6 +15,174 @@ const BATCH_STREAM: u64 = 0x4241_5443_485f_524f;
 pub struct SimilarityMatch {
     pub index: usize,
     pub score: f64,
+}
+
+/// Invalid dimensions or row filters supplied to a filtered search.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SearchError {
+    QueryDimensionMismatch { expected: usize, actual: usize },
+    CandidateIndexOutOfBounds { index: usize, corpus_len: usize },
+    ExcludedIndexOutOfBounds { index: usize, corpus_len: usize },
+    SelectionCorpusMismatch { expected: usize, actual: usize },
+    ExclusionCountMismatch { expected: usize, actual: usize },
+    InvalidMinScore,
+}
+
+impl fmt::Display for SearchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::QueryDimensionMismatch { expected, actual } => write!(
+                formatter,
+                "query has {actual} coordinates; expected {expected}"
+            ),
+            Self::CandidateIndexOutOfBounds { index, corpus_len } => write!(
+                formatter,
+                "candidate row index {index} is out of bounds for a corpus of length {corpus_len}"
+            ),
+            Self::ExcludedIndexOutOfBounds { index, corpus_len } => write!(
+                formatter,
+                "excluded row index {index} is out of bounds for a corpus of length {corpus_len}"
+            ),
+            Self::SelectionCorpusMismatch { expected, actual } => write!(
+                formatter,
+                "candidate selection was created for {actual} corpus rows; expected {expected}"
+            ),
+            Self::ExclusionCountMismatch { expected, actual } => write!(
+                formatter,
+                "exclude_indices has {actual} entries; expected {expected}, one per query"
+            ),
+            Self::InvalidMinScore => formatter.write_str("min_score must be finite"),
+        }
+    }
+}
+
+impl Error for SearchError {}
+
+/// A reusable selection of original corpus rows, without copying their vectors.
+///
+/// Construction validates every index, then sorts and deduplicates the owned
+/// indices. Search visits only these rows and returns their original indices;
+/// ordering or repeating indices does not change results or seeded streams.
+/// An empty selection means no candidates, unlike an absent selection. The
+/// recorded corpus length prevents accidental reuse with a different row count.
+/// Selections may be shared by concurrent searches and by different indexes
+/// with the same row numbering and length.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CandidateSelection {
+    corpus_len: usize,
+    indices: Vec<usize>,
+}
+
+impl CandidateSelection {
+    /// Validate and own a sparse set of rows. Costs O(m log m) time and O(m)
+    /// storage for m supplied indices; no corpus coordinates are copied.
+    pub fn new(
+        corpus_len: usize,
+        indices: impl IntoIterator<Item = usize>,
+    ) -> Result<Self, SearchError> {
+        let mut indices: Vec<_> = indices.into_iter().collect();
+        for &index in &indices {
+            if index >= corpus_len {
+                return Err(SearchError::CandidateIndexOutOfBounds { index, corpus_len });
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        Ok(Self {
+            corpus_len,
+            indices,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    /// The original corpus length against which row bounds were checked.
+    pub fn corpus_len(&self) -> usize {
+        self.corpus_len
+    }
+
+    /// The unique original row indices in ascending order.
+    pub fn indices(&self) -> &[usize] {
+        &self.indices
+    }
+}
+
+/// Restrictions applied by filtered top-k searches.
+///
+/// An absent selection permits every corpus row. Exclusion uses an original
+/// row ID, so other rows containing the same vector remain eligible. A finite
+/// minimum score is inclusive and may be outside a measure's usual range.
+/// Default options preserve unrestricted search behavior. All fields are
+/// validated before searching, even with k = 0 or no queries/candidates.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SearchOptions<'a> {
+    pub selection: Option<&'a CandidateSelection>,
+    pub exclude_index: Option<usize>,
+    pub min_score: Option<f64>,
+}
+
+impl SearchOptions<'_> {
+    pub(crate) fn validate(self, corpus_len: usize) -> Result<(), SearchError> {
+        if let Some(selection) = self.selection {
+            if selection.corpus_len != corpus_len {
+                return Err(SearchError::SelectionCorpusMismatch {
+                    expected: corpus_len,
+                    actual: selection.corpus_len,
+                });
+            }
+        }
+        validate_exclusion(self.exclude_index, corpus_len)?;
+        if self.min_score.is_some_and(|score| !score.is_finite()) {
+            return Err(SearchError::InvalidMinScore);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn candidate_count(self, corpus_len: usize) -> usize {
+        self.selection.map_or(corpus_len, CandidateSelection::len)
+    }
+}
+
+pub(crate) fn validate_dimensions(actual: usize, expected: usize) -> Result<(), SearchError> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(SearchError::QueryDimensionMismatch { expected, actual })
+    }
+}
+
+fn validate_exclusion(excluded: Option<usize>, corpus_len: usize) -> Result<(), SearchError> {
+    if let Some(index) = excluded {
+        if index >= corpus_len {
+            return Err(SearchError::ExcludedIndexOutOfBounds { index, corpus_len });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_many_exclusions(
+    excluded: Option<&[Option<usize>]>,
+    queries: usize,
+    corpus_len: usize,
+) -> Result<(), SearchError> {
+    if let Some(excluded) = excluded {
+        if excluded.len() != queries {
+            return Err(SearchError::ExclusionCountMismatch {
+                expected: queries,
+                actual: excluded.len(),
+            });
+        }
+        for &index in excluded {
+            validate_exclusion(index, corpus_len)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) struct QueryScorer<'a> {
@@ -177,6 +346,46 @@ pub fn top_k_similarity(
     })
 }
 
+/// Rank only eligible original corpus rows, skipping other rows before scoring.
+///
+/// Results equal unrestricted scores followed by these filters and stable
+/// descending ranking, for deterministic measures or an explicit seed. A row's
+/// random stream is keyed by its original corpus index, not its selection
+/// position. Only selected rows are scanned; undefined scores remain excluded.
+/// A minimum score is inclusive. All dimensions and options are validated before
+/// returning, including with k = 0 or an empty selection/corpus.
+///
+/// With m selected rows, scanning uses O(m) score evaluations and bounded
+/// O(workers * min(k, m)) heap storage. No filtered corpus or score vector is
+/// materialized. Existing unfiltered APIs retain their assertion behavior;
+/// this API reports dimension and filter errors through [`SearchError`].
+pub fn top_k_similarity_filtered(
+    query: &Array1<f64>,
+    candidates: &Array2<f64>,
+    k: usize,
+    measure: SimilarityMeasure,
+    seed: Option<u64>,
+    options: SearchOptions<'_>,
+) -> Result<Vec<SimilarityMatch>, SearchError> {
+    validate_dimensions(query.len(), candidates.ncols())?;
+    options.validate(candidates.nrows())?;
+    if k == 0 || options.candidate_count(candidates.nrows()) == 0 {
+        return Ok(Vec::new());
+    }
+    let scorer = QueryScorer::new(query, measure, seed);
+    if !scorer.valid_query {
+        return Ok(Vec::new());
+    }
+    Ok(select_top_k_filtered(
+        candidates.nrows(),
+        k,
+        true,
+        options,
+        None,
+        |index| scorer.score(index, candidates.row(index), None),
+    ))
+}
+
 /// Shared exact selection for raw and prepared corpora. A multi-query caller
 /// can scan each query serially while parallelizing a bounded number of query
 /// chunks, avoiding one worker-sized collection of heaps per query.
@@ -186,26 +395,47 @@ pub(crate) fn select_top_k(
     parallel: bool,
     score: impl Fn(usize) -> f64 + Sync,
 ) -> Vec<SimilarityMatch> {
-    let k = k.min(rows);
+    select_top_k_filtered(rows, k, parallel, SearchOptions::default(), None, score)
+}
+
+// The caller validates options and query_exclusion before entering this shared
+// engine. A sparse selection maps scan positions to original row indices before
+// either scoring or ranking; no seed or tie-breaker uses the scan position.
+pub(crate) fn select_top_k_filtered(
+    rows: usize,
+    k: usize,
+    parallel: bool,
+    options: SearchOptions<'_>,
+    query_exclusion: Option<usize>,
+    score: impl Fn(usize) -> f64 + Sync,
+) -> Vec<SimilarityMatch> {
+    let count = options.candidate_count(rows);
+    let k = k.min(count);
     if k == 0 {
         return Vec::new();
     }
     let workers = if parallel {
-        rayon::current_num_threads().min(rows)
+        rayon::current_num_threads().min(count)
     } else {
         1
     };
-    let chunk = rows / workers;
-    let remainder = rows % workers;
+    let chunk = count / workers;
+    let remainder = count % workers;
     let scan = |worker: usize| {
         // Balanced contiguous partitions avoid creating a heap per row or
         // a potentially unbounded number of Rayon split-task heaps.
         let start = worker * chunk + worker.min(remainder);
         let end = start + chunk + usize::from(worker < remainder);
         let mut heap = BinaryHeap::with_capacity(k.min(end - start));
-        for index in start..end {
+        for position in start..end {
+            let index = options
+                .selection
+                .map_or(position, |selection| selection.indices[position]);
+            if options.exclude_index == Some(index) || query_exclusion == Some(index) {
+                continue;
+            }
             let score = score(index);
-            if score.is_finite() {
+            if score.is_finite() && options.min_score.map_or(true, |minimum| score >= minimum) {
                 retain_best(&mut heap, RankedMatch(SimilarityMatch { index, score }), k);
             }
         }
@@ -233,4 +463,32 @@ pub(crate) fn select_top_k(
             .then_with(|| left.index.cmp(&right.index))
     });
     matches
+}
+
+#[cfg(test)]
+mod filtered_tests {
+    use super::{select_top_k_filtered, CandidateSelection, SearchOptions};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn sparse_and_excluded_rows_are_skipped_before_expensive_score_evaluation() {
+        let selection = CandidateSelection::new(10_000, [9_999, 7, 3, 7]).unwrap();
+        for parallel in [false, true] {
+            let calls = AtomicUsize::new(0);
+            let options = SearchOptions {
+                selection: Some(&selection),
+                exclude_index: Some(7),
+                min_score: None,
+            };
+            let matches =
+                select_top_k_filtered(10_000, 10, parallel, options, Some(9_999), |index| {
+                    assert_eq!(index, 3, "unselected or excluded rows must never be scored");
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    0.5
+                });
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].index, 3);
+        }
+    }
 }

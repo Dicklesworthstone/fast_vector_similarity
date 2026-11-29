@@ -1,7 +1,10 @@
 //! Reusable immutable corpora for single-query and many-query exact search.
 
 use crate::cosine::prepare_in_place;
-use crate::search::{select_top_k, QueryScorer};
+use crate::search::{
+    select_top_k_filtered, validate_dimensions, validate_many_exclusions, QueryScorer, SearchError,
+    SearchOptions,
+};
 use crate::{SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
@@ -112,7 +115,25 @@ impl SimilarityIndex {
     /// matches and metric/query working storage; no full score vector is built.
     pub fn top_k(&self, query: &Array1<f64>, k: usize, seed: Option<u64>) -> Vec<SimilarityMatch> {
         self.check_dimensions(query.len());
-        self.top_k_inner(query, k, seed, true)
+        self.top_k_inner(query, k, seed, true, SearchOptions::default(), None)
+    }
+
+    /// Rank eligible original rows without rebuilding or copying the corpus.
+    /// Sparse selections skip unselected rows before metric evaluation. A
+    /// finite minimum score is inclusive; exclusion removes only the specified
+    /// original row, including when other rows contain identical vectors.
+    /// Seeded scores and ties are identical to unrestricted scoring. Dimensions
+    /// and filters are validated even for k = 0 or an empty selection/corpus.
+    pub fn top_k_filtered(
+        &self,
+        query: &Array1<f64>,
+        k: usize,
+        seed: Option<u64>,
+        options: SearchOptions<'_>,
+    ) -> Result<Vec<SimilarityMatch>, SearchError> {
+        validate_dimensions(query.len(), self.dimensions())?;
+        options.validate(self.len())?;
+        Ok(self.top_k_inner(query, k, seed, true, options, None))
     }
 
     fn top_k_inner(
@@ -121,15 +142,19 @@ impl SimilarityIndex {
         k: usize,
         seed: Option<u64>,
         parallel: bool,
+        options: SearchOptions<'_>,
+        query_exclusion: Option<usize>,
     ) -> Vec<SimilarityMatch> {
-        if k == 0 || self.is_empty() {
+        if k == 0 || options.candidate_count(self.len()) == 0 {
             return Vec::new();
         }
         let scorer = QueryScorer::new(query, self.measure, seed);
         if !scorer.valid_query {
             return Vec::new();
         }
-        select_top_k(self.len(), k, parallel, |index| self.score(&scorer, index))
+        select_top_k_filtered(self.len(), k, parallel, options, query_exclusion, |index| {
+            self.score(&scorer, index)
+        })
     }
 
     /// Score a matrix of query rows, returning shape (queries, corpus rows).
@@ -198,12 +223,58 @@ impl SimilarityIndex {
         seed: Option<u64>,
     ) -> Vec<Vec<SimilarityMatch>> {
         self.check_dimensions(queries.ncols());
+        self.top_k_many_inner(queries, k, seed, SearchOptions::default(), None)
+    }
+
+    /// Filter and rank a batch of queries while retaining original corpus IDs.
+    ///
+    /// The selection, minimum score, and optional common excluded row apply to
+    /// every query. `exclude_indices`, when supplied, must have one entry per
+    /// query: `None` excludes no additional row; `Some(i)` excludes original
+    /// corpus row i for that query. Common and per-query exclusions both apply.
+    /// This supports self-neighbor exclusion without removing duplicate vectors
+    /// in other rows, copying the corpus, or changing seeded random streams.
+    ///
+    /// Every exclusion and the complete option/dimension schema is validated
+    /// before any early return or parallel work. Results match repeated single
+    /// searches with the same seed and filters. With m selected rows, output
+    /// uses O(queries * min(k, m)) storage and active heaps use at most
+    /// O(workers * min(k, m)), plus query/metric working storage.
+    pub fn top_k_many_filtered(
+        &self,
+        queries: &Array2<f64>,
+        k: usize,
+        seed: Option<u64>,
+        options: SearchOptions<'_>,
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> Result<Vec<Vec<SimilarityMatch>>, SearchError> {
+        validate_dimensions(queries.ncols(), self.dimensions())?;
+        options.validate(self.len())?;
+        validate_many_exclusions(exclude_indices, queries.nrows(), self.len())?;
+        Ok(self.top_k_many_inner(queries, k, seed, options, exclude_indices))
+    }
+
+    fn top_k_many_inner(
+        &self,
+        queries: &Array2<f64>,
+        k: usize,
+        seed: Option<u64>,
+        options: SearchOptions<'_>,
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> Vec<Vec<SimilarityMatch>> {
         let count = queries.nrows();
         if count == 1 {
-            return vec![self.top_k(&queries.row(0).to_owned(), k, seed)];
+            return vec![self.top_k_inner(
+                &queries.row(0).to_owned(),
+                k,
+                seed,
+                true,
+                options,
+                exclude_indices.and_then(|excluded| excluded[0]),
+            )];
         }
         let mut output = vec![Vec::new(); count];
-        if count == 0 || k == 0 || self.is_empty() {
+        if count == 0 || k == 0 || options.candidate_count(self.len()) == 0 {
             return output;
         }
         let chunk_rows = query_chunk_rows(count);
@@ -212,8 +283,16 @@ impl SimilarityIndex {
             .enumerate()
             .for_each(|(chunk, matches)| {
                 for (offset, result) in matches.iter_mut().enumerate() {
-                    let query = queries.row(chunk * chunk_rows + offset).to_owned();
-                    *result = self.top_k_inner(&query, k, seed, false);
+                    let query_index = chunk * chunk_rows + offset;
+                    let query = queries.row(query_index).to_owned();
+                    *result = self.top_k_inner(
+                        &query,
+                        k,
+                        seed,
+                        false,
+                        options,
+                        exclude_indices.and_then(|excluded| excluded[query_index]),
+                    );
                 }
             });
         output

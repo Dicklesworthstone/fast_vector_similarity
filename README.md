@@ -491,6 +491,114 @@ Rust `SimilarityIndex` construction takes ownership of an `Array2`; it reuses th
 cosine scaling and adds one norm per row. Rust methods retain the existing
 dimension-assertion and NaN contracts, including non-finite corpus rows.
 
+### Filtered retrieval and self-neighbor exclusion
+
+Search an eligible subset of an existing corpus without copying its rows or
+rebuilding the index. Both native index classes accept these keyword options on
+`top_k` and `top_k_many`:
+
+| Option | Behavior |
+| --- | --- |
+| `candidate_indices` | Original corpus row IDs to consider, or a reusable `CandidateSelection`. `None` considers every row; `[]` considers none. Duplicates are removed. |
+| `exclude_index` | One original corpus row to omit. On `top_k_many`, this exclusion applies to every query. |
+| `exclude_indices` | On `top_k_many`, one row ID or `None` per query. These exclusions combine with `exclude_index`. |
+| `min_score` | A finite, inclusive lower score bound. `None` applies no threshold. |
+
+```python
+import fast_vector_similarity as fvs
+
+corpus = [[2.0, 0.0], [0.0, 1.0], [1.0, 0.0], [-1.0, 0.0]]
+index = fvs.SimilarityIndex(corpus)
+
+# Reuse a metadata filter across queries. IDs retain their corpus positions.
+eligible = fvs.CandidateSelection([3, 2, 0, 2], corpus_size=len(index))
+assert eligible.indices == [0, 2, 3]
+matches = index.top_k(
+    corpus[0], 10,
+    candidate_indices=eligible,
+    exclude_index=0,
+    min_score=0.0,
+)
+assert matches == [(2, 1.0)]
+
+# Build nearest-neighbor lists for corpus rows, excluding each row itself.
+# Distinct rows containing the same vector remain eligible neighbors.
+neighbors = index.top_k_many(
+    corpus, 2, exclude_indices=list(range(len(corpus))),
+)
+assert neighbors[0] == [(2, 1.0), (1, 0.0)]
+
+# Queries can arrive in any order; provide the corresponding source row IDs.
+reordered = index.top_k_many(
+    [corpus[3], corpus[0]], 2, exclude_indices=[3, 0],
+)
+assert reordered == [neighbors[3], neighbors[0]]
+```
+
+Selections contain only row IDs and are immutable snapshots. Their constructor
+validates bounds, sorts IDs, and removes duplicates once; reusing the object
+avoids repeating that work. A selection may be shared by concurrent callers.
+Its `corpus_size` must match the searched corpus, and its IDs must describe that
+corpus's original row order. Plain integer sequences and one-dimensional NumPy
+integer arrays are accepted directly as `candidate_indices` too.
+
+Filtering happens **before scoring**, so a sparse selection scans only its
+eligible rows. The bounded top-k heaps retain original IDs and use the same
+score ordering and tie-breaking as unrestricted searches. With an explicit
+seed, filtering leaves each retained candidate's randomized score unchanged;
+it does not renumber the rows or their random streams. All eight metrics support
+these options. Undefined scores remain excluded, and the result can contain
+fewer than `k` matches after exclusions and thresholding. The minimum score is
+interpreted in the selected metric's own scale.
+
+Invalid IDs, mismatched selection sizes, non-finite thresholds, and a wrong
+number of per-query exclusions raise `ValueError`, including when `k=0`, the
+selection is empty, or no queries are supplied. Boolean and floating-point row
+IDs are rejected. `None` in `exclude_indices` means that query has no additional
+row exclusion.
+
+The JSON batch function accepts `candidate_indices`, `exclude_index`, and
+`min_score` together with `top_k`, using the same semantics. Supplying a non-null
+filter without `top_k` raises `ValueError`; full-score output continues to
+represent every corpus row. `number_of_candidates` always reports the complete
+input corpus size, and match indices always refer to that original corpus.
+
+Rust exposes reusable selections and fallible filtered methods while retaining
+the existing unfiltered methods:
+
+```rust
+use fast_vector_similarity::{CandidateSelection, SearchOptions, SimilarityIndex,
+                             SimilarityMeasure};
+use ndarray::array;
+
+let index = SimilarityIndex::new(
+    array![[2.0, 0.0], [0.0, 1.0], [1.0, 0.0], [-1.0, 0.0]],
+    SimilarityMeasure::CosineSimilarity,
+);
+let eligible = CandidateSelection::new(index.len(), [3, 2, 0, 2]).unwrap();
+let options = SearchOptions {
+    selection: Some(&eligible),
+    exclude_index: Some(0),
+    min_score: Some(0.0),
+};
+let matches = index.top_k_filtered(&array![1.0, 0.0], 10, None, options).unwrap();
+assert_eq!(matches[0].index, 2);
+
+let exclusions = [Some(0), Some(3)];
+let neighbors = index.top_k_many_filtered(
+    &array![[1.0, 0.0], [-1.0, 0.0]], 2, None,
+    SearchOptions::default(), Some(&exclusions),
+).unwrap();
+assert_eq!(neighbors[0][0].index, 2);
+```
+
+`top_k_similarity_filtered` provides the same options for a one-shot matrix
+search. `CosineIndex::top_k_filtered` and `top_k_many_filtered` use the same core
+without a seed parameter. New filtered Rust methods return `SearchError` for
+invalid dimensions or options; existing methods retain their dimension-assertion
+behavior. Selection storage is proportional to the selected row count, with no
+additional corpus matrix or query-by-corpus score matrix.
+
 ### Full-data distance correlation
 
 `distance_correlation` computes the biased sample distance-correlation statistic

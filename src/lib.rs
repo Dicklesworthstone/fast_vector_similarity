@@ -11,7 +11,10 @@ mod stats;
 pub use cosine::cosine_similarity;
 pub use cosine_index::CosineIndex;
 pub use index::SimilarityIndex;
-pub use search::{batch_similarity, top_k_similarity, SimilarityMatch};
+pub use search::{
+    batch_similarity, top_k_similarity, top_k_similarity_filtered, CandidateSelection,
+    SearchError, SearchOptions, SimilarityMatch,
+};
 pub use stats::{
     compute_bootstrapped_similarity_stats_with_intervals, score_similarity,
     BootstrapIntervalError, ParseSimilarityMeasureError, SimilarityMeasure,
@@ -679,6 +682,51 @@ fn parse_top_k(params: &Value) -> PyResult<Option<usize>> {
     }
 }
 
+fn parse_search_index(value: &Value, name: &str) -> PyResult<usize> {
+    value
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| PyValueError::new_err(format!("{name} must be a non-negative integer")))
+}
+
+fn parse_candidate_selection(params: &Value, rows: usize) -> PyResult<Option<CandidateSelection>> {
+    let Some(value) = params.get("candidate_indices").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let values = value.as_array().ok_or_else(|| {
+        PyValueError::new_err("candidate_indices must be an array of non-negative integers")
+    })?;
+    let indices = values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| parse_search_index(value, &format!("candidate_indices[{index}]")))
+        .collect::<PyResult<Vec<_>>>()?;
+    CandidateSelection::new(rows, indices)
+        .map(Some)
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+fn parse_search_exclusion(params: &Value) -> PyResult<Option<usize>> {
+    params
+        .get("exclude_index")
+        .filter(|value| !value.is_null())
+        .map(|value| parse_search_index(value, "exclude_index"))
+        .transpose()
+}
+
+fn parse_min_score(params: &Value) -> PyResult<Option<f64>> {
+    params
+        .get("min_score")
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_f64()
+                .filter(|score| score.is_finite())
+                .ok_or_else(|| PyValueError::new_err("min_score must be a finite real number"))
+        })
+        .transpose()
+}
+
 #[pyfunction]
 fn py_compute_vector_similarity_stats(py: Python, json_params: &str) -> PyResult<String> {
     let params = parse_json_params(json_params)?;
@@ -734,15 +782,30 @@ fn py_compute_batch_similarity_stats(py: Python, json_params: &str) -> PyResult<
     };
     let seed = parse_seed(&params)?;
     let top_k = parse_top_k(&params)?;
+    let selection = parse_candidate_selection(&params, candidates.nrows())?;
+    let options = SearchOptions {
+        selection: selection.as_ref(),
+        exclude_index: parse_search_exclusion(&params)?,
+        min_score: parse_min_score(&params)?,
+    };
+    if top_k.is_none()
+        && (selection.is_some() || options.exclude_index.is_some() || options.min_score.is_some())
+    {
+        return Err(PyValueError::new_err(
+            "candidate_indices, exclude_index, and min_score require top_k",
+        ));
+    }
 
-    Ok(py.allow_threads(|| {
+    py.allow_threads(|| -> Result<String, SearchError> {
         let mut result = serde_json::json!({
             "input_vector_dimensions": query.len(),
             "number_of_candidates": candidates.nrows(),
             "similarity_measure": measure.as_str(),
         });
         if let Some(k) = top_k {
-            let matches: Vec<_> = top_k_similarity(&query, &candidates, k, measure, seed)
+            let matches: Vec<_> = top_k_similarity_filtered(
+                &query, &candidates, k, measure, seed, options,
+            )?
                 .into_iter()
                 .map(|entry| serde_json::json!({ "index": entry.index, "score": entry.score }))
                 .collect();
@@ -751,12 +814,14 @@ fn py_compute_batch_similarity_stats(py: Python, json_params: &str) -> PyResult<
         } else {
             result["scores"] = serde_json::json!(batch_similarity(&query, &candidates, measure, seed));
         }
-        result.to_string()
-    }))
+        Ok(result.to_string())
+    })
+    .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
 #[pymodule]
 fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
+    m.add_class::<python_index::PyCandidateSelection>()?;
     m.add_class::<python_index::PyCosineIndex>()?;
     m.add_class::<python_index::PySimilarityIndex>()?;
     m.add_function(wrap_pyfunction!(py_compute_vector_similarity_stats, m)?)?;

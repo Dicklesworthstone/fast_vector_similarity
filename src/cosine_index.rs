@@ -1,5 +1,6 @@
 //! Cosine-specific convenience API backed by the shared prepared search engine.
 
+use crate::search::{SearchError, SearchOptions};
 use crate::{SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2};
 
@@ -10,7 +11,7 @@ use ndarray::{Array1, Array2};
 /// matrix. The implementation shares its scoring and bounded top-k selection
 /// with [`SimilarityIndex`], which additionally supports the other measures.
 ///
-/// Search examines every row and preserves original row indices. Undefined
+/// Unfiltered searches examine every row and preserve original row indices. Undefined
 /// scores from empty, zero, or non-finite rows/queries are NaN in full scores
 /// and are omitted from top-k. Every method checks dimensions, including empty
 /// corpora, empty query batches, and k = 0. All methods borrow immutably and
@@ -59,6 +60,18 @@ impl CosineIndex {
         self.inner.top_k(query, k, None)
     }
 
+    /// Rank eligible original corpus rows using the shared filtered engine.
+    /// Errors are returned for invalid dimensions or filter options, even when
+    /// k = 0. Undefined scores are excluded, and exact ties keep row-index order.
+    pub fn top_k_filtered(
+        &self,
+        query: &Array1<f64>,
+        k: usize,
+        options: SearchOptions<'_>,
+    ) -> Result<Vec<SimilarityMatch>, SearchError> {
+        self.inner.top_k_filtered(query, k, None, options)
+    }
+
     /// Score query rows against every corpus row, returning one score list per
     /// query in logical order. The output requires O(queries * rows) storage.
     pub fn scores_many(&self, queries: &Array2<f64>) -> Vec<Vec<f64>> {
@@ -79,6 +92,21 @@ impl CosineIndex {
     pub fn top_k_many(&self, queries: &Array2<f64>, k: usize) -> Vec<Vec<SimilarityMatch>> {
         self.check_dimensions(queries.ncols());
         self.inner.top_k_many(queries, k, None)
+    }
+
+    /// Rank query rows with a common selection/threshold and optional original
+    /// row exclusion per query. The exclusion list must match the query count;
+    /// common and per-query exclusions both apply. All validation precedes
+    /// early returns. No query-by-corpus score matrix is allocated.
+    pub fn top_k_many_filtered(
+        &self,
+        queries: &Array2<f64>,
+        k: usize,
+        options: SearchOptions<'_>,
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> Result<Vec<Vec<SimilarityMatch>>, SearchError> {
+        self.inner
+            .top_k_many_filtered(queries, k, None, options, exclude_indices)
     }
 
     fn check_dimensions(&self, dimensions: usize) {
