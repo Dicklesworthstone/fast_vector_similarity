@@ -6,7 +6,7 @@ use fast_vector_similarity::{
 use ndarray::Array1;
 use serde_json::Value;
 
-const MEASURES: [&str; 7] = [
+const MEASURES: [&str; 8] = [
     "spearman_rho",
     "kendall_tau",
     "approximate_distance_correlation",
@@ -14,6 +14,7 @@ const MEASURES: [&str; 7] = [
     "hoeffding_d",
     "normalized_mutual_information",
     "cosine_similarity",
+    "distance_correlation",
 ];
 
 fn scalar_results(x: &Array1<f64>, y: &Array1<f64>) -> [(&'static str, f64); 6] {

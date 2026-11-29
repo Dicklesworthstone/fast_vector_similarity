@@ -17,6 +17,7 @@ The library implements a range of classical and modern similarity measures, incl
 5. **Hoeffding's D Measure (`hoeffding_d`)**
 6. **Normalized Mutual Information (`normalized_mutual_information`)** (newly introduced for analyzing variable dependence)
 7. **Cosine Similarity (`cosine_similarity`)** (scale-safe directional similarity for embeddings)
+8. **Full-Data Distance Correlation (`distance_correlation`)** (deterministic O(n log n) dependence measurement)
 
 ### Bootstrapping Technique
 
@@ -292,8 +293,9 @@ The batch implementation parallelizes rows. Its cosine path prepares the query
 once and reads candidate rows directly. Top-k scans the full corpus but keeps
 bounded heaps instead of building and sorting all scores: result storage is
 `O(workers * min(k, rows))`, plus the input matrix and metric working storage.
-It is an exact scan under the selected metric; distance correlation retains its
-1000-observation approximation and JSD retains its shuffled baseline.
+It is an exact scan under the selected metric; `approximate_distance_correlation`
+retains its 1000-observation approximation and JSD retains its shuffled baseline.
+The separate `distance_correlation` metric uses all observations.
 
 For randomized metrics, `seed` fixes independent streams by original candidate
 index. Batch scores and top-k scores agree for the same corpus, measure, and seed,
@@ -489,6 +491,57 @@ Rust `SimilarityIndex` construction takes ownership of an `Array2`; it reuses th
 cosine scaling and adds one norm per row. Rust methods retain the existing
 dimension-assertion and NaN contracts, including non-finite corpus rows.
 
+### Full-data distance correlation
+
+`distance_correlation` computes the biased sample distance-correlation statistic
+using every paired coordinate. Its sorted distance sums and weighted Fenwick
+sweep require **O(n log n) time and O(n) working storage**, with no sampling cap
+and no dense distance matrices. High/low floating-point intermediates preserve
+rounding residuals through the cancellation-sensitive centering calculation.
+Here, full-data or exact means no subsampling; arithmetic still has finite
+precision. Inputs are independently normalized using the same scale-safe range
+handling as the existing numerical APIs.
+
+| Measure | Observations used | Randomness | Working cost |
+| --- | --- | --- | --- |
+| `distance_correlation` | All `n` paired coordinates | None | O(n log n) time; O(n) storage |
+| `approximate_distance_correlation` | At most `m = min(n, 1000)` paired coordinates | Seeded sampling above the cap | O(n + m²) time; O(m) storage |
+
+Both measure statistical dependence and return values in `[0, 1]`. They do not
+measure vector direction: reversing an affine relationship can still score `1`.
+For directional embedding retrieval, cosine has the signed-angle interpretation.
+A constant marginal or singleton sample has distance correlation `0`; empty or
+non-finite Rust input is undefined. Python boundaries reject non-finite input,
+and JSON represents undefined scores as `null`. Both complete input vectors
+are checked before any constant-input shortcut.
+
+```python
+import json
+import fast_vector_similarity as fvs
+
+result = json.loads(fvs.py_compute_vector_similarity_stats(json.dumps({
+    "vector_1": [-2, -1, 0, 1, 2],
+    "vector_2": [4, 1, 0, 1, 4],
+    "similarity_measure": "distance_correlation",
+})))
+score = result["distance_correlation"]
+
+# The same metric works with native corpus reuse and many-query top-k:
+index = fvs.SimilarityIndex(
+    [[4, 1, 0, 1, 4], [2, 1, 0, -1, -2]],
+    "distance_correlation",
+)
+matches = index.top_k([-2, -1, 0, 1, 2], 2)
+```
+
+Rust exposes `distance_correlation(&x, &y)` and
+`SimilarityMeasure::DistanceCorrelation`. The metric is integrated into typed
+scoring, selected and `"all"` JSON statistics, paired bootstrapping, optional
+bootstrap percentile intervals, batch scoring, and both reusable-index query
+methods. A seed does not change the scalar full-data score; it still determines
+which paired observations are drawn by a bootstrap. Existing approximate
+sampling behavior and named random streams are unchanged.
+
 ### Reproducible random sampling
 
 Pass an optional `seed` (an unsigned 64-bit integer, including zero) to the pairwise or
@@ -520,7 +573,8 @@ the original functions followed by a `u64` seed. `SimilarityMeasure` and
 `score_similarity` provide typed selection without a JSON round trip; the two
 randomized scalar measures also expose `_with_rng` variants for caller-owned RNGs.
 The original Rust signatures and result keys remain available. Selecting `"all"`
-now also includes `cosine_similarity` (and its bootstrap standard deviation).
+includes `cosine_similarity` and `distance_correlation`, together with their
+bootstrap standard deviations and any requested percentile intervals.
 
 Bootstrap computation keeps numerical scores until the final summary rather than
 allocating a JSON object per replicate. The Python wrappers release the GIL while
@@ -636,8 +690,8 @@ rule. Constant vectors occupy one bin; nonconstant vectors are normalized by
 their actual range. This preserves tiny and subnormal differences and handles
 opposite-sign finite extremes without adding a fixed epsilon to the range.
 
-Distance correlation normalizes each sampled vector independently before computing
-pairwise distances. Translation and scaling preserve the statistic, while bounded
+The approximate distance-correlation function normalizes each sampled vector
+independently before computing pairwise distances. Translation and scaling preserve the statistic, while bounded
 coordinates keep the distance variances stable across tiny and huge overall scales.
 A first pass computes row means; a second pass recomputes centered distances and
 accumulates covariance and variance with compensated sums. This preserves the

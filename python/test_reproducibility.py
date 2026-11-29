@@ -57,6 +57,7 @@ class ReproducibilityTests(unittest.TestCase):
                 "hoeffding_d",
                 "normalized_mutual_information",
                 "cosine_similarity",
+                "distance_correlation",
             ]:
                 with self.subTest(function=function.__name__, measure=name):
                     selected = json.loads(function(json.dumps(dict(params, similarity_measure=name))))

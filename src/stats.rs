@@ -1,7 +1,7 @@
 //! Shared metric dispatch and reproducible, numerical bootstrap evaluation.
 
 use crate::{
-    approximate_distance_correlation_with_rng, cosine_similarity,
+    approximate_distance_correlation_with_rng, cosine_similarity, distance_correlation,
     compute_average_and_stdev_of_25th_to_75th_percentile_func, exact_hoeffdings_d_func,
     has_non_finite, jensen_shannon_dependency_measure_with_rng, kendall_tau, logical_values,
     normalized_mutual_information, spearman_rho,
@@ -26,11 +26,12 @@ pub enum SimilarityMeasure {
     HoeffdingD,
     NormalizedMutualInformation,
     CosineSimilarity,
+    DistanceCorrelation,
 }
 
 impl SimilarityMeasure {
     /// Every supported statistic, in a stable presentation order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::SpearmanRho,
         Self::KendallTau,
         Self::ApproximateDistanceCorrelation,
@@ -38,6 +39,7 @@ impl SimilarityMeasure {
         Self::HoeffdingD,
         Self::NormalizedMutualInformation,
         Self::CosineSimilarity,
+        Self::DistanceCorrelation,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -49,6 +51,7 @@ impl SimilarityMeasure {
             Self::HoeffdingD => "hoeffding_d",
             Self::NormalizedMutualInformation => "normalized_mutual_information",
             Self::CosineSimilarity => "cosine_similarity",
+            Self::DistanceCorrelation => "distance_correlation",
         }
     }
 }
@@ -145,6 +148,7 @@ pub fn score_similarity(
         SimilarityMeasure::CosineSimilarity => {
             cosine_similarity(&logical_values(x), &logical_values(y))
         }
+        SimilarityMeasure::DistanceCorrelation => distance_correlation(x, y),
     }
 }
 

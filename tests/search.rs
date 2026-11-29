@@ -4,7 +4,7 @@ use fast_vector_similarity::{
 use ndarray::{s, Array1, Array2};
 use rayon::ThreadPoolBuilder;
 
-const MEASURES: [SimilarityMeasure; 7] = [
+const MEASURES: [SimilarityMeasure; 8] = [
     SimilarityMeasure::SpearmanRho,
     SimilarityMeasure::KendallTau,
     SimilarityMeasure::ApproximateDistanceCorrelation,
@@ -12,6 +12,7 @@ const MEASURES: [SimilarityMeasure; 7] = [
     SimilarityMeasure::HoeffdingD,
     SimilarityMeasure::NormalizedMutualInformation,
     SimilarityMeasure::CosineSimilarity,
+    SimilarityMeasure::DistanceCorrelation,
 ];
 
 fn assert_scores(actual: &[f64], expected: &[f64]) {

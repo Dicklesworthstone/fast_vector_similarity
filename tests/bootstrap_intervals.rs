@@ -40,7 +40,7 @@ fn intervals_preserve_legacy_scores_and_independent_measure_streams() {
         compute_bootstrapped_similarity_stats_with_intervals(&x, &y, 51, 19, None, Some(91), 0.95)
             .unwrap();
     assert_eq!(all["confidence_level"], 0.95);
-    assert_eq!(all["bootstrap_intervals"].as_object().unwrap().len(), 7);
+    assert_eq!(all["bootstrap_intervals"].as_object().unwrap().len(), SimilarityMeasure::ALL.len());
     assert_eq!(
         legacy_fields(all.clone()),
         compute_bootstrapped_similarity_stats_seeded(&x, &y, 51, 19, None, 91),

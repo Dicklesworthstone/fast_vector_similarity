@@ -1,6 +1,7 @@
 mod cosine;
 mod cosine_index;
 mod distance;
+mod distance_fast;
 mod hoeffding;
 mod index;
 mod python_index;
@@ -313,6 +314,29 @@ pub fn jensen_shannon_dependency_measure_with_rng<R: rand::Rng + ?Sized>(
 
     let dependency = (jsd_observed - jsd_independent) / (1.0 - jsd_independent);
     dependency.max(0.0).min(1.0) // Ensure the value is between 0 and 1
+}
+
+/// Full-data biased distance correlation in O(n log n) time and O(n) storage.
+///
+/// Every paired observation is used; this deterministic statistic has no
+/// sampling cap. Independent scale/translation normalization protects finite
+/// extremes, and high/low intermediate sums protect centered moments from
+/// cancellation. The coefficient measures dependence, including inverse and
+/// nonlinear relationships, rather than vector direction.
+///
+/// Returns zero if either vector is constant (including singleton inputs), and
+/// NaN for empty inputs or any non-finite observation. Lengths must be equal.
+/// All ndarray layouts are read in logical observation order.
+pub fn distance_correlation(x: &Array1<f64>, y: &Array1<f64>) -> f64 {
+    assert_eq!(x.len(), y.len());
+    if x.is_empty() || has_non_finite(x.iter().chain(y.iter())) {
+        return f64::NAN;
+    }
+    let x_range = FiniteRange::new(x);
+    let y_range = FiniteRange::new(y);
+    let x_values: Vec<_> = x.iter().map(|&value| x_range.position(value)).collect();
+    let y_values: Vec<_> = y.iter().map(|&value| y_range.position(value)).collect();
+    distance_fast::correlation(&x_values, &y_values)
 }
 
 /// Returns NaN for empty inputs or any NaN or infinite observation, even outside

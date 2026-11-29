@@ -276,7 +276,7 @@ fn json_all_and_selected_statistics_use_correct_tied_rank_scores() {
         let stats = compute_vector_similarity_stats(&x, &y, selection);
         assert_eq!(stats["input_vector_dimensions"], x.len());
         let expected_keys = if selection.is_none() || selection == Some("all") {
-            8
+            fast_vector_similarity::SimilarityMeasure::ALL.len() + 1
         } else {
             2
         };

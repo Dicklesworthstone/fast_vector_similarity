@@ -16,6 +16,7 @@ MEASURES = (
     "hoeffding_d",
     "normalized_mutual_information",
     "cosine_similarity",
+    "distance_correlation",
 )
 
 
@@ -36,7 +37,7 @@ class CosineTests(unittest.TestCase):
             options = {} if selector is None else {"similarity_measure": selector}
             result = pair([1.0, 2.0], [2.0, 1.0], **options)
             self.assertAlmostEqual(result["cosine_similarity"], 0.8, places=14)
-            self.assertEqual(len(result), 2 if selector == "cosine_similarity" else 8)
+            self.assertEqual(len(result), 2 if selector == "cosine_similarity" else 9)
 
     def test_extreme_and_subnormal_finite_scales(self):
         scales = [math.ulp(0.0), sys.float_info.min, 1.0, sys.float_info.max / 4.0]
