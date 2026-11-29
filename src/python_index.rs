@@ -116,7 +116,7 @@ fn finite_values(values: &[f64], name: &str) -> PyResult<()> {
     Ok(())
 }
 
-fn vector(py: Python<'_>, value: &PyAny, name: &str) -> PyResult<Array1<f64>> {
+pub(crate) fn vector(py: Python<'_>, value: &PyAny, name: &str) -> PyResult<Array1<f64>> {
     real_numeric_type(value, name)?;
     if let Some((_, values)) = float_buffer(py, value, 1, name)? {
         finite_values(&values, name)?;

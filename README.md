@@ -634,6 +634,63 @@ invalid dimensions or options; existing methods retain their dimension-assertion
 behavior. Selection storage is proportional to the selected row count, with no
 additional corpus matrix or query-by-corpus score matrix.
 
+### Native Python pairwise and bootstrap statistics
+
+Pairwise and bootstrap computations accept ordinary Python sequences and
+one-dimensional NumPy arrays directly. These entry points return dictionaries,
+so applications do not need to convert vectors to JSON or parse response text.
+
+```python
+import numpy as np
+import fast_vector_similarity as fvs
+
+x = np.array([-2.0, -1.0, 0.0, 1.0, 2.0], dtype=np.float64)
+y = x ** 2
+
+pair = fvs.compute_vector_similarity_stats(x, y, "distance_correlation")
+score = pair["distance_correlation"]
+
+bootstrap = fvs.compute_bootstrapped_similarity_stats(
+    x, y,
+    sample_size=len(x),
+    number_of_bootstraps=500,
+    similarity_measure="distance_correlation",
+    seed=42,
+    confidence_level=0.95,
+)
+interval = bootstrap["bootstrap_intervals"]["distance_correlation"]
+
+# Omit the measure, pass None, or use "all" to evaluate every supported metric.
+all_stats = fvs.compute_vector_similarity_stats(x, y, seed=42)
+```
+
+| Entry point | Return value |
+| --- | --- |
+| `compute_vector_similarity_stats(vector_1, vector_2, similarity_measure=None, *, seed=None)` | Pairwise statistics and input-dimension metadata |
+| `compute_bootstrapped_similarity_stats(x, y, sample_size, number_of_bootstraps, similarity_measure=None, *, seed=None, confidence_level=None)` | Trimmed bootstrap means and standard deviations, plus percentile intervals when requested |
+
+The dictionary keys and values match the existing JSON APIs for identical
+inputs and an explicit seed, including `None` for undefined statistics.
+The `py_compute_...` JSON functions remain available. All eight measures work
+through both interfaces.
+
+Native float32/float64 buffers are copied in logical order before computation;
+strided, reversed, and nonnative-endian arrays are supported. Other real numeric
+sequences use element conversion. NumPy is optional for using the package.
+Python-owned storage is read while the GIL is held, and the numerical computation
+releases the GIL. Both vectors must have equal lengths and finite real values;
+boolean and complex values are rejected. Bootstrap sizes must be positive
+integers, seeds must fit an unsigned 64-bit integer, and an optional confidence
+level must be finite and strictly between zero and one.
+
+Bootstrap evaluation runs at most one outer chunk per Rayon worker and reuses
+one sampled vector pair in each chunk. Temporary resample storage is therefore
+O(workers × sample_size), in addition to metric working storage and the
+O(number_of_bootstraps × selected_measures) score matrix. The replicate index
+continues to determine its random streams, so changing chunk boundaries or
+worker counts preserves seeded results. Percentile intervals retain the
+existing full-distribution and undefined-replicate rules described below.
+
 ### Full-data distance correlation
 
 `distance_correlation` computes the biased sample distance-correlation statistic

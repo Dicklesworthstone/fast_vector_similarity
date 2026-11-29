@@ -5,6 +5,7 @@ mod distance_fast;
 mod hoeffding;
 mod index;
 mod python_index;
+mod python_stats;
 mod search;
 mod spearman;
 mod stats;
@@ -808,6 +809,8 @@ fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_class::<python_index::PyCosineIndex>()?;
     m.add_class::<python_index::PySimilarityIndex>()?;
     m.add_function(wrap_pyfunction!(py_compute_vector_similarity_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(python_stats::compute_vector_similarity_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(python_stats::compute_bootstrapped_similarity_stats, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_bootstrapped_similarity_stats, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_batch_similarity_stats, m)?)?;
     Ok(())

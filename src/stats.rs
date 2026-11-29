@@ -355,30 +355,40 @@ fn bootstrap_stats_impl(
 
     let seed = seed.unwrap_or_else(rand::random);
     // A compact numerical matrix replaces a JSON object (and its string keys)
-    // for every replicate. Each worker owns one disjoint row of scores.
+    // for every replicate. Bound the number of outer tasks: metrics can invoke
+    // nested Rayon sorting, so one task per replicate could keep many sampled
+    // arrays alive while a worker helps execute other replicates.
     let slots = number_of_bootstraps
         .checked_mul(measures.len())
         .expect("bootstrap result size exceeds addressable memory");
     let mut scores = vec![f64::NAN; slots];
     let source_indices = Uniform::new(0, x.len());
+    let workers = rayon::current_num_threads().min(number_of_bootstraps);
+    let chunk_replicates =
+        number_of_bootstraps / workers + usize::from(number_of_bootstraps % workers != 0);
+    // This product cannot exceed slots, whose multiplication was checked above.
+    let chunk_slots = chunk_replicates * measures.len();
     scores
-        .par_chunks_mut(measures.len())
+        .par_chunks_mut(chunk_slots)
         .enumerate()
-        .for_each(|(index, row)| {
-            let replicate_seed = derive_seed(seed, BOOTSTRAP_STREAM, index as u64);
-            let mut rng = StdRng::seed_from_u64(derive_seed(replicate_seed, SAMPLE_STREAM, 0));
-            let mut sampled_x = Vec::with_capacity(sample_size);
-            let mut sampled_y = Vec::with_capacity(sample_size);
-            for _ in 0..sample_size {
-                // One index for both coordinates preserves observation pairs.
-                let source = source_indices.sample(&mut rng);
-                sampled_x.push(x[source]);
-                sampled_y.push(y[source]);
-            }
-            let sampled_x = Array1::from(sampled_x);
-            let sampled_y = Array1::from(sampled_y);
-            for (slot, &measure) in row.iter_mut().zip(&measures) {
-                *slot = score_similarity(&sampled_x, &sampled_y, measure, Some(replicate_seed));
+        .for_each(|(chunk, rows)| {
+            // Each active chunk owns one reusable sample pair, independent of
+            // the total bootstrap count or nested metric parallelism.
+            let mut sampled_x = Array1::zeros(sample_size);
+            let mut sampled_y = Array1::zeros(sample_size);
+            for (offset, row) in rows.chunks_mut(measures.len()).enumerate() {
+                let index = chunk * chunk_replicates + offset;
+                let replicate_seed = derive_seed(seed, BOOTSTRAP_STREAM, index as u64);
+                let mut rng = StdRng::seed_from_u64(derive_seed(replicate_seed, SAMPLE_STREAM, 0));
+                for (sampled_x, sampled_y) in sampled_x.iter_mut().zip(sampled_y.iter_mut()) {
+                    // One index for both coordinates preserves observation pairs.
+                    let source = source_indices.sample(&mut rng);
+                    *sampled_x = x[source];
+                    *sampled_y = y[source];
+                }
+                for (slot, &measure) in row.iter_mut().zip(&measures) {
+                    *slot = score_similarity(&sampled_x, &sampled_y, measure, Some(replicate_seed));
+                }
             }
         });
 
