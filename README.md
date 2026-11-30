@@ -945,7 +945,7 @@ handling as the existing numerical APIs.
 | Measure | Observations used | Randomness | Working cost |
 | --- | --- | --- | --- |
 | `distance_correlation` | All `n` paired coordinates | None | O(n log n) time; O(n) storage |
-| `approximate_distance_correlation` | At most `m = min(n, 1000)` paired coordinates | Seeded sampling above the cap | O(n + m²) time; O(m) storage |
+| `approximate_distance_correlation` | At most `m = min(n, 1000)` paired coordinates | Seeded sampling above the cap | O(n + m log m) time; O(m) storage |
 
 Both measure statistical dependence and return values in `[0, 1]`. They do not
 measure vector direction: reversing an affine relationship can still score `1`.
@@ -981,6 +981,17 @@ bootstrap percentile intervals, batch scoring, and both reusable-index query
 methods. A seed does not change the scalar full-data score; it still determines
 which paired observations are drawn by a bootstrap. Existing approximate
 sampling behavior and named random streams are unchanged.
+
+The approximate metric evaluates its selected observations with the same fast
+kernel as the full-data metric. It retains the 1,000-observation cap, reservoir
+sampling, and caller-owned RNG continuation. Scores may differ in their last
+floating-point bits from the previous quadratic evaluator, but they estimate
+the same biased statistic on the same paired sample. With at most 1,000 input
+observations, both APIs evaluate all observations and return the same score.
+This also removes quadratic pair scans from approximate-distance bootstrap
+replicates and corpus comparisons. The DSR workload can run
+`cargo run --release --example benchmark_sampled_distance` to compare with an
+independent dense reference and measure selected/all-metric bootstrap workloads.
 
 ### Reproducible random sampling
 
@@ -1131,13 +1142,13 @@ their actual range. This preserves tiny and subnormal differences and handles
 opposite-sign finite extremes without adding a fixed epsilon to the range.
 
 The approximate distance-correlation function normalizes each sampled vector
-independently before computing pairwise distances. Translation and scaling preserve the statistic, while bounded
-coordinates keep the distance variances stable across tiny and huge overall scales.
-A first pass computes row means; a second pass recomputes centered distances and
-accumulates covariance and variance with compensated sums. This preserves the
-biased centered-distance estimate using two linear row-mean arrays, including the
-centered diagonal contributions. The existing convention of zero distance
-correlation for a constant sample is preserved.
+independently before evaluating distance moments. Translation and scaling preserve
+the statistic, while bounded coordinates keep the distance variances stable
+across tiny and huge overall scales. Sorted distance sums and a weighted Fenwick
+sweep evaluate the biased centered-distance estimate without enumerating every
+pair. High/low floating-point intermediates retain rounding residuals through
+centering, including the diagonal contributions. The existing convention of
+zero distance correlation for a constant sample is preserved.
 
 All Rust entry points taking `Array1<f64>` support reversed and strided owned
 arrays. Computation follows logical element order, preserving observation pairs
@@ -1197,15 +1208,16 @@ inputs use a random subset, so their estimates can vary between calls.
 
 **How It Works**:
 
-- A first pass over observation pairs computes the row means of the two absolute-distance matrices.
-- A second pass recomputes each centered distance and accumulates covariance and both variances. Off-diagonal pairs contribute twice, and centered diagonal entries contribute once.
-- Normalizing these moments gives the same biased centered-distance statistic as the full matrix formulation, up to floating-point rounding.
+- Up to 1,000 paired observations are selected without replacement and independently normalized to a bounded range.
+- Sorted gaps give each observation's total absolute distance. A weighted Fenwick sweep computes the mixed distance moment without constructing or scanning either distance matrix.
+- A centering identity combines these moments with high/low floating-point arithmetic, including centered diagonal contributions. Normalization gives the same biased centered-distance statistic as the full matrix formulation, up to floating-point rounding.
 
 **Optimizations in Our Implementation**:
 
-- **Linear Working Storage**: The calculation keeps two row-mean arrays and a few scalar accumulators. At 1,000 sampled observations, those arrays use 16,000 bytes, compared with 16,000,000 bytes for two dense distance matrices; sampled input buffers are additional. This reduces memory use when many bootstrap replicates run concurrently.
-- **Compensated Moment Sums**: Covariance and both variances use compensated accumulation, limiting rounding loss in signed cross-products.
-- **Bounded Sampling**: The function samples at most 1,000 paired observations without replacement. Complete-input validation remains in place before sampling. With `n` input observations and `m = min(n, 1000)` sampled observations, time is O(n + m²) and auxiliary storage is O(m).
+- **Fast Sample Evaluation**: The selected subset uses the same O(m log m) kernel as full-data distance correlation, eliminating quadratic scans from repeated comparisons and bootstrap replicates.
+- **Linear Working Storage**: Sorted indices, row sums, and the Fenwick tree require O(m) auxiliary storage. No dense distance matrices are allocated.
+- **Stable Centering**: High/low sums and products protect covariance and both variances from cancellation, including samples with rare outliers and near independence.
+- **Bounded Sampling**: Complete-input validation remains in place before sampling. With `n` input observations and `m = min(n, 1000)` sampled observations, time is O(n + m log m) and auxiliary storage is O(m). Existing seeded subsets and RNG consumption are preserved.
 
 ### 4. **Jensen-Shannon Dependency Measure (`jensen_shannon_dependency_measure`)**
 

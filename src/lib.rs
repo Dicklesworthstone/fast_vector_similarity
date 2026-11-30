@@ -1,6 +1,5 @@
 mod cosine;
 mod cosine_index;
-mod distance;
 mod distance_fast;
 mod hoeffding;
 mod histogram;
@@ -274,8 +273,9 @@ pub fn distance_correlation(x: &Array1<f64>, y: &Array1<f64>) -> f64 {
 }
 
 /// Returns NaN for empty inputs or any NaN or infinite observation, even outside
-/// the randomly selected subset. Uses O(m) working storage for at most 1000
-/// sampled observations while preserving the biased centered-distance estimate.
+/// the randomly selected subset. Uses O(n + m log m) time and O(m) working
+/// storage for m = min(n, 1000) paired observations. The sampled statistic is
+/// the same biased distance correlation as the full-data API.
 pub fn approximate_distance_correlation(x: &Array1<f64>, y: &Array1<f64>) -> f64 {
     approximate_distance_correlation_with_rng(x, y, &mut rand::thread_rng())
 }
@@ -303,7 +303,10 @@ pub fn approximate_distance_correlation_with_rng<R: rand::Rng + ?Sized>(
     x_subset.mapv_inplace(|value| x_range.position(value));
     y_subset.mapv_inplace(|value| y_range.position(value));
 
-    distance::correlation(&logical_values(&x_subset), &logical_values(&y_subset))
+    // Evaluate the selected observations with the full-data fast kernel. The
+    // reservoir sample and RNG consumption stay unchanged; high/low moments
+    // replace quadratic pair scans without changing the biased estimator.
+    distance_fast::correlation(&logical_values(&x_subset), &logical_values(&y_subset))
 }
 
 fn dot_product(a: &Array1<f64>, b: &Array1<f64>) -> f64 {
