@@ -1,7 +1,7 @@
 //! Exact top-k retrieval over successive contiguous candidate blocks.
 
-use crate::search::{select_top_k, QueryScorer};
-use crate::{SimilarityMatch, SimilarityMeasure};
+use crate::search::{select_top_k_filtered, QueryScorer};
+use crate::{SearchError, SearchOptions, SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2};
 use std::{error::Error, fmt};
 
@@ -10,6 +10,7 @@ use std::{error::Error, fmt};
 pub enum StreamingSearchError {
     BlockDimensionMismatch { expected: usize, actual: usize },
     RowCountOverflow { rows_seen: usize, block_rows: usize },
+    InvalidFilter(SearchError),
 }
 
 impl fmt::Display for StreamingSearchError {
@@ -26,11 +27,19 @@ impl fmt::Display for StreamingSearchError {
                 formatter,
                 "adding {block_rows} candidate rows to {rows_seen} rows exceeds the supported row count"
             ),
+            Self::InvalidFilter(error) => write!(formatter, "invalid candidate block filter: {error}"),
         }
     }
 }
 
-impl Error for StreamingSearchError {}
+impl Error for StreamingSearchError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidFilter(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Incremental exact top-k search without retaining the candidate corpus.
 ///
@@ -89,28 +98,65 @@ impl StreamingTopK {
     /// block leaves both the results and row count unchanged. All ndarray
     /// layouts are read in logical row and coordinate order.
     pub fn add_block(&mut self, candidates: &Array2<f64>) -> Result<(), StreamingSearchError> {
+        self.add_block_filtered(candidates, SearchOptions::default())
+    }
+
+    /// Scan eligible rows from the next block before updating the global top k.
+    ///
+    /// Selection and exclusion indices are local to this block, in
+    /// `0..candidates.nrows()`. The selection's corpus length must equal this
+    /// block's row count. Returned match IDs and seeded random streams always
+    /// use global positions in the concatenation of all accepted blocks.
+    /// Every row advances that position, including unselected, excluded, and
+    /// undefined rows. Filtering never compacts or renumbers the corpus.
+    ///
+    /// Options apply only to the current block; previous matches keep the
+    /// eligibility rules used when they were added. Apply a common threshold
+    /// to every block for a stream-wide threshold. A sparse selection skips
+    /// unselected rows before metric evaluation, and a finite minimum score
+    /// is inclusive. Filtering occurs before bounded top-k selection, so
+    /// ineligible high-scoring rows cannot displace eligible winners.
+    ///
+    /// Shapes, filters, and cumulative row counts are validated even for k = 0,
+    /// an undefined query, or an empty selection/block. Any rejected block
+    /// leaves both matches and rows_seen unchanged. No block is retained.
+    pub fn add_block_filtered(
+        &mut self,
+        candidates: &Array2<f64>,
+        options: SearchOptions<'_>,
+    ) -> Result<(), StreamingSearchError> {
         if candidates.ncols() != self.dimensions {
             return Err(StreamingSearchError::BlockDimensionMismatch {
                 expected: self.dimensions,
                 actual: candidates.ncols(),
             });
         }
+        options
+            .validate(candidates.nrows())
+            .map_err(StreamingSearchError::InvalidFilter)?;
         let next_rows = self.rows_seen.checked_add(candidates.nrows()).ok_or(
             StreamingSearchError::RowCountOverflow {
                 rows_seen: self.rows_seen,
                 block_rows: candidates.nrows(),
             },
         )?;
-        if candidates.nrows() == 0 || self.k == 0 || !self.scorer.valid_query {
+        if options.candidate_count(candidates.nrows()) == 0
+            || self.k == 0
+            || !self.scorer.valid_query
+        {
             self.rows_seen = next_rows;
             return Ok(());
         }
 
         let offset = self.rows_seen;
-        let mut block_best = select_top_k(candidates.nrows(), self.k, true, |index| {
-            self.scorer
-                .score(offset + index, candidates.row(index), None)
-        });
+        let mut block_best = select_top_k_filtered(
+            candidates.nrows(),
+            self.k,
+            true,
+            options,
+            None,
+            |index| self.scorer.score(offset + index, candidates.row(index), None),
+        );
         for entry in &mut block_best {
             entry.index += offset;
         }

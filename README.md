@@ -657,6 +657,46 @@ block. It accepts all logical ndarray layouts, preserves NaN/undefined-score
 semantics, and rejects dimension mismatches or row-count overflow before
 changing its state.
 
+#### Filtering streamed candidate blocks
+
+Apply metadata eligibility, self-neighbor exclusion, or a score threshold while
+adding each block. Filters run before top-k selection, so ineligible high-scoring
+rows cannot displace eligible results. `candidate_indices` and `exclude_index`
+refer to positions **within the supplied block**; returned matches and seeded
+random streams keep their global row IDs. Every supplied row advances
+`rows_seen`, including filtered-out and undefined rows.
+
+```python
+search = fvs.StreamingTopK([1.0, 0.0], 2, seed=42)
+search.add_block(
+    [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]],
+    candidate_indices=[1, 2],  # metadata permits only these block-local rows
+    min_score=0.0,
+)
+search.add_block(
+    [[2.0, 0.0], [1.0, 0.0]],
+    exclude_index=0,  # skip this block's first row (global row 3)
+    min_score=0.0,
+)
+assert search.rows_seen == 5
+assert search.matches() == [(4, 1.0), (1, 0.0)]
+```
+
+A `CandidateSelection` can replace the index sequence; its `corpus_size` must
+equal the current block's row count. Duplicate indices are deduplicated, an
+absent selection admits every row, and an empty selection admits none. Sparse
+selections skip metric evaluation for unselected rows. The finite `min_score`
+threshold is inclusive. Options affect only the block being added; use the
+same threshold on every block to apply it throughout the stream. Invalid
+filters leave both results and progress unchanged, even for `k=0`, empty
+selections, or undefined queries. Python still validates all supplied coordinates.
+
+Rust callers use `add_block_filtered(&block, SearchOptions { ... })` with the
+same block-local convention, reusing `CandidateSelection` and `SearchOptions`
+from in-memory search. Filter failures return `StreamingSearchError::InvalidFilter`
+containing the underlying `SearchError`. The existing `add_block(&block)` method
+continues to search every row.
+
 ### Filtered retrieval and self-neighbor exclusion
 
 Search an eligible subset of an existing corpus without copying its rows or

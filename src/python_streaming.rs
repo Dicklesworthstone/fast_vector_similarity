@@ -1,6 +1,6 @@
 //! Native Python access to exact top-k accumulation over successive blocks.
 
-use crate::{python_index, python_stats, SimilarityMeasure, StreamingTopK};
+use crate::{python_index, python_stats, SearchOptions, SimilarityMeasure, StreamingTopK};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -43,14 +43,31 @@ impl PyStreamingTopK {
     /// Inputs are copied in logical order before computation. A rejected block
     /// leaves rows_seen and matches unchanged. An empty block is valid, and k=0
     /// still validates inputs and advances row IDs for nonempty blocks.
-    fn add_block(&mut self, py: Python<'_>, candidates: &PyAny) -> PyResult<()> {
+    /// Filters use block-local row indices and apply before top-k selection.
+    /// Returned IDs and seeded streams use global positions; all rows consume
+    /// IDs even when filtered out. min_score applies only to this block.
+    #[pyo3(signature = (candidates, *, candidate_indices=None, exclude_index=None, min_score=None))]
+    fn add_block(
+        &mut self,
+        py: Python<'_>,
+        candidates: &PyAny,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        min_score: Option<&PyAny>,
+    ) -> PyResult<()> {
         let candidates = python_index::matrix(
             py,
             candidates,
             "candidates",
             Some(self.inner.dimensions()),
         )?;
-        py.allow_threads(|| self.inner.add_block(&candidates))
+        let selection = python_index::candidate_filter(candidate_indices, candidates.nrows())?;
+        let options = SearchOptions {
+            selection: selection.as_ref().map(python_index::CandidateFilter::selection),
+            exclude_index: python_index::optional_index(exclude_index, "exclude_index")?,
+            min_score: python_index::minimum_score(min_score)?,
+        };
+        py.allow_threads(|| self.inner.add_block_filtered(&candidates, options))
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 

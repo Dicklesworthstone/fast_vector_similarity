@@ -253,13 +253,13 @@ impl PyCandidateSelection {
     }
 }
 
-enum CandidateFilter<'py> {
+pub(crate) enum CandidateFilter<'py> {
     Owned(CandidateSelection),
     Borrowed(PyRef<'py, PyCandidateSelection>),
 }
 
 impl CandidateFilter<'_> {
-    fn selection(&self) -> &CandidateSelection {
+    pub(crate) fn selection(&self) -> &CandidateSelection {
         match self {
             Self::Owned(selection) => selection,
             Self::Borrowed(selection) => &selection.inner,
@@ -279,7 +279,7 @@ fn row_indices(value: &PyAny, name: &str) -> PyResult<Vec<usize>> {
         .collect()
 }
 
-fn candidate_filter(
+pub(crate) fn candidate_filter(
     value: Option<&PyAny>,
     corpus_size: usize,
 ) -> PyResult<Option<CandidateFilter<'_>>> {
@@ -295,7 +295,7 @@ fn candidate_filter(
     Ok(Some(CandidateFilter::Owned(selection)))
 }
 
-fn optional_index(value: Option<&PyAny>, name: &str) -> PyResult<Option<usize>> {
+pub(crate) fn optional_index(value: Option<&PyAny>, name: &str) -> PyResult<Option<usize>> {
     value
         .filter(|value| !value.is_none())
         .map(|value| nonnegative_size(value, name))
@@ -318,7 +318,7 @@ fn excluded_indices(value: Option<&PyAny>) -> PyResult<Option<Vec<Option<usize>>
         .map(Some)
 }
 
-fn minimum_score(value: Option<&PyAny>) -> PyResult<Option<f64>> {
+pub(crate) fn minimum_score(value: Option<&PyAny>) -> PyResult<Option<f64>> {
     let Some(value) = value.filter(|value| !value.is_none()) else {
         return Ok(None);
     };
