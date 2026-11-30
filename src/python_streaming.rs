@@ -1,6 +1,8 @@
 //! Native Python access to exact top-k accumulation over successive blocks.
 
-use crate::{python_index, python_stats, SearchOptions, SimilarityMeasure, StreamingTopK};
+use crate::{
+    python_index, python_stats, SearchOptions, SimilarityMeasure, StreamingTopK, StreamingTopKMany,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -79,6 +81,110 @@ impl PyStreamingTopK {
                 .matches()
                 .iter()
                 .map(|entry| (entry.index, entry.score))
+                .collect()
+        })
+    }
+
+    #[getter]
+    fn rows_seen(&self) -> usize {
+        self.inner.rows_seen()
+    }
+
+    #[getter]
+    fn dimensions(&self) -> usize {
+        self.inner.dimensions()
+    }
+
+    #[getter]
+    fn k(&self) -> usize {
+        self.inner.k()
+    }
+
+    #[getter]
+    fn similarity_measure(&self) -> &'static str {
+        self.inner.measure().as_str()
+    }
+}
+
+/// Search a fixed query matrix while reading candidate blocks once.
+///
+/// Each query keeps its own best k original corpus row IDs. Query order is
+/// preserved, and a fixed seed has the same meaning as in repeated single-query
+/// searches. Python inputs are copied once per call before numerical work
+/// releases the GIL. Each candidate block is shared across the queries and is
+/// discarded after merging its results; the complete corpus is never retained.
+/// Serialize add_block calls to an instance. Independent instances may run
+/// concurrently.
+#[pyclass(name = "StreamingTopKMany", module = "fast_vector_similarity")]
+pub(crate) struct PyStreamingTopKMany {
+    inner: StreamingTopKMany,
+}
+
+#[pymethods]
+impl PyStreamingTopKMany {
+    #[new]
+    #[pyo3(signature = (queries, k, similarity_measure = None, *, seed = None, dimensions = None))]
+    fn new(
+        py: Python<'_>,
+        queries: &PyAny,
+        k: &PyAny,
+        similarity_measure: Option<&str>,
+        seed: Option<&PyAny>,
+        dimensions: Option<&PyAny>,
+    ) -> PyResult<Self> {
+        let dimensions = dimensions
+            .filter(|value| !value.is_none())
+            .map(|value| python_index::nonnegative_size(value, "dimensions"))
+            .transpose()?;
+        let queries = python_index::matrix(py, queries, "queries", dimensions)?;
+        let k = python_index::nonnegative_size(k, "k")?;
+        let measure = similarity_measure
+            .unwrap_or("cosine_similarity")
+            .parse::<SimilarityMeasure>()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let seed = python_stats::seed(seed)?;
+        Ok(Self {
+            inner: py.allow_threads(|| StreamingTopKMany::new(queries, k, measure, seed)),
+        })
+    }
+
+    /// The number of query rows, including queries whose scores are undefined.
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Append one block to the corpus shared by every query.
+    ///
+    /// A rejected block leaves all matches and rows_seen unchanged. Empty
+    /// blocks are valid. Validation and row counting still occur with k=0 or
+    /// no query rows. The optional constructor dimensions retains the schema
+    /// for an empty query list; a two-dimensional array carries its own shape.
+    fn add_block(&mut self, py: Python<'_>, candidates: &PyAny) -> PyResult<()> {
+        let candidates = python_index::matrix(
+            py,
+            candidates,
+            "candidates",
+            Some(self.inner.dimensions()),
+        )?;
+        py.allow_threads(|| self.inner.add_block(&candidates))
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    /// Return one best-first (original_row_id, score) list per query.
+    ///
+    /// The returned nested lists are independent snapshots. Exact ties prefer
+    /// smaller global row IDs; undefined scores are omitted from each list.
+    fn matches(&self, py: Python<'_>) -> Vec<Vec<(usize, f64)>> {
+        py.allow_threads(|| {
+            self.inner
+                .matches()
+                .iter()
+                .map(|matches| {
+                    matches
+                        .iter()
+                        .map(|entry| (entry.index, entry.score))
+                        .collect()
+                })
                 .collect()
         })
     }

@@ -826,6 +826,85 @@ from in-memory search. Filter failures return `StreamingSearchError::InvalidFilt
 containing the underlying `SearchError`. The existing `add_block(&block)` method
 continues to search every row.
 
+### Streaming many queries in one corpus pass
+
+Use `StreamingTopKMany` to search a fixed matrix of queries over a corpus that
+does not fit in memory. Every block is converted from Python once and shared
+across the query batch. For cosine, Spearman, NMI, and JSD, multiple queries also
+share one prepared representation of that block, avoiding repeated candidate
+scaling, ranking, or binning. Each query retains its own best matches as the
+scan progresses.
+
+```python
+import fast_vector_similarity as fvs
+
+search = fvs.StreamingTopKMany([[1.0, 0.0], [-1.0, 0.0]], 2)
+search.add_block([[1.0, 0.0], [0.0, 0.0]])
+search.add_block([[2.0, 0.0], [-1.0, 0.0]])
+
+assert len(search) == 2  # number of queries
+assert search.rows_seen == 4  # number of corpus rows consumed
+assert search.matches() == [
+    [(0, 1.0), (2, 1.0)],
+    [(3, 1.0), (0, -1.0)],
+]
+```
+
+For example, retrieve neighbors for a query matrix while making one pass over
+a memory-mapped embedding file:
+
+```python
+import numpy as np
+
+queries = np.load("queries.npy")
+candidates = np.load("embeddings.npy", mmap_mode="r")
+search = fvs.StreamingTopKMany(queries, 20, "spearman_rho", seed=42)
+for start in range(0, len(candidates), 8192):
+    search.add_block(candidates[start:start + 8192])
+neighbors_by_query = search.matches()
+```
+
+`matches()` returns a new list for every query in its original order, containing
+up to `k` `(original_row_id, score)` pairs. It can be called after any block;
+earlier result snapshots do not change when new blocks arrive. Undefined scores
+are omitted independently for each query. Exact ties prefer the smaller global
+row ID. All eight similarity measures are supported; omitting the measure or
+passing `None` selects cosine.
+
+A fixed seed gives each query the same scores as a separate `StreamingTopK` or
+full-corpus batch search using that seed. Query regrouping or reordering and
+candidate block boundaries do not change those results. Randomized measures
+without an explicit seed retain their usual nondeterminism. One-query batches
+use the single-query scanning path without preparing a separate candidate
+corpus for one use.
+
+Query arrays and candidate blocks accept the same finite numeric sequences and
+float32/float64 buffers as the other native APIs, including strided, reversed,
+Fortran, and read-only arrays. Construction snapshots the query matrix; each
+`add_block` snapshots that block. Python validation finishes before processing,
+so an invalid block changes neither the row count nor any query's matches.
+Validation and row counting still apply with `k=0` or no query rows. For an empty
+query list, use `StreamingTopKMany([], k, dimensions=d)` to retain a width of `d`;
+a two-dimensional empty array already carries its width. A zero-dimensional
+query row is retained with an empty match list. `dimensions`, `k`,
+`similarity_measure`, and `rows_seen` are read-only properties.
+
+With `Q` queries and `D` coordinates, persistent storage is
+`O(Q * (D + k))`, independent of the total corpus size. Each call additionally
+holds the supplied candidate block, its shared preparation when applicable,
+bounded selection heaps, and metric working storage. No full query-by-corpus
+score matrix is allocated. Choose the candidate block size to control that
+temporary storage; split a large query matrix into groups if needed to bound
+query and result storage. Numerical work releases the GIL. Append blocks
+sequentially to each accumulator; independent accumulators can run concurrently.
+
+Rust provides `StreamingTopKMany::new(queries, k, measure, seed)` with the same
+`add_block`, `matches`, `into_matches`, `rows_seen`, `dimensions`, `k`, and
+`measure` methods as `StreamingTopK`, plus `len` and `is_empty` for the query
+count. It owns the query matrix and borrows each candidate block for that call.
+Dimension mismatches and cumulative row-count overflow return
+`StreamingSearchError` before any query's results are changed.
+
 ### Filtered retrieval and self-neighbor exclusion
 
 Search an eligible subset of an existing corpus without copying its rows or

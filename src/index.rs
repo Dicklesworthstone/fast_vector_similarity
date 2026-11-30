@@ -144,17 +144,29 @@ impl SimilarityIndex {
     }
 
     pub(crate) fn score(&self, scorer: &QueryScorer<'_>, index: usize) -> f64 {
+        self.score_with_row_id(scorer, index, index)
+    }
+
+    /// Score a prepared local row using its identity in a larger corpus.
+    /// Streaming blocks retain global seeded streams without changing their
+    /// local storage or preparing the query again. Callers validate row IDs.
+    pub(crate) fn score_with_row_id(
+        &self,
+        scorer: &QueryScorer<'_>,
+        index: usize,
+        row_id: usize,
+    ) -> f64 {
         match &self.corpus {
             Corpus::Coordinates {
                 candidates,
                 prepared_norms,
             } => {
                 let norm = prepared_norms.as_ref().map(|norms| norms[index]);
-                scorer.score(index, candidates.row(index), norm)
+                scorer.score(row_id, candidates.row(index), norm)
             }
             Corpus::Histograms { rows, .. } => rows[index]
                 .as_ref()
-                .map_or(f64::NAN, |candidate| scorer.score_histogram(index, candidate)),
+                .map_or(f64::NAN, |candidate| scorer.score_histogram(row_id, candidate)),
         }
     }
 

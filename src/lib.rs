@@ -18,7 +18,7 @@ pub use cosine::cosine_similarity;
 pub use cosine_index::CosineIndex;
 pub use index::SimilarityIndex;
 pub use pairwise::{pairwise_distances, pairwise_similarity};
-pub use streaming::{StreamingSearchError, StreamingTopK};
+pub use streaming::{StreamingSearchError, StreamingTopK, StreamingTopKMany};
 pub use search::{
     batch_similarity, top_k_similarity, top_k_similarity_filtered, CandidateSelection,
     SearchError, SearchOptions, SimilarityMatch,
@@ -690,6 +690,7 @@ fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_class::<python_index::PyCosineIndex>()?;
     m.add_class::<python_index::PySimilarityIndex>()?;
     m.add_class::<python_streaming::PyStreamingTopK>()?;
+    m.add_class::<python_streaming::PyStreamingTopKMany>()?;
     m.add_function(wrap_pyfunction!(python_pairwise::pairwise_similarity, m)?)?;
     m.add_function(wrap_pyfunction!(python_pairwise::pairwise_distances, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_vector_similarity_stats, m)?)?;

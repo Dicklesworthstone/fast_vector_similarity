@@ -1,8 +1,9 @@
 //! Exact top-k retrieval over successive contiguous candidate blocks.
 
-use crate::search::{select_top_k_filtered, QueryScorer};
-use crate::{SearchError, SearchOptions, SimilarityMatch, SimilarityMeasure};
-use ndarray::{Array1, Array2};
+use crate::search::{select_top_k, select_top_k_filtered, QueryScorer};
+use crate::{SearchError, SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
+use ndarray::{Array1, Array2, Axis};
+use rayon::prelude::*;
 use std::{error::Error, fmt};
 
 /// An invalid candidate block supplied to a streaming search.
@@ -149,14 +150,11 @@ impl StreamingTopK {
         }
 
         let offset = self.rows_seen;
-        let mut block_best = select_top_k_filtered(
-            candidates.nrows(),
-            self.k,
-            true,
-            options,
-            None,
-            |index| self.scorer.score(offset + index, candidates.row(index), None),
-        );
+        let mut block_best =
+            select_top_k_filtered(candidates.nrows(), self.k, true, options, None, |index| {
+                self.scorer
+                    .score(offset + index, candidates.row(index), None)
+            });
         for entry in &mut block_best {
             entry.index += offset;
         }
@@ -199,6 +197,204 @@ impl StreamingTopK {
     }
 }
 
+/// Exact top-k retrieval for many queries in one pass over candidate blocks.
+///
+/// Queries are owned and prepared once. Each accepted block is shared by every
+/// query, so a disk-backed or generated corpus need only be read once. For
+/// multiple queries, cosine norms, Spearman ranks, and NMI/JSD histograms are
+/// prepared once per block and reused across all queries. Other metrics read
+/// raw block rows without retaining or copying the whole block. A single query
+/// uses the same borrowed-block scoring as [`StreamingTopK`].
+///
+/// Results are in query order. For deterministic metrics or an explicit seed,
+/// each result exactly matches a separate [`StreamingTopK`] over the same
+/// corpus, independently of block boundaries, query order, or worker count.
+/// The seed is reused independently for each query; randomized candidate
+/// streams use global row IDs in the concatenation of all accepted blocks.
+/// Equal scores favor smaller global IDs, and undefined scores are omitted.
+/// Each metric retains its documented approximation or randomization.
+///
+/// For q queries of d coordinates, persistent storage is O(q * (d + k)),
+/// independent of the total corpus size. No query-by-corpus score matrix is
+/// allocated. A prepared block adds O(block rows * d) temporary storage, with
+/// at most one bounded heap and merge per active query chunk. There are at
+/// most `rayon::current_num_threads()` chunks, giving O(workers * k) selection
+/// and merge storage, plus metric working storage. All block storage is
+/// released before [`Self::add_block`] returns.
+pub struct StreamingTopKMany {
+    scorers: Vec<QueryScorer<'static>>,
+    dimensions: usize,
+    k: usize,
+    measure: SimilarityMeasure,
+    rows_seen: usize,
+    best: Vec<Vec<SimilarityMatch>>,
+}
+
+impl StreamingTopKMany {
+    /// Own and prepare query rows, preserving their logical order and shape.
+    ///
+    /// An empty query matrix retains its column dimension. Empty queries,
+    /// undefined queries, and k = 0 still validate and count accepted blocks.
+    pub fn new(
+        queries: Array2<f64>,
+        k: usize,
+        measure: SimilarityMeasure,
+        seed: Option<u64>,
+    ) -> Self {
+        let dimensions = queries.ncols();
+        let scorers = queries
+            .axis_iter(Axis(0))
+            .into_par_iter()
+            .map(|query| QueryScorer::from_owned(query.to_owned(), measure, seed))
+            .collect();
+        Self {
+            scorers,
+            dimensions,
+            k,
+            measure,
+            rows_seen: 0,
+            best: vec![Vec::new(); queries.nrows()],
+        }
+    }
+
+    /// Scan a candidate block once for all queries and update their results.
+    ///
+    /// Dimensions and cumulative row-count overflow are checked before any
+    /// mutation, including for empty blocks, no queries, k = 0, and undefined
+    /// queries. A rejected block leaves every result and the row count intact.
+    /// Rows with undefined scores still consume global IDs. The caller may
+    /// release or modify a block as soon as this method returns.
+    pub fn add_block(&mut self, candidates: &Array2<f64>) -> Result<(), StreamingSearchError> {
+        let next_rows = validate_block(candidates, self.dimensions, self.rows_seen)?;
+        if candidates.nrows() == 0
+            || self.k == 0
+            || !self.scorers.iter().any(|scorer| scorer.valid_query)
+        {
+            self.rows_seen = next_rows;
+            return Ok(());
+        }
+
+        let offset = self.rows_seen;
+        let k = self.k;
+        if self.len() == 1 {
+            let scorer = &self.scorers[0];
+            let mut block_best = select_top_k(candidates.nrows(), k, true, |index| {
+                scorer.score(offset + index, candidates.row(index), None)
+            });
+            for entry in &mut block_best {
+                entry.index += offset;
+            }
+            self.best[0] = merge_best(&self.best[0], &block_best, k);
+            self.rows_seen = next_rows;
+            return Ok(());
+        }
+
+        // Only the metrics with reusable corpus preparation need an owned
+        // block. Raw metrics can borrow rows, avoiding an otherwise redundant
+        // matrix copy. No block representation survives this call.
+        let prepared = match self.measure {
+            SimilarityMeasure::CosineSimilarity
+            | SimilarityMeasure::SpearmanRho
+            | SimilarityMeasure::NormalizedMutualInformation
+            | SimilarityMeasure::JensenShannonDependencyMeasure => {
+                // Copy only logical coordinates. A sliced owned array may
+                // retain a much larger backing allocation than this block.
+                let owned =
+                    Array2::from_shape_vec(candidates.dim(), candidates.iter().copied().collect())
+                        .expect("logical coordinates retain the candidate block shape");
+                Some(SimilarityIndex::new(owned, self.measure))
+            }
+            _ => None,
+        };
+        let workers = rayon::current_num_threads().min(self.len());
+        let chunk_rows = self.len() / workers + usize::from(self.len() % workers != 0);
+        self.best
+            .par_chunks_mut(chunk_rows)
+            .zip(self.scorers.par_chunks(chunk_rows))
+            .for_each(|(results, scorers)| {
+                for (result, scorer) in results.iter_mut().zip(scorers) {
+                    if !scorer.valid_query {
+                        continue;
+                    }
+                    // Corpus scanning is sequential inside each bounded
+                    // query chunk; nested worker-sized heaps are unnecessary.
+                    let mut block_best = select_top_k(candidates.nrows(), k, false, |index| {
+                        prepared.as_ref().map_or_else(
+                            || scorer.score(offset + index, candidates.row(index), None),
+                            |prepared| prepared.score_with_row_id(scorer, index, offset + index),
+                        )
+                    });
+                    for entry in &mut block_best {
+                        entry.index += offset;
+                    }
+                    *result = merge_best(result, &block_best, k);
+                }
+            });
+        self.rows_seen = next_rows;
+        Ok(())
+    }
+
+    /// Current matches for each query, preserving original query order.
+    /// Each list is sorted by descending score and ascending global row ID.
+    pub fn matches(&self) -> &[Vec<SimilarityMatch>] {
+        &self.best
+    }
+
+    /// Consume the accumulator and return the sorted matches for every query.
+    pub fn into_matches(self) -> Vec<Vec<SimilarityMatch>> {
+        self.best
+    }
+
+    /// The number of query rows, including queries with undefined scores.
+    pub fn len(&self) -> usize {
+        self.scorers.len()
+    }
+
+    /// Whether this accumulator contains no queries.
+    pub fn is_empty(&self) -> bool {
+        self.scorers.is_empty()
+    }
+
+    /// The number of accepted candidate rows, including undefined scores.
+    pub fn rows_seen(&self) -> usize {
+        self.rows_seen
+    }
+
+    /// The number of coordinates required in every candidate row.
+    pub fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
+    /// The requested maximum number of matches per query.
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    /// The fixed similarity measure used throughout the stream.
+    pub fn measure(&self) -> SimilarityMeasure {
+        self.measure
+    }
+}
+
+fn validate_block(
+    candidates: &Array2<f64>,
+    dimensions: usize,
+    rows_seen: usize,
+) -> Result<usize, StreamingSearchError> {
+    if candidates.ncols() != dimensions {
+        return Err(StreamingSearchError::BlockDimensionMismatch {
+            expected: dimensions,
+            actual: candidates.ncols(),
+        });
+    }
+    rows_seen
+        .checked_add(candidates.nrows())
+        .ok_or(StreamingSearchError::RowCountOverflow {
+            rows_seen,
+            block_rows: candidates.nrows(),
+        })
+}
+
 fn merge_best(
     previous: &[SimilarityMatch],
     block: &[SimilarityMatch],
@@ -226,7 +422,7 @@ fn merge_best(
 
 #[cfg(test)]
 mod tests {
-    use super::{StreamingSearchError, StreamingTopK};
+    use super::{StreamingSearchError, StreamingTopK, StreamingTopKMany};
     use crate::SimilarityMeasure;
     use ndarray::{array, Array2};
 
@@ -237,7 +433,8 @@ mod tests {
             (array![1.0, 2.0], 0),
             (array![0.0, 0.0], 1),
         ] {
-            let mut stream = StreamingTopK::new(query, k, SimilarityMeasure::CosineSimilarity, None);
+            let mut stream =
+                StreamingTopK::new(query, k, SimilarityMeasure::CosineSimilarity, None);
             stream.add_block(&array![[1.0, 2.0]]).unwrap();
             stream.rows_seen = usize::MAX;
             let previous = stream.matches().to_vec();
@@ -268,8 +465,71 @@ mod tests {
         stream.add_block(&array![[1.0, 0.0], [2.0, 0.0]]).unwrap();
         assert_eq!(stream.rows_seen(), usize::MAX);
         assert_eq!(
-            stream.matches().iter().map(|hit| hit.index).collect::<Vec<_>>(),
+            stream
+                .matches()
+                .iter()
+                .map(|hit| hit.index)
+                .collect::<Vec<_>>(),
             [usize::MAX - 2, usize::MAX - 1]
         );
+    }
+
+    #[test]
+    fn many_query_row_overflow_is_transactional_even_when_no_scores_are_needed() {
+        for queries in [
+            Array2::zeros((0, 2)),
+            array![[1.0, 2.0]],
+            array![[1.0, 2.0], [2.0, 1.0]],
+            Array2::zeros((3, 2)),
+        ] {
+            for k in [0, 2] {
+                let mut stream = StreamingTopKMany::new(
+                    queries.clone(),
+                    k,
+                    SimilarityMeasure::CosineSimilarity,
+                    None,
+                );
+                stream.add_block(&array![[1.0, 2.0]]).unwrap();
+                stream.rows_seen = usize::MAX;
+                let previous = stream.matches().to_vec();
+                assert_eq!(
+                    stream.add_block(&array![[1.0, 2.0]]).unwrap_err(),
+                    StreamingSearchError::RowCountOverflow {
+                        rows_seen: usize::MAX,
+                        block_rows: 1,
+                    }
+                );
+                assert_eq!(stream.rows_seen(), usize::MAX);
+                assert_eq!(stream.matches(), previous);
+                stream.add_block(&Array2::zeros((0, 2))).unwrap();
+                assert_eq!(stream.rows_seen(), usize::MAX);
+                assert_eq!(stream.matches(), previous);
+            }
+        }
+    }
+
+    #[test]
+    fn many_query_final_representable_ids_match_single_streams_for_every_metric() {
+        let queries = array![[1.0, 0.0, 2.0, 4.0, 2.0], [3.0, 1.0, 4.0, 2.0, 0.0]];
+        let rows = array![
+            [1.0, 0.0, 2.0, 4.0, 2.0],
+            [3.0, 1.0, 4.0, 2.0, 0.0],
+            [1.0, 0.0, 2.0, 4.0, 2.0],
+        ];
+        for measure in SimilarityMeasure::ALL {
+            let mut many = StreamingTopKMany::new(queries.clone(), 3, measure, Some(42));
+            many.rows_seen = usize::MAX - 3;
+            many.add_block(&rows).unwrap();
+            assert_eq!(many.rows_seen(), usize::MAX);
+            for (query_index, query) in queries.rows().into_iter().enumerate() {
+                let mut single = StreamingTopK::new(query.to_owned(), 3, measure, Some(42));
+                single.rows_seen = usize::MAX - 3;
+                single.add_block(&rows).unwrap();
+                assert_eq!(many.matches()[query_index], single.matches());
+                assert!(many.matches()[query_index]
+                    .iter()
+                    .all(|entry| entry.index >= usize::MAX - 3));
+            }
+        }
     }
 }
