@@ -563,6 +563,66 @@ Rust `SimilarityIndex` construction takes ownership of an `Array2`; it reuses th
 cosine scaling or centered Spearman ranks and adds one norm per row. Rust methods retain the existing
 dimension-assertion and NaN contracts, including non-finite corpus rows.
 
+### Saving and restoring prepared indexes
+
+Save a prepared `SimilarityIndex` or `CosineIndex` once and restore it in another
+process without supplying the original embeddings. The snapshot stores the
+fixed measure, dimensions, row order, and the representation already used for
+search: scaled cosine coordinates and norms, centered Spearman ranks and norms,
+compact NMI/JSD bins and marginals, or raw coordinates for the other measures.
+Loading restores that state directly, without reranking or rebinning it.
+
+```python
+from pathlib import Path
+import fast_vector_similarity as fvs
+
+index = fvs.SimilarityIndex(
+    [[10, 20, 20, 40], [4, 3, 3, 1], [7, 7, 7, 7]],
+    "spearman_rho",
+)
+path = Path("corpus.fvs")
+index.save(path)
+
+restored = fvs.SimilarityIndex.load(path)
+query = [1, 2, 2, 4]
+assert restored.top_k(query, 2, seed=42) == index.top_k(query, 2, seed=42)
+assert restored.dimensions == 4
+assert len(restored) == 3
+
+payload = index.to_bytes()  # optional explicit transport as immutable bytes
+copy = fvs.SimilarityIndex.from_bytes(payload)
+```
+
+Both classes accept string, bytes, and `os.PathLike` paths, including
+`pathlib.Path`. `CosineIndex` shares the same format with a cosine
+`SimilarityIndex` and rejects snapshots for other measures. Restored indexes
+remain immutable and safe for concurrent searches, including filtered and
+many-query operations. Original row IDs, empty-matrix dimensions, undefined
+rows, and cached floating-point bits are retained. Within the same numerical
+runtime, deterministic and explicitly seeded searches reproduce their saved
+index's score bits and rankings. Queries, filters, and seeds are supplied when
+searching and are not part of the snapshot.
+
+The versioned little-endian format includes a checksum for accidental
+corruption. Loading rejects unsupported versions, inconsistent shapes or
+prepared data, truncated streams, checksum failures, and trailing bytes. It
+validates sizes and grows allocations only after reading actual payload bytes.
+The checksum does not authenticate a file's origin. Invalid snapshots raise
+`ValueError` in Python; filesystem failures retain `OSError` subclasses.
+
+`save` writes and syncs a sibling temporary file before atomically replacing the
+destination. Parent directories must already exist; a failed write preserves
+an existing destination and cleans up its temporary file. Path-based save/load
+stream the representation without constructing another serialized corpus in
+memory. `to_bytes`/`from_bytes` explicitly hold the byte representation as well
+as the index. Loading still creates an owned in-memory index.
+
+Rust provides `write_to(impl Write)` and `read_from(impl Read)` for stream I/O,
+and `save(path)` / `load(path)` for files, on both index types. All return
+`std::io::Result`. Stream writes may leave partial output on failure; use
+`save` when replacing a file. The reader consumes one complete snapshot and
+requires EOF after its checksum.
+
 ### Prepared Spearman search
 
 For repeated rank-correlation searches, select `"spearman_rho"` when building the

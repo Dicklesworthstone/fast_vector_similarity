@@ -3,6 +3,8 @@
 use crate::search::{SearchError, SearchOptions};
 use crate::{SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2};
+use std::io::{self, Read, Write};
+use std::path::Path;
 
 /// An immutable cosine index for repeatedly searching the same corpus.
 ///
@@ -29,6 +31,30 @@ impl CosineIndex {
         Self {
             inner: SimilarityIndex::new(owned, SimilarityMeasure::CosineSimilarity),
         }
+    }
+
+    /// Write the shared prepared-index format without normalizing again.
+    pub fn write_to(&self, writer: impl Write) -> io::Result<()> {
+        self.inner.write_to(writer)
+    }
+
+    /// Restore a prepared cosine index; other saved metrics are rejected.
+    pub fn read_from(reader: impl Read) -> io::Result<Self> {
+        let inner = SimilarityIndex::read_from(reader)?;
+        if inner.measure() != SimilarityMeasure::CosineSimilarity {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "snapshot is not a cosine index"));
+        }
+        Ok(Self { inner })
+    }
+
+    /// Atomically save the prepared corpus using the shared snapshot format.
+    pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        self.inner.save(path)
+    }
+
+    /// Load a saved cosine corpus without repeating normalization.
+    pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::read_from(std::fs::File::open(path)?)
     }
 
     /// Number of corpus rows, including rows with undefined cosine scores.

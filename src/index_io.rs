@@ -1,0 +1,388 @@
+//! Versioned persistence for prepared corpora, without re-preparation.
+
+use super::{Corpus, SimilarityIndex};
+use crate::{histogram::PreparedHistogram, SimilarityMeasure};
+use ndarray::Array2;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
+const MAGIC: &[u8; 8] = b"FVSIDX\0\0";
+const VERSION: u32 = 1;
+const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
+const HISTOGRAM_METADATA: u64 = 21 * 8;
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn allocation(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::OutOfMemory, error.to_string())
+}
+
+fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash = (*hash ^ u64::from(byte)).wrapping_mul(HASH_PRIME);
+    }
+}
+
+// Explicit format identifiers never depend on enum declaration order.
+fn metric_id(measure: SimilarityMeasure) -> u8 {
+    match measure {
+        SimilarityMeasure::SpearmanRho => 1,
+        SimilarityMeasure::KendallTau => 2,
+        SimilarityMeasure::ApproximateDistanceCorrelation => 3,
+        SimilarityMeasure::JensenShannonDependencyMeasure => 4,
+        SimilarityMeasure::HoeffdingD => 5,
+        SimilarityMeasure::NormalizedMutualInformation => 6,
+        SimilarityMeasure::CosineSimilarity => 7,
+        SimilarityMeasure::DistanceCorrelation => 8,
+    }
+}
+
+fn measure(id: u8) -> io::Result<SimilarityMeasure> {
+    SimilarityMeasure::ALL.into_iter().find(|&value| metric_id(value) == id)
+        .ok_or_else(|| invalid("unknown index similarity measure"))
+}
+
+fn representation(measure: SimilarityMeasure) -> u8 {
+    match measure {
+        SimilarityMeasure::CosineSimilarity | SimilarityMeasure::SpearmanRho => 1,
+        SimilarityMeasure::NormalizedMutualInformation
+        | SimilarityMeasure::JensenShannonDependencyMeasure => 2,
+        _ => 0,
+    }
+}
+
+fn coordinate_payload(rows: u64, dimensions: u64, prepared: bool) -> io::Result<u64> {
+    if rows == 0 { return Ok(0); }
+    dimensions.checked_mul(8)
+        .and_then(|bytes| bytes.checked_add(if prepared { 8 } else { 0 }))
+        .and_then(|bytes| bytes.checked_mul(rows))
+        .ok_or_else(|| invalid("index payload size overflows"))
+}
+
+impl SimilarityIndex {
+    /// Write a versioned little-endian snapshot of the prepared index.
+    /// Coordinates, norms, labels and marginals retain their exact float bits.
+    /// No raw corpus is reconstructed and no second corpus copy is allocated.
+    /// A checksum detects accidental corruption, without authenticating data.
+    /// Write errors may leave a partial stream; use save for atomic replacement.
+    pub fn write_to(&self, writer: impl Write) -> io::Result<()> {
+        let rows = u64::try_from(self.len()).map_err(|_| invalid("too many index rows"))?;
+        let dimensions = u64::try_from(self.dimensions())
+            .map_err(|_| invalid("too many index dimensions"))?;
+        let storage = representation(self.measure);
+        let payload = match &self.corpus {
+            Corpus::Coordinates { .. } => coordinate_payload(rows, dimensions, storage == 1)?,
+            Corpus::Histograms { rows, .. } => rows.iter().try_fold(0u64, |total, row| {
+                let length = if row.is_some() {
+                    dimensions.checked_add(HISTOGRAM_METADATA + 1)
+                } else { Some(1) };
+                length.and_then(|length| total.checked_add(length))
+                    .ok_or_else(|| invalid("index payload size overflows"))
+            })?,
+        };
+        let mut writer = Encoder { inner: BufWriter::new(writer), hash: HASH_OFFSET };
+        writer.bytes(MAGIC)?;
+        writer.bytes(&VERSION.to_le_bytes())?;
+        writer.bytes(&[metric_id(self.measure), storage, 0, 0])?;
+        writer.bytes(&rows.to_le_bytes())?;
+        writer.bytes(&dimensions.to_le_bytes())?;
+        writer.bytes(&payload.to_le_bytes())?;
+        match &self.corpus {
+            Corpus::Coordinates { candidates, prepared_norms } => {
+                for (index, row) in candidates.rows().into_iter().enumerate() {
+                    if let Some(norms) = prepared_norms { writer.number(norms[index])?; }
+                    for &value in row { writer.number(value)?; }
+                }
+            }
+            Corpus::Histograms { rows, .. } => {
+                for row in rows {
+                    if let Some(row) = row {
+                        let (labels, probabilities, entropy) = row.stored_parts();
+                        writer.bytes(&[1])?;
+                        writer.bytes(labels)?;
+                        for &probability in probabilities { writer.number(probability)?; }
+                        writer.number(entropy)?;
+                    } else { writer.bytes(&[0])?; }
+                }
+            }
+        }
+        writer.inner.write_all(&writer.hash.to_le_bytes())?;
+        writer.inner.flush()
+    }
+
+    /// Restore a complete prepared snapshot without normalizing or ranking it
+    /// again. Scores, seeded streams, row IDs and empty shapes are preserved.
+    /// Rejects unknown formats, inconsistent data, overflow, truncation,
+    /// checksum failures and trailing bytes. Allocation grows only after bytes
+    /// are read; a bogus header cannot reserve a nonexistent huge corpus.
+    /// Memory is proportional to the loaded representation plus a bounded
+    /// input buffer and one histogram row. The stream must end after the index.
+    pub fn read_from(reader: impl Read) -> io::Result<Self> {
+        let mut reader = Decoder {
+            inner: BufReader::new(reader), hash: HASH_OFFSET, remaining: None,
+        };
+        if &reader.bytes::<8>()? != MAGIC { return Err(invalid("invalid index magic")); }
+        if u32::from_le_bytes(reader.bytes()?) != VERSION {
+            return Err(invalid("unsupported index format version"));
+        }
+        let flags = reader.bytes::<4>()?;
+        let measure = measure(flags[0])?;
+        let storage = representation(measure);
+        if flags[1] != storage || flags[2..] != [0, 0] {
+            return Err(invalid("invalid index representation or reserved flags"));
+        }
+        let rows_u64 = u64::from_le_bytes(reader.bytes()?);
+        let dimensions_u64 = u64::from_le_bytes(reader.bytes()?);
+        let payload = u64::from_le_bytes(reader.bytes()?);
+        let rows = usize::try_from(rows_u64).map_err(|_| invalid("index row count overflows"))?;
+        let dimensions = usize::try_from(dimensions_u64)
+            .map_err(|_| invalid("index dimensions overflow"))?;
+        let coordinates = rows.checked_mul(dimensions)
+            .filter(|&count| count <= isize::MAX as usize / 8)
+            .ok_or_else(|| invalid("index shape overflows"))?;
+        if rows > isize::MAX as usize || dimensions > isize::MAX as usize {
+            return Err(invalid("index axis overflows"));
+        }
+        if storage < 2 {
+            if payload != coordinate_payload(rows_u64, dimensions_u64, storage == 1)? {
+                return Err(invalid("index payload length does not match its shape"));
+            }
+        } else {
+            let maximum = dimensions_u64.checked_add(HISTOGRAM_METADATA + 1)
+                .and_then(|per_row| per_row.checked_mul(rows_u64))
+                .ok_or_else(|| invalid("histogram payload size overflows"))?;
+            if payload < rows_u64 || payload > maximum {
+                return Err(invalid("histogram payload length does not match its shape"));
+            }
+        }
+        reader.remaining = Some(payload);
+        let corpus = if storage < 2 {
+            let mut values = Vec::new();
+            let mut norms = (storage == 1).then(Vec::new);
+            if let Some(norms) = &mut norms {
+                for _ in 0..rows {
+                    let norm = reader.number()?;
+                    let start = values.len();
+                    reader.numbers_into(dimensions, &mut values)?;
+                    validate_prepared(measure, &values[start..], norm)?;
+                    norms.try_reserve(1).map_err(allocation)?;
+                    norms.push(norm);
+                }
+            } else { reader.numbers_into(coordinates, &mut values)?; }
+            let candidates = Array2::from_shape_vec((rows, dimensions), values)
+                .map_err(|_| invalid("invalid index matrix shape"))?;
+            Corpus::Coordinates { candidates, prepared_norms: norms }
+        } else {
+            let mut prepared = Vec::new();
+            for _ in 0..rows {
+                let row = match reader.bytes::<1>()?[0] {
+                    0 => None,
+                    1 => {
+                        let labels = reader.labels(dimensions)?;
+                        let mut probabilities = [0.0; 20];
+                        for probability in &mut probabilities { *probability = reader.number()?; }
+                        let entropy = reader.number()?;
+                        Some(PreparedHistogram::from_stored_parts(labels, probabilities, entropy)
+                            .ok_or_else(|| invalid("inconsistent prepared histogram"))?)
+                    }
+                    _ => return Err(invalid("invalid histogram row tag")),
+                };
+                prepared.try_reserve(1).map_err(allocation)?;
+                prepared.push(row);
+            }
+            Corpus::Histograms { rows: prepared, dimensions }
+        };
+        if reader.remaining != Some(0) { return Err(invalid("unused bytes in index payload")); }
+        let mut checksum = [0; 8];
+        reader.inner.read_exact(&mut checksum)?;
+        if u64::from_le_bytes(checksum) != reader.hash {
+            return Err(invalid("index checksum mismatch"));
+        }
+        let mut trailing = [0];
+        if reader.inner.read(&mut trailing)? != 0 {
+            return Err(invalid("trailing bytes after index snapshot"));
+        }
+        Ok(Self { corpus, measure })
+    }
+
+    /// Write and sync a sibling temporary file, then atomically replace the
+    /// destination. A failed write leaves an existing file unchanged. Parent
+    /// directories must exist; temporary files use exclusive creation and are
+    /// removed on reported errors. New Unix snapshots are private (0600);
+    /// replacing an existing file preserves its permission bits.
+    pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        if path.file_name().is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "index path must name a file"));
+        }
+        let parent = path.parent().filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let permissions = match fs::metadata(path) {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let mut output = None;
+        for _ in 0..128 {
+            let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let temporary = parent.join(format!(".fvs-index-{}-{sequence}.tmp", std::process::id()));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            match options.open(&temporary) {
+                Ok(file) => { output = Some((temporary, file)); break; }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        let (temporary, mut file) = output.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::AlreadyExists, "could not create temporary index file")
+        })?;
+        let result = (|| {
+            self.write_to(&mut file)?;
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, path)
+        })();
+        if result.is_err() { let _ = fs::remove_file(&temporary); }
+        result
+    }
+
+    /// Load a prepared index from a snapshot file.
+    pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::read_from(File::open(path)?)
+    }
+}
+
+struct Encoder<W: Write> {
+    inner: BufWriter<W>,
+    hash: u64,
+}
+
+impl<W: Write> Encoder<W> {
+    fn bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write_all(bytes)?;
+        hash_bytes(&mut self.hash, bytes);
+        Ok(())
+    }
+
+    fn number(&mut self, value: f64) -> io::Result<()> {
+        self.bytes(&value.to_bits().to_le_bytes())
+    }
+}
+
+struct Decoder<R: Read> {
+    inner: BufReader<R>,
+    hash: u64,
+    remaining: Option<u64>,
+}
+
+impl<R: Read> Decoder<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<()> {
+        if let Some(remaining) = &mut self.remaining {
+            *remaining = remaining.checked_sub(bytes.len() as u64)
+                .ok_or_else(|| invalid("index record exceeds declared payload"))?;
+        }
+        self.inner.read_exact(bytes)?;
+        hash_bytes(&mut self.hash, bytes);
+        Ok(())
+    }
+
+    fn bytes<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        self.read(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn number(&mut self) -> io::Result<f64> {
+        Ok(f64::from_bits(u64::from_le_bytes(self.bytes()?)))
+    }
+
+    fn numbers_into(&mut self, mut count: usize, values: &mut Vec<f64>) -> io::Result<()> {
+        let mut buffer = [0u8; 8192];
+        while count != 0 {
+            let chunk = count.min(buffer.len() / 8);
+            self.read(&mut buffer[..chunk * 8])?;
+            values.try_reserve(chunk).map_err(allocation)?;
+            values.extend(buffer[..chunk * 8].chunks_exact(8).map(|bytes| {
+                f64::from_bits(u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+            }));
+            count -= chunk;
+        }
+        Ok(())
+    }
+
+    fn labels(&mut self, mut count: usize) -> io::Result<Vec<u8>> {
+        let mut labels = Vec::new();
+        let mut buffer = [0u8; 8192];
+        while count != 0 {
+            let chunk = count.min(buffer.len());
+            self.read(&mut buffer[..chunk])?;
+            if buffer[..chunk].iter().any(|&label| label >= 20) {
+                return Err(invalid("histogram label is out of bounds"));
+            }
+            labels.try_reserve(chunk).map_err(allocation)?;
+            labels.extend_from_slice(&buffer[..chunk]);
+            count -= chunk;
+        }
+        Ok(labels)
+    }
+}
+
+fn validate_prepared(measure: SimilarityMeasure, row: &[f64], norm: f64) -> io::Result<()> {
+    // Undefined Rust rows keep original coordinates and a NaN norm.
+    if norm.is_nan() {
+        let invalid_row = row.is_empty() || row.iter().any(|value| !value.is_finite())
+            || if measure == SimilarityMeasure::CosineSimilarity {
+                row.iter().all(|&value| value == 0.0)
+            } else {
+                row.len() < 2 || row.iter().all(|&value| value == row[0])
+            };
+        return if invalid_row { Ok(()) } else { Err(invalid("invalid undefined prepared row")) };
+    }
+    if !norm.is_finite() || norm <= 0.0 || row.is_empty()
+        || row.iter().any(|value| !value.is_finite()) {
+        return Err(invalid("invalid prepared row or norm"));
+    }
+    let expected = if measure == SimilarityMeasure::CosineSimilarity {
+        if row.iter().fold(0.0_f64, |max, &value| max.max(value.abs())) != 1.0 {
+            return Err(invalid("prepared cosine row is not scaled"));
+        }
+        // The same compensated squares as preparation, without dividing or
+        // mutating stored coordinates (which could change score bits).
+        let (mut sum, mut correction) = (0.0_f64, 0.0_f64);
+        for &value in row {
+            let square = value * value;
+            let next = sum + square;
+            correction += if sum.abs() >= square.abs() {
+                (sum - next) + square
+            } else { (square - next) + sum };
+            sum = next;
+        }
+        (sum + correction).sqrt()
+    } else {
+        let bound = (row.len() as f64 - 1.0) / 2.0;
+        if row.iter().any(|&value| value.abs() > bound || (value * 2.0).fract() != 0.0) {
+            return Err(invalid("invalid prepared Spearman ranks"));
+        }
+        let mut variance = 0.0;
+        for &value in row { variance += value * value; }
+        variance.sqrt()
+    };
+    if expected.to_bits() != norm.to_bits() {
+        return Err(invalid("prepared norm does not match its coordinates"));
+    }
+    Ok(())
+}

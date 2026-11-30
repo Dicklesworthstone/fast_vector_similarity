@@ -8,7 +8,26 @@ use ndarray::{Array1, Array2};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyAttributeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyComplex, PyFloat, PyLong};
+use pyo3::types::{PyBool, PyBytes, PyComplex, PyFloat, PyLong};
+use std::io;
+use std::path::PathBuf;
+
+fn snapshot_error(error: io::Error) -> PyErr {
+    match error.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+            PyValueError::new_err(error.to_string())
+        }
+        io::ErrorKind::OutOfMemory => pyo3::exceptions::PyMemoryError::new_err(error.to_string()),
+        _ => error.into(),
+    }
+}
+
+fn snapshot_path(py: Python<'_>, path: &PyAny) -> PyResult<PathBuf> {
+    // PyO3 0.19 handles pathlib.Path but not arbitrary os.PathLike objects.
+    // fsdecode resolves that protocol and bytes with the filesystem encoding,
+    // including surrogate escapes, before releasing the GIL.
+    py.import("os")?.call_method1("fsdecode", (path,))?.extract()
+}
 
 // NumPy complex scalars permit float conversion by discarding the imaginary
 // component, and NumPy booleans are not instances of Python's bool type.
@@ -354,6 +373,37 @@ impl PyCosineIndex {
         }))
     }
 
+    /// Atomically save a prepared snapshot to a string, bytes or path-like path.
+    fn save(&self, py: Python<'_>, path: &PyAny) -> PyResult<()> {
+        let path = snapshot_path(py, path)?;
+        py.allow_threads(|| self.inner.save(path)).map_err(snapshot_error)
+    }
+
+    /// Load a cosine snapshot without repeating corpus preparation.
+    #[staticmethod]
+    fn load(py: Python<'_>, path: &PyAny) -> PyResult<Self> {
+        let path = snapshot_path(py, path)?;
+        py.allow_threads(|| CosineIndex::load(path))
+            .map(|inner| Self { inner }).map_err(snapshot_error)
+    }
+
+    /// Return the versioned snapshot as immutable bytes.
+    fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<&'py PyBytes> {
+        let bytes = py.allow_threads(|| {
+            let mut bytes = Vec::new();
+            self.inner.write_to(&mut bytes).map(|()| bytes)
+        }).map_err(snapshot_error)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    /// Restore one complete cosine snapshot, rejecting corrupt or trailing data.
+    #[staticmethod]
+    fn from_bytes(py: Python<'_>, data: &PyBytes) -> PyResult<Self> {
+        let data = data.as_bytes();
+        py.allow_threads(|| CosineIndex::read_from(data))
+            .map(|inner| Self { inner }).map_err(snapshot_error)
+    }
+
     fn __len__(&self) -> usize {
         self.inner.len()
     }
@@ -514,6 +564,37 @@ impl PySimilarityIndex {
         Ok(Self {
             inner: py.allow_threads(|| SimilarityIndex::new(candidates, measure)),
         })
+    }
+
+    /// Atomically save the exact prepared corpus to a path-like destination.
+    fn save(&self, py: Python<'_>, path: &PyAny) -> PyResult<()> {
+        let path = snapshot_path(py, path)?;
+        py.allow_threads(|| self.inner.save(path)).map_err(snapshot_error)
+    }
+
+    /// Restore a prepared corpus and its metric without re-preparing its rows.
+    #[staticmethod]
+    fn load(py: Python<'_>, path: &PyAny) -> PyResult<Self> {
+        let path = snapshot_path(py, path)?;
+        py.allow_threads(|| SimilarityIndex::load(path))
+            .map(|inner| Self { inner }).map_err(snapshot_error)
+    }
+
+    /// Return the versioned prepared snapshot as immutable bytes.
+    fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<&'py PyBytes> {
+        let bytes = py.allow_threads(|| {
+            let mut bytes = Vec::new();
+            self.inner.write_to(&mut bytes).map(|()| bytes)
+        }).map_err(snapshot_error)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    /// Restore one complete prepared snapshot from immutable bytes.
+    #[staticmethod]
+    fn from_bytes(py: Python<'_>, data: &PyBytes) -> PyResult<Self> {
+        let data = data.as_bytes();
+        py.allow_threads(|| SimilarityIndex::read_from(data))
+            .map(|inner| Self { inner }).map_err(snapshot_error)
     }
 
     fn __len__(&self) -> usize {

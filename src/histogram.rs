@@ -82,6 +82,37 @@ impl PreparedHistogram {
         self.labels.len()
     }
 
+    // Store prepared state directly, including cached floating-point values,
+    // rather than binning an already binned vector when loading an index.
+    pub(crate) fn stored_parts(&self) -> (&[u8], &[f64; BINS], f64) {
+        (&self.labels, &self.probabilities, self.entropy)
+    }
+
+    pub(crate) fn from_stored_parts(
+        labels: Vec<u8>,
+        probabilities: [f64; BINS],
+        stored_entropy: f64,
+    ) -> Option<Self> {
+        if labels.is_empty() || labels.iter().any(|&label| label as usize >= BINS) {
+            return None;
+        }
+        let mut counts = [0usize; BINS];
+        let mut float_counts = [0.0; BINS];
+        for &label in &labels {
+            counts[label as usize] += 1;
+            float_counts[label as usize] += 1.0;
+        }
+        let n = labels.len() as f64;
+        let expected_entropy = entropy(&counts, n);
+        if probabilities.iter().zip(float_counts).any(|(&stored, count)| {
+            stored.to_bits() != (count / n).to_bits()
+        }) || !stored_entropy.is_finite()
+            || (stored_entropy - expected_entropy).abs() > 32.0 * f64::EPSILON * expected_entropy.max(1.0) {
+            return None;
+        }
+        Some(Self { labels, probabilities, entropy: stored_entropy })
+    }
+
     pub(crate) fn nmi(&self, other: &Self) -> f64 {
         assert_eq!(self.len(), other.len());
         let mut joint_counts = [0usize; CELLS];

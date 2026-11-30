@@ -11,6 +11,8 @@ use crate::{SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
 
+#[path = "index_io.rs"]
+mod persistence;
 
 /// An owned corpus with a fixed similarity measure and stable row indices.
 ///
