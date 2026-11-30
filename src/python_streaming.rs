@@ -159,14 +159,38 @@ impl PyStreamingTopKMany {
     /// blocks are valid. Validation and row counting still occur with k=0 or
     /// no query rows. The optional constructor dimensions retains the schema
     /// for an empty query list; a two-dimensional array carries its own shape.
-    fn add_block(&mut self, py: Python<'_>, candidates: &PyAny) -> PyResult<()> {
+    /// candidate_indices and exclude_index use block-local row positions.
+    /// exclude_indices supplies one global row ID or None per query; IDs in
+    /// other blocks are ignored. All exclusions combine before top-k selection.
+    /// Filters affect only this append. Repeat global self IDs and min_score
+    /// on every block to apply them throughout the stream.
+    #[pyo3(signature = (candidates, *, candidate_indices=None, exclude_index=None, exclude_indices=None, min_score=None))]
+    fn add_block(
+        &mut self,
+        py: Python<'_>,
+        candidates: &PyAny,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        exclude_indices: Option<&PyAny>,
+        min_score: Option<&PyAny>,
+    ) -> PyResult<()> {
         let candidates = python_index::matrix(
             py,
             candidates,
             "candidates",
             Some(self.inner.dimensions()),
         )?;
-        py.allow_threads(|| self.inner.add_block(&candidates))
+        let selection = python_index::candidate_filter(candidate_indices, candidates.nrows())?;
+        let options = SearchOptions {
+            selection: selection.as_ref().map(python_index::CandidateFilter::selection),
+            exclude_index: python_index::optional_index(exclude_index, "exclude_index")?,
+            min_score: python_index::minimum_score(min_score)?,
+        };
+        let exclusions = python_index::excluded_indices(exclude_indices)?;
+        py.allow_threads(|| {
+            self.inner
+                .add_block_filtered(&candidates, options, exclusions.as_deref())
+        })
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 

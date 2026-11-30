@@ -905,6 +905,59 @@ count. It owns the query matrix and borrows each candidate block for that call.
 Dimension mismatches and cumulative row-count overflow return
 `StreamingSearchError` before any query's results are changed.
 
+#### Filtering a query batch and excluding each query's own row
+
+`StreamingTopKMany.add_block` accepts shared metadata eligibility and a separate
+self-neighbor exclusion for each query. Filtering happens before bounded top-k
+selection, so ineligible high scores cannot displace eligible neighbors.
+
+| Option | Row numbering and behavior |
+| --- | --- |
+| `candidate_indices` | Positions within the current block, or a `CandidateSelection` created for that block's row count. `None` admits every row; `[]` admits none. Duplicate indices are removed. |
+| `exclude_index` | One position within the current block to omit for every query. |
+| `exclude_indices` | One **global corpus row ID** or `None` per query. IDs outside the current block are ignored, so the same self IDs can be passed on every append. |
+| `min_score` | A shared finite, inclusive lower score bound for this block. |
+
+The common options use the same block-local convention as `StreamingTopK`.
+Per-query self IDs refer to the concatenation of all supplied blocks, matching
+the IDs returned in results. Both exclusions apply together, and all supplied
+rows advance `rows_seen`, even when filtered out or undefined. Duplicate vectors
+in other corpus rows remain eligible when a query's own row is excluded.
+
+```python
+search = fvs.StreamingTopKMany([[1.0, 0.0], [-1.0, 0.0]], 2)
+self_ids = [0, 3]  # the queries' positions in the complete streamed corpus
+search.add_block(
+    [[1.0, 0.0], [0.0, 1.0]],
+    exclude_indices=self_ids, min_score=0.0,
+)
+search.add_block(
+    [[2.0, 0.0], [-1.0, 0.0], [0.0, 0.0]],
+    candidate_indices=[0, 1],  # this block's positions, global rows 2 and 3
+    exclude_indices=self_ids, min_score=0.0,
+)
+assert search.rows_seen == 5
+assert search.matches() == [[(2, 1.0), (1, 0.0)], [(1, 0.0)]]
+```
+
+Filters apply only while adding the current block; they never remove earlier
+matches retroactively. Pass the same self IDs and threshold on every block for
+stream-wide exclusion and thresholding. Global self IDs may refer to future
+rows because the eventual corpus size need not be known when streaming starts.
+The exclusion list must always contain one entry per query, including when
+`k=0`, the selection is empty, or all queries have undefined scores. Invalid
+filters, dimensions, and coordinates leave every query's results and progress
+unchanged. Python validates the complete supplied block and converts it once,
+including rows that will be filtered out.
+
+Rust exposes
+`add_block_filtered(&block, SearchOptions { ... }, Some(&self_ids))`, where
+`self_ids` is a slice of `Option<usize>` global row IDs in query order. The
+existing `add_block(&block)` delegates to unrestricted filtering. Filter and
+exclusion-count errors use `StreamingSearchError::InvalidFilter` with the
+underlying `SearchError`; memory remains bounded by the query batch, its retained
+matches, and the current block.
+
 ### Filtered retrieval and self-neighbor exclusion
 
 Search an eligible subset of an existing corpus without copying its rows or

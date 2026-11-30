@@ -1,6 +1,6 @@
 //! Exact top-k retrieval over successive contiguous candidate blocks.
 
-use crate::search::{select_top_k, select_top_k_filtered, QueryScorer};
+use crate::search::{select_top_k_filtered, QueryScorer};
 use crate::{SearchError, SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
@@ -265,8 +265,61 @@ impl StreamingTopKMany {
     /// Rows with undefined scores still consume global IDs. The caller may
     /// release or modify a block as soon as this method returns.
     pub fn add_block(&mut self, candidates: &Array2<f64>) -> Result<(), StreamingSearchError> {
+        self.add_block_filtered(candidates, SearchOptions::default(), None)
+    }
+
+    /// Filter and rank one candidate block for every query.
+    ///
+    /// The shared selection and `options.exclude_index` use block-local row
+    /// indices, exactly as in [`StreamingTopK::add_block_filtered`]. A finite
+    /// minimum score is inclusive. `exclude_indices`, when supplied, has one
+    /// entry per query and uses global row IDs in the concatenation of all
+    /// accepted blocks. `None` excludes no extra row for that query. Global
+    /// IDs outside the current block are ignored, so the same query self IDs
+    /// can be supplied for every block, including before those rows arrive.
+    /// The stream's final corpus length is unknown; global exclusions are not
+    /// upper-bound checked. Common and per-query exclusions both apply.
+    ///
+    /// Filtering occurs before bounded top-k selection. Every candidate row
+    /// advances the global row count, including unselected and excluded rows,
+    /// and seeded scores retain their original global IDs. Duplicate vectors
+    /// in other rows remain eligible when a self row is excluded. Cached block
+    /// preparation remains shared, and no query-by-block score matrix is built.
+    ///
+    /// All dimensions, shared filters, exclusion counts, and row-count limits
+    /// are validated before any mutation or early return. Rejected blocks
+    /// leave every result and the row count unchanged, including for k = 0,
+    /// no queries, undefined queries, and empty blocks or selections.
+    /// Filters apply only to this block; earlier matches are not removed by
+    /// later options. Repeat a threshold or query self IDs on every block when
+    /// those restrictions should apply throughout the stream.
+    pub fn add_block_filtered(
+        &mut self,
+        candidates: &Array2<f64>,
+        options: SearchOptions<'_>,
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> Result<(), StreamingSearchError> {
+        if candidates.ncols() != self.dimensions {
+            return Err(StreamingSearchError::BlockDimensionMismatch {
+                expected: self.dimensions,
+                actual: candidates.ncols(),
+            });
+        }
+        options
+            .validate(candidates.nrows())
+            .map_err(StreamingSearchError::InvalidFilter)?;
+        if let Some(excluded) = exclude_indices {
+            if excluded.len() != self.len() {
+                return Err(StreamingSearchError::InvalidFilter(
+                    SearchError::ExclusionCountMismatch {
+                        expected: self.len(),
+                        actual: excluded.len(),
+                    },
+                ));
+            }
+        }
         let next_rows = validate_block(candidates, self.dimensions, self.rows_seen)?;
-        if candidates.nrows() == 0
+        if options.candidate_count(candidates.nrows()) == 0
             || self.k == 0
             || !self.scorers.iter().any(|scorer| scorer.valid_query)
         {
@@ -276,11 +329,22 @@ impl StreamingTopKMany {
 
         let offset = self.rows_seen;
         let k = self.k;
+        let query_exclusion = |query_index: usize| {
+            exclude_indices
+                .and_then(|excluded| excluded[query_index])
+                .and_then(|global| global.checked_sub(offset))
+                .filter(|&local| local < candidates.nrows())
+        };
         if self.len() == 1 {
             let scorer = &self.scorers[0];
-            let mut block_best = select_top_k(candidates.nrows(), k, true, |index| {
-                scorer.score(offset + index, candidates.row(index), None)
-            });
+            let mut block_best = select_top_k_filtered(
+                candidates.nrows(),
+                k,
+                true,
+                options,
+                query_exclusion(0),
+                |index| scorer.score(offset + index, candidates.row(index), None),
+            );
             for entry in &mut block_best {
                 entry.index += offset;
             }
@@ -311,19 +375,29 @@ impl StreamingTopKMany {
         self.best
             .par_chunks_mut(chunk_rows)
             .zip(self.scorers.par_chunks(chunk_rows))
-            .for_each(|(results, scorers)| {
-                for (result, scorer) in results.iter_mut().zip(scorers) {
+            .enumerate()
+            .for_each(|(chunk, (results, scorers))| {
+                for (within_chunk, (result, scorer)) in
+                    results.iter_mut().zip(scorers).enumerate()
+                {
                     if !scorer.valid_query {
                         continue;
                     }
                     // Corpus scanning is sequential inside each bounded
                     // query chunk; nested worker-sized heaps are unnecessary.
-                    let mut block_best = select_top_k(candidates.nrows(), k, false, |index| {
-                        prepared.as_ref().map_or_else(
-                            || scorer.score(offset + index, candidates.row(index), None),
-                            |prepared| prepared.score_with_row_id(scorer, index, offset + index),
-                        )
-                    });
+                    let mut block_best = select_top_k_filtered(
+                        candidates.nrows(),
+                        k,
+                        false,
+                        options,
+                        query_exclusion(chunk * chunk_rows + within_chunk),
+                        |index| {
+                            prepared.as_ref().map_or_else(
+                                || scorer.score(offset + index, candidates.row(index), None),
+                                |prepared| prepared.score_with_row_id(scorer, index, offset + index),
+                            )
+                        },
+                    );
                     for entry in &mut block_best {
                         entry.index += offset;
                     }
@@ -423,7 +497,7 @@ fn merge_best(
 #[cfg(test)]
 mod tests {
     use super::{StreamingSearchError, StreamingTopK, StreamingTopKMany};
-    use crate::SimilarityMeasure;
+    use crate::{SearchOptions, SimilarityMeasure};
     use ndarray::{array, Array2};
 
     #[test]
@@ -530,6 +604,44 @@ mod tests {
                     .iter()
                     .all(|entry| entry.index >= usize::MAX - 3));
             }
+        }
+    }
+
+    #[test]
+    fn many_filtered_global_exclusions_handle_the_last_representable_rows() {
+        let queries = array![
+            [1.0, 0.0, 2.0, 4.0, 2.0],
+            [3.0, 1.0, 4.0, 2.0, 0.0],
+            [0.0, 3.0, 1.0, 2.0, 4.0],
+        ];
+        let rows = queries.clone();
+        let exclusions = [Some(usize::MAX - 2), Some(0), Some(usize::MAX)];
+        for measure in SimilarityMeasure::ALL {
+            let mut baseline = StreamingTopKMany::new(queries.clone(), 3, measure, Some(42));
+            baseline.rows_seen = usize::MAX - 3;
+            baseline.add_block(&rows).unwrap();
+            let mut filtered = StreamingTopKMany::new(queries.clone(), 3, measure, Some(42));
+            filtered.rows_seen = usize::MAX - 3;
+            filtered.add_block_filtered(
+                &rows,
+                SearchOptions { exclude_index: Some(0), ..SearchOptions::default() },
+                Some(&exclusions),
+            ).unwrap();
+            for (query, &excluded) in exclusions.iter().enumerate() {
+                let expected: Vec<_> = baseline.matches()[query].iter().copied()
+                    .filter(|hit| hit.index != usize::MAX - 3 && Some(hit.index) != excluded)
+                    .collect();
+                assert_eq!(filtered.matches()[query], expected);
+            }
+            assert_eq!(filtered.rows_seen(), usize::MAX);
+            let before = filtered.matches().to_vec();
+            filtered.add_block_filtered(&Array2::zeros((0, 5)),
+                SearchOptions::default(), Some(&exclusions)).unwrap();
+            assert_eq!(filtered.matches(), before);
+            assert_eq!(filtered.add_block_filtered(&rows, SearchOptions::default(), Some(&exclusions)),
+                Err(StreamingSearchError::RowCountOverflow { rows_seen: usize::MAX, block_rows: 3 }));
+            assert_eq!(filtered.rows_seen(), usize::MAX);
+            assert_eq!(filtered.matches(), before);
         }
     }
 }

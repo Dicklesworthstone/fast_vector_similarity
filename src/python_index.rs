@@ -321,7 +321,7 @@ pub(crate) fn optional_index(value: Option<&PyAny>, name: &str) -> PyResult<Opti
         .transpose()
 }
 
-fn excluded_indices(value: Option<&PyAny>) -> PyResult<Option<Vec<Option<usize>>>> {
+pub(crate) fn excluded_indices(value: Option<&PyAny>) -> PyResult<Option<Vec<Option<usize>>>> {
     let Some(value) = value.filter(|value| !value.is_none()) else {
         return Ok(None);
     };
