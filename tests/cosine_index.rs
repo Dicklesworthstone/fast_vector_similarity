@@ -227,6 +227,47 @@ fn construction_owns_logical_rows_and_queries_support_arbitrary_layouts() {
 }
 
 #[test]
+fn owned_construction_preserves_logical_rows_and_undefined_values() {
+    let candidates = Array2::from_shape_vec(
+        (5, 4),
+        vec![
+            f64::MAX, 0.0, -f64::MAX, f64::MAX,
+            f64::from_bits(1), f64::from_bits(2), f64::from_bits(3), f64::from_bits(4),
+            0.0, 0.0, 0.0, 0.0,
+            1.0, 2.0, f64::NAN, 4.0,
+            3.0, -1.0, 2.0, 4.0,
+        ],
+    )
+    .unwrap();
+    let query = Array1::from(vec![2.0, -3.0, 1.0, 4.0]);
+    let expected = batch_similarity(&query, &candidates, SimilarityMeasure::CosineSimilarity, None);
+    let mut padded = Array2::from_elem((10, 8), f64::INFINITY);
+    for ((row, col), &value) in candidates.indexed_iter() {
+        padded[(2 * row, 2 * col)] = value;
+    }
+    let strided = padded.slice_move(s![..;2, ..;2]);
+    let reversed = Array2::from_shape_fn((5, 4), |(row, col)| candidates[(4 - row, 3 - col)])
+        .slice_move(s![..;-1, ..;-1]);
+    let column_major = Array2::from_shape_fn((4, 5), |(col, row)| candidates[(row, col)])
+        .reversed_axes();
+    for owned in [candidates, strided, reversed, column_major] {
+        let index = CosineIndex::from_owned(owned);
+        assert_eq!(index.len(), 5);
+        assert_eq!(index.dimensions(), 4);
+        assert_score_bits(&index.scores(&query), &expected);
+        assert_eq!(index.top_k(&query, 5), sorted_reference(&expected, 5));
+    }
+    let empty = CosineIndex::from_owned(Array2::zeros((0, 7)));
+    assert!(empty.is_empty());
+    assert_eq!(empty.dimensions(), 7);
+    assert!(empty.top_k(&Array1::ones(7), 5).is_empty());
+    let zero = CosineIndex::from_owned(Array2::zeros((3, 0)));
+    assert_eq!(zero.len(), 3);
+    assert_eq!(zero.dimensions(), 0);
+    assert!(zero.scores(&Array1::zeros(0)).iter().all(|score| score.is_nan()));
+}
+
+#[test]
 fn multiple_queries_preserve_order_and_match_individual_scans() {
     let candidates = Array2::from_shape_fn((17, 8), |(row, col)| (row * 3 + col * 7) as f64 - 18.0);
     let index = CosineIndex::new(&candidates);

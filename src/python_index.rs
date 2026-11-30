@@ -369,7 +369,7 @@ impl PyCosineIndex {
     fn new(py: Python<'_>, candidates: &PyAny, dimensions: Option<usize>) -> PyResult<Self> {
         let candidates = matrix(py, candidates, "candidates", dimensions)?;
         Ok(py.allow_threads(|| Self {
-            inner: CosineIndex::new(&candidates),
+            inner: CosineIndex::from_owned(candidates),
         }))
     }
 

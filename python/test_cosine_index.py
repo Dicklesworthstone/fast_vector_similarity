@@ -42,6 +42,7 @@ class CosineIndexTests(unittest.TestCase):
     def test_source_mutations_do_not_change_the_index(self):
         candidates = [[1.0, 2.0, 3.0], [3.0, 1.0, 2.0], [0.0, 0.0, 0.0]]
         index = fvs.CosineIndex(candidates)
+        self.assertEqual(candidates, [[1.0, 2.0, 3.0], [3.0, 1.0, 2.0], [0.0, 0.0, 0.0]])
         query = [1.0, 2.0, 3.0]
         expected = index.scores(query)
         candidates[0][0] = float("nan")
@@ -129,6 +130,7 @@ class CosineIndexTests(unittest.TestCase):
         raw = array.array("d", [1.0, 2.0, 3.0, 4.0, -1.0, -2.0])
         corpus = memoryview(raw).cast("B").cast("d", shape=(3, 2))
         index = fvs.CosineIndex(corpus)
+        self.assertEqual(raw.tolist(), [1.0, 2.0, 3.0, 4.0, -1.0, -2.0])
         query = array.array("f", [1.0, 2.0])
         expected = one_shot(query, [[1.0, 2.0], [3.0, 4.0], [-1.0, -2.0]])
         self.assertEqual(index.scores(query), expected)
@@ -148,6 +150,20 @@ class CosineIndexTests(unittest.TestCase):
 
 @unittest.skipIf(np is None, "NumPy is optional; native sequences remain supported")
 class CosineIndexNumpyTests(unittest.TestCase):
+    def test_large_native_snapshot_preparation_leaves_python_storage_unchanged(self):
+        # Preparation can reuse its Rust-owned copy, but must never normalize
+        # the Python exporter in place or retain a reference to mutable input.
+        source = np.arange(1024 * 257, dtype=np.float64).reshape(1024, 257) % 97 - 48
+        original = source.copy()
+        query = original[17].copy()
+        index = fvs.CosineIndex(source)
+        np.testing.assert_array_equal(source, original)
+        expected = index.top_k(query, 10)
+        source[:] = np.nan
+        del source
+        self.assertEqual(index.top_k(query, 10), expected)
+        self.assertEqual((len(index), index.dimensions), (1024, 257))
+
     def test_complex_and_boolean_inputs_cannot_lose_type_information(self):
         index = fvs.CosineIndex([[1.0, 2.0]])
         wrappers = [list, np.array, lambda values: np.array(values, dtype=object)]

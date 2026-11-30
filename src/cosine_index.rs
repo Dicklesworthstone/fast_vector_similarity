@@ -8,10 +8,12 @@ use std::path::Path;
 
 /// An immutable cosine index for repeatedly searching the same corpus.
 ///
-/// Construction copies logical candidate rows and caches their independently
-/// scaled coordinates and compensated norms without modifying the caller's
-/// matrix. The implementation shares its scoring and bounded top-k selection
-/// with [`SimilarityIndex`], which additionally supports the other measures.
+/// Construction copies or takes ownership of logical candidate rows and caches
+/// their independently scaled coordinates and compensated norms. Borrowed
+/// construction does not modify the caller's matrix; [`Self::from_owned`]
+/// prepares an owned matrix in place. The implementation shares its scoring
+/// and bounded top-k selection with [`SimilarityIndex`], which additionally
+/// supports the other measures.
 ///
 /// Unfiltered searches examine every row and preserve original row indices. Undefined
 /// scores from empty, zero, or non-finite rows/queries are NaN in full scores
@@ -28,8 +30,20 @@ impl CosineIndex {
     pub fn new(candidates: &Array2<f64>) -> Self {
         let owned = Array2::from_shape_vec(candidates.dim(), candidates.iter().copied().collect())
             .expect("logical coordinates retain the candidate matrix shape");
+        Self::from_owned(owned)
+    }
+
+    /// Take ownership of a candidate matrix and prepare its rows in place.
+    ///
+    /// This avoids an additional full coordinate copy when the caller already
+    /// owns data that it no longer needs. One norm per row is allocated. Logical
+    /// row order is preserved for all ndarray layouts, including reversed and
+    /// strided owned arrays. Unused elements of their backing storage are not
+    /// scored, but remain owned by the index. Use [`Self::new`] to copy only the
+    /// logical coordinates from a view with substantial unused backing storage.
+    pub fn from_owned(candidates: Array2<f64>) -> Self {
         Self {
-            inner: SimilarityIndex::new(owned, SimilarityMeasure::CosineSimilarity),
+            inner: SimilarityIndex::new(candidates, SimilarityMeasure::CosineSimilarity),
         }
     }
 
