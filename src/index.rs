@@ -11,6 +11,7 @@ use crate::{SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
 
+
 /// An owned corpus with a fixed similarity measure and stable row indices.
 ///
 /// For cosine, construction scales each candidate row once and caches its
@@ -140,7 +141,7 @@ impl SimilarityIndex {
         );
     }
 
-    fn score(&self, scorer: &QueryScorer<'_>, index: usize) -> f64 {
+    pub(crate) fn score(&self, scorer: &QueryScorer<'_>, index: usize) -> f64 {
         match &self.corpus {
             Corpus::Coordinates {
                 candidates,

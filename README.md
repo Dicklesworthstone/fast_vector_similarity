@@ -325,6 +325,75 @@ Rust shape mismatches assert, as in the existing scalar APIs. Non-finite rows
 produce `NaN` in batch scores and are excluded from top-k. Reversed, strided, and
 column-major `ndarray` layouts preserve logical coordinates and row indices.
 
+### Pairwise matrices for clustering
+
+`pairwise_similarity` and `pairwise_distances` compare every pair of rows in one
+corpus in Rust, returning a symmetric square matrix as native Python lists.
+Both accept the same finite numeric sequences and NumPy buffers as the index
+APIs, support all eight measures, and release the GIL during computation.
+
+```python
+import numpy as np
+import fast_vector_similarity as fvs
+
+vectors = np.array([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]])
+similarities = np.asarray(fvs.pairwise_similarity(vectors))
+distances = np.asarray(fvs.pairwise_distances(vectors))
+assert np.array_equal(distances, [[0.0, 1.0, 2.0],
+                                 [1.0, 0.0, 1.0],
+                                 [2.0, 1.0, 0.0]])
+
+rank_distances = fvs.pairwise_distances(
+    vectors, "spearman_rho", seed=42,
+)
+```
+
+The distance API returns **score-complement dissimilarities**: an off-diagonal
+entry is `max(0, 1 - similarity)`, and every diagonal entry is exactly zero.
+The nonnegative clipping handles scores that slightly exceed one. Undefined
+off-diagonal statistics remain `nan`; an undefined self-statistic still has a
+zero distance diagonal. The similarity API keeps the actual self-statistic on
+its diagonal, which need not be one for every measure.
+
+For clustering evaluation, pass a finite distance matrix to
+[`silhouette_score`](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.silhouette_score.html)
+with `metric="precomputed"`:
+
+```python
+from sklearn.metrics import silhouette_score
+
+embeddings = np.array([[1.0, 0.0], [0.99, 0.01],
+                       [-1.0, 0.0], [-0.99, 0.01]])
+distances = np.asarray(fvs.pairwise_distances(embeddings))
+score = silhouette_score(distances, [0, 0, 1, 1], metric="precomputed")
+```
+
+Choose the measure according to the relationship you want to group. Cosine,
+Spearman, and Kendall can distinguish opposite directions, with dissimilarities
+up to two. Dependence measures can treat inverse or nonlinear relationships as
+similar. These complements do not generally satisfy the triangle inequality
+or require distinct vectors to have positive distance. Handle undefined
+off-diagonal values before using consumers that require finite distances.
+
+Each unordered pair is evaluated only once, in the orientation where the lower
+row index is the query, and then mirrored exactly. This guarantees symmetry
+even for randomized JSD baselines and approximate distance-correlation samples.
+An explicit seed gives reproducible pair streams independent of worker count;
+row reordering changes the pair identities and can change randomized scores.
+Pairwise streams are distinct from the existing query-to-corpus streams, so
+`scores_many(vectors)` is not an interchangeable seeded matrix operation.
+
+Cosine, Spearman, NMI, and JSD reuse prepared corpus state. Scoring uses the
+upper triangle and one quadratic output buffer, plus corpus preparation and
+metric working storage. The complete output still requires O(rows²) memory;
+use top-k or streamed search when a full matrix is unnecessary. Empty corpora
+return an empty list, and a one-row distance matrix is `[[0.0]]`.
+
+Rust exposes `pairwise_similarity(&corpus, measure, seed)` and
+`pairwise_distances(&corpus, measure, seed)`, both returning `Array2<f64>`.
+Logical ndarray layouts and original row order are preserved, and non-finite
+Rust inputs retain the existing undefined-score convention.
+
 ### Reusable cosine index and native array inputs
 
 For repeated queries over the same embeddings, construct a `CosineIndex` once.
