@@ -302,7 +302,24 @@ pub fn approximate_distance_correlation_with_rng<R: rand::Rng + ?Sized>(
     if x.len() <= DISTANCE_SAMPLE_CAP {
         return distance_correlation(x, y);
     }
-    if has_non_finite(x.iter().chain(y.iter())) {
+    if has_non_finite(x.iter()) {
+        return f64::NAN;
+    }
+    sampled_distance_correlation_with_valid_query(x.view(), y.view(), rng)
+}
+
+/// Evaluate an above-cap sample without copying either complete input row.
+/// The query must already be finite; reusable search scorers validate it once.
+/// Every candidate observation is still checked before consuming random draws,
+/// including observations that will not belong to the paired reservoir.
+pub(crate) fn sampled_distance_correlation_with_valid_query<R: rand::Rng + ?Sized>(
+    x: ArrayView1<'_, f64>,
+    y: ArrayView1<'_, f64>,
+    rng: &mut R,
+) -> f64 {
+    assert_eq!(x.len(), y.len());
+    debug_assert!(x.len() > DISTANCE_SAMPLE_CAP);
+    if has_non_finite(y.iter()) {
         return f64::NAN;
     }
     let subset_indices = (0..x.len()).choose_multiple(rng, DISTANCE_SAMPLE_CAP);

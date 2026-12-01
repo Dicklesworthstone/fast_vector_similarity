@@ -757,7 +757,9 @@ impl StreamingTopKMany {
         if shares_distance_marginals(self.measure, &self.scorers)
             && dense_distance_scan(&self.best, rows, offset, options, exclude_indices)
         {
-            rank_distance_block(&mut self.best, &self.scorers, k, block, offset, options.min_score);
+            rank_distance_block(
+                &mut self.best, &self.scorers, k, block, self.measure, offset, options.min_score,
+            );
             self.rows_seen = next_rows;
             return Ok(());
         }
@@ -1010,7 +1012,7 @@ impl StreamingTopKMany {
             if shared_distance && dense_distance_scan(&best, index.len(), offset, options, exclude_indices) {
                 rank_distance_block(
                     &mut best, &self.scorers, self.k, CandidateBlock::Prepared(index),
-                    offset, options.min_score,
+                    self.measure, offset, options.min_score,
                 );
                 return;
             }
@@ -1203,6 +1205,7 @@ fn rank_distance_block(
     scorers: &[QueryScorer<'_>],
     k: usize,
     block: CandidateBlock<'_>,
+    measure: SimilarityMeasure,
     offset: usize,
     min_score: Option<f64>,
 ) {
@@ -1217,7 +1220,7 @@ fn rank_distance_block(
         let marginals: Vec<_> = (start..start + width).into_par_iter().map(|row| match block {
             CandidateBlock::Prepared(index) => index.query_scorer(row, None).into_owned(),
             CandidateBlock::Raw(candidates) => QueryScorer::from_owned(
-                candidates.row(row).to_owned(), SimilarityMeasure::DistanceCorrelation, None,
+                candidates.row(row).to_owned(), measure, None,
             ),
         }).collect();
         heaps.par_iter_mut().zip(scorers).for_each(|(heap, query)| {

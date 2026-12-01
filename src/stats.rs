@@ -122,8 +122,13 @@ pub(crate) fn derive_seed(seed: u64, stream: u64, index: u64) -> u64 {
     mix(mix(seed ^ stream) ^ index.wrapping_add(0x9e37_79b9_7f4a_7c15))
 }
 
-// Keep scalar and prepared JSD on exactly the same named random stream.
+// Keep scalar and prepared searches on exactly the same named random streams.
 // The caller first derives a batch row seed when scoring a corpus candidate.
+pub(crate) fn distance_rng(seed: Option<u64>) -> StdRng {
+    let seed = seed.unwrap_or_else(rand::random);
+    StdRng::seed_from_u64(derive_seed(seed, DISTANCE_STREAM, 0))
+}
+
 pub(crate) fn jsd_rng(seed: Option<u64>) -> StdRng {
     let seed = seed.unwrap_or_else(rand::random);
     StdRng::seed_from_u64(derive_seed(seed, JSD_STREAM, 0))
@@ -145,9 +150,7 @@ pub fn score_similarity(
         SimilarityMeasure::SpearmanRho => spearman_rho(&logical_values(x), &logical_values(y)),
         SimilarityMeasure::KendallTau => kendall_tau(&logical_values(x), &logical_values(y)),
         SimilarityMeasure::ApproximateDistanceCorrelation => {
-            let seed = seed.unwrap_or_else(rand::random);
-            let mut rng = StdRng::seed_from_u64(derive_seed(seed, DISTANCE_STREAM, 0));
-            approximate_distance_correlation_with_rng(x, y, &mut rng)
+            approximate_distance_correlation_with_rng(x, y, &mut distance_rng(seed))
         }
         SimilarityMeasure::JensenShannonDependencyMeasure => {
             jensen_shannon_dependency_measure_with_rng(x, y, &mut jsd_rng(seed))

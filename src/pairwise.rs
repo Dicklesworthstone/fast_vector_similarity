@@ -725,8 +725,11 @@ pub(crate) fn prepared_pairwise_tile_with_queries(
     {
         return output;
     }
+    let reusable_distance = queries.measure() == SimilarityMeasure::DistanceCorrelation
+        || (queries.measure() == SimilarityMeasure::ApproximateDistanceCorrelation
+            && queries.dimensions() <= crate::DISTANCE_SAMPLE_CAP);
     let owned_queries = (prepared_queries.is_none()
-        && queries.measure() == SimilarityMeasure::DistanceCorrelation
+        && reusable_distance
         && queries.len() > 1)
         .then(|| prepare_pairwise_queries(queries, row_offset, seed));
     let prepared_queries = prepared_queries.or(owned_queries.as_deref());
@@ -735,13 +738,12 @@ pub(crate) fn prepared_pairwise_tile_with_queries(
     } else {
         None
     };
-    // A full-distance diagonal block already owns every marginal it needs.
+    // A full-distance (including below-cap sampled) diagonal block already
+    // owns every marginal it needs.
     // Off-diagonal blocks prepare candidates only when multiple nonconstant
     // queries can reuse that work. Single-query/constant-only tiles keep the
     // old raw-candidate path without allocating another candidate cache.
-    let prepared_candidates = if row_offset == column_offset
-        && queries.measure() == SimilarityMeasure::DistanceCorrelation
-    {
+    let prepared_candidates = if row_offset == column_offset && reusable_distance {
         prepared_queries
     } else {
         owned_candidates.as_deref()

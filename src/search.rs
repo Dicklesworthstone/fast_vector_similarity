@@ -6,7 +6,7 @@ use crate::histogram::PreparedHistogram;
 use crate::hoeffding::PreparedHoeffding;
 use crate::kendall::PreparedKendall;
 use crate::spearman::PreparedSpearman;
-use crate::{score_similarity, SimilarityIndex, SimilarityMeasure};
+use crate::{SimilarityIndex, SimilarityMeasure};
 use ndarray::{Array1, Array2, ArrayView1};
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -207,7 +207,7 @@ pub(crate) fn validate_many_exclusions(
 
 enum QueryPreparation<'a> {
     Invalid,
-    Raw(Cow<'a, Array1<f64>>),
+    SampledDistance(Cow<'a, Array1<f64>>),
     Cosine(PreparedCosine<'a>),
     Pearson(PreparedCosine<'a>),
     Spearman(PreparedSpearman<'a>),
@@ -231,7 +231,8 @@ impl<'a> QueryScorer<'a> {
     pub(crate) fn into_owned(self) -> QueryScorer<'static> {
         let preparation = match self.preparation {
             QueryPreparation::Invalid => QueryPreparation::Invalid,
-            QueryPreparation::Raw(query) => QueryPreparation::Raw(Cow::Owned(query.into_owned())),
+            QueryPreparation::SampledDistance(query) =>
+                QueryPreparation::SampledDistance(Cow::Owned(query.into_owned())),
             QueryPreparation::Cosine(query) => QueryPreparation::Cosine(query.into_owned()),
             QueryPreparation::Pearson(query) => QueryPreparation::Pearson(query.into_owned()),
             QueryPreparation::Spearman(query) => QueryPreparation::Spearman(query.into_owned()),
@@ -274,12 +275,16 @@ impl<'a> QueryScorer<'a> {
                 .map(QueryPreparation::Kendall),
             SimilarityMeasure::DistanceCorrelation => PreparedDistanceCorrelation::new(query.view())
                 .map(QueryPreparation::DistanceCorrelation),
+            SimilarityMeasure::ApproximateDistanceCorrelation if query.len() <= crate::DISTANCE_SAMPLE_CAP =>
+                PreparedDistanceCorrelation::new(query.view())
+                    .map(QueryPreparation::DistanceCorrelation),
             SimilarityMeasure::NormalizedMutualInformation
             | SimilarityMeasure::JensenShannonDependencyMeasure =>
                 PreparedHistogram::new(query.view())
                     .map(|histogram| QueryPreparation::Histogram(Cow::Owned(histogram))),
-            _ => (!query.is_empty() && query.iter().all(|value| value.is_finite()))
-                .then_some(QueryPreparation::Raw(query)),
+            SimilarityMeasure::ApproximateDistanceCorrelation =>
+                query.iter().all(|value| value.is_finite())
+                    .then_some(QueryPreparation::SampledDistance(query)),
         }
         .unwrap_or(QueryPreparation::Invalid);
         Self::with_preparation(preparation, measure, seed)
@@ -373,20 +378,22 @@ impl<'a> QueryScorer<'a> {
             QueryPreparation::DistanceCorrelation(query) => query.score(candidate),
             QueryPreparation::Histogram(_) => PreparedHistogram::new(candidate)
                 .map_or(f64::NAN, |candidate| self.score_histogram(index, &candidate)),
-            QueryPreparation::Raw(query) => score_similarity(
-                query.as_ref(),
-                &candidate.to_owned(),
-                self.measure,
-                self.candidate_seed(index),
-            ),
+            QueryPreparation::SampledDistance(query) => {
+                let mut rng = crate::stats::distance_rng(self.candidate_seed(index));
+                crate::sampled_distance_correlation_with_valid_query(
+                    query.view(), candidate, &mut rng,
+                )
+            }
         }
     }
 
-    /// Reuse a full-distance candidate's marginal preparation in a bounded
-    /// tile. Invalid rows stay NaN even when the other operand is constant.
+    /// Reuse a distance candidate's marginal preparation in a bounded tile.
+    /// Sampled distance uses this path only at or below the sampling cap.
+    /// Invalid rows stay NaN even when the other operand is constant.
     pub(crate) fn score_prepared_distance(&self, candidate: &QueryScorer<'_>) -> f64 {
-        debug_assert_eq!(self.measure, SimilarityMeasure::DistanceCorrelation);
-        debug_assert_eq!(candidate.measure, SimilarityMeasure::DistanceCorrelation);
+        debug_assert!(matches!(self.measure, SimilarityMeasure::DistanceCorrelation
+            | SimilarityMeasure::ApproximateDistanceCorrelation));
+        debug_assert_eq!(self.measure, candidate.measure);
         match (&self.preparation, &candidate.preparation) {
             (QueryPreparation::DistanceCorrelation(query),
              QueryPreparation::DistanceCorrelation(candidate)) => query.score_prepared(candidate),
@@ -394,7 +401,7 @@ impl<'a> QueryScorer<'a> {
         }
     }
 
-    fn prepares_distance_candidate(&self) -> bool {
+    pub(crate) fn prepares_distance_candidate(&self) -> bool {
         matches!(&self.preparation,
             QueryPreparation::DistanceCorrelation(query) if !query.is_constant())
     }
@@ -444,8 +451,9 @@ pub(crate) fn prepare_query_batch(
 }
 
 /// Preparing a candidate block pays off only when more than one nonconstant
-/// full-distance query uses it. Single-query, constant-only, invalid and other
-/// metric paths keep their current per-score behavior and storage costs.
+/// distance query uses it. Sampled distance qualifies only at or below its
+/// sampling cap. Single-query, constant-only, invalid and other metric paths
+/// keep their current per-score behavior and storage costs.
 pub(crate) fn prepare_distance_candidates(
     queries: &[QueryScorer<'_>],
     candidates: &SimilarityIndex,
@@ -456,11 +464,14 @@ pub(crate) fn prepare_distance_candidates(
     Some(prepare_query_batch(candidates, |_| None))
 }
 
+/// Sampled distance can share full marginals only at or below its sampling
+/// cap, where its query scorer contains the same prepared distance state.
 pub(crate) fn shares_distance_marginals(
     measure: SimilarityMeasure,
     queries: &[QueryScorer<'_>],
 ) -> bool {
-    measure == SimilarityMeasure::DistanceCorrelation
+    matches!(measure, SimilarityMeasure::DistanceCorrelation
+        | SimilarityMeasure::ApproximateDistanceCorrelation)
         && queries.iter().filter(|query| query.prepares_distance_candidate()).take(2).count() == 2
 }
 
@@ -489,6 +500,9 @@ impl QueryScorer<'static> {
 /// Spearman, Hoeffding, NMI, and JSD prepare the query once without copying raw
 /// candidate coordinates. Full-data distance correlation reuses the query's
 /// normalization, sorted order, marginal distance sums, and variance.
+/// Sampled distance reuses that same preparation at or below 1,000 dimensions;
+/// above the cap it validates the query once and samples paired observations
+/// directly from candidate views, without allocating a full candidate copy.
 /// Kendall reuses the query's sorted observation order, tie ranges, and exact
 /// marginal pair count; only candidate ordering within query ties is repeated.
 /// Raw candidates still need preparation; reusable indexes cache their norms,

@@ -2372,6 +2372,12 @@ replicates and corpus comparisons. The DSR workload can run
 `cargo run --release --example benchmark_sampled_distance` to compare with an
 independent dense reference and measure selected/all-metric bootstrap workloads.
 
+Sampled distance-correlation searches reuse full-data query and bounded candidate
+preparation when dimensions do not exceed 1,000. Above the cap, queries are
+validated once and each candidate is checked and sampled through a logical array
+view, avoiding a full candidate-row copy. The 1,000-observation reservoir,
+per-candidate seeded streams, and scalar RNG continuation remain unchanged.
+
 ### Reproducible random sampling
 
 Pass an optional `seed` (an unsigned 64-bit integer, including zero) to the pairwise or
