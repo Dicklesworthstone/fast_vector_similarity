@@ -43,6 +43,7 @@ pub(crate) fn nmi(x: ArrayView1<'_, f64>, y: ArrayView1<'_, f64>) -> f64 {
 /// and the Vec header. No original f64 coordinates are retained. Pair evaluation
 /// needs a fixed 20-by-20 stack histogram; JSD additionally copies the candidate
 /// labels before shuffling, so concurrent searches never mutate cached data.
+#[derive(Clone)]
 pub(crate) struct PreparedHistogram {
     labels: Vec<u8>,
     probabilities: [f64; BINS],

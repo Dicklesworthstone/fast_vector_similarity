@@ -712,6 +712,71 @@ Rust `SimilarityIndex` construction takes ownership of an `Array2`; it reuses th
 cosine scaling or centered Spearman ranks and adds one norm per row. Rust methods retain the existing
 dimension-assertion and NaN contracts, including non-finite corpus rows.
 
+### Searching with prepared query indexes
+
+`scores_index` and `top_k_index` use the rows of one prepared index as queries
+against another. This supports comparing saved corpora without keeping the
+original raw query vectors. Both indexes must have the same measure and
+dimension; their row counts can differ.
+
+```python
+import fast_vector_similarity as fvs
+
+candidates = fvs.SimilarityIndex.load("candidates.fvs")
+queries = fvs.SimilarityIndex.load("queries.fvs")
+
+# One ranked list per query row; each match ID belongs to candidates.
+matches = candidates.top_k_index(queries, 10, seed=42, min_score=0.0)
+
+# A dense query-by-candidate matrix, when every score is needed.
+scores = candidates.scores_index(queries, seed=42)
+
+# An index can query itself, excluding only each row's own candidate ID.
+neighbors = candidates.top_k_index(
+    candidates, 10, seed=42, exclude_indices=list(range(len(candidates))),
+)
+```
+
+Cosine/Pearson coordinates and norms, centered Spearman ranks, and NMI/JSD
+histogram labels and marginals are borrowed directly from the query index.
+They are not normalized, centered, ranked, or binned again. Raw-only metrics
+and noncontiguous coordinate rows need at most one query-row copy per active
+worker; no complete query corpus is duplicated. Both indexes stay immutable
+and can be shared across concurrent searches, including when they are the same
+object. Python releases the GIL during numerical work.
+
+With an explicit seed or a deterministic metric, results match `scores_many`
+and `top_k_many` on the original raw query rows, including score bits and tie
+ordering. Query rows retain their order; result IDs refer to the candidate
+index. The seed follows the query-to-corpus contract: each query uses the
+same supplied seed independently, and candidate row IDs determine random
+streams. Pairwise graph APIs use their separately documented pair streams.
+
+`top_k_index` accepts `candidate_indices`, `exclude_index`,
+`exclude_indices`, and `min_score`. Shared selections and exclusions refer
+to candidate row IDs. Per-query `exclude_indices` contains one candidate ID
+or `None` for each query row. All filters and both index schemas are validated
+even for `k=0` or empty inputs, and filtering happens before top-k selection.
+
+The dense `scores_index` result requires O(query rows × candidate rows) output
+storage. `top_k_index` uses O(query rows × min(k, eligible candidates)) output,
+bounded worker heaps, and metric working storage, without a dense intermediate.
+Both prepared indexes remain resident in memory during these calls.
+
+Both Python index classes expose these methods and accept either index class
+when its measure matches. `SimilarityIndex.scores_index` retains undefined
+scores as `NaN`; `CosineIndex.scores_index` uses `None`, following their
+existing score methods. Top-k excludes undefined results in both classes.
+
+Rust exposes `scores_index(&SimilarityIndex, seed)`,
+`top_k_index(&SimilarityIndex, k, seed)`, and
+`top_k_index_filtered(&SimilarityIndex, k, seed, SearchOptions, exclusions)`
+on `SimilarityIndex`, with forwarding methods on `CosineIndex` that omit the
+seed argument, matching its existing deterministic API. These return
+`Result<_, SearchError>`; mismatched measures report
+`SearchError::IndexMeasureMismatch`. Existing saved-index formats are unchanged.
+
+
 ### Saving and restoring prepared indexes
 
 Save a prepared `SimilarityIndex` or `CosineIndex` once and restore it in another

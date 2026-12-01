@@ -158,6 +158,38 @@ impl CosineIndex {
             .top_k_many_filtered(queries, k, None, options, exclude_indices)
     }
 
+    /// Score a prepared cosine query corpus without normalizing its rows again.
+    /// Borrow another CosineIndex through as_ref(). Metric and dimension errors
+    /// are returned even for empty indexes. Undefined scores remain NaN.
+    pub fn scores_index(&self, queries: &SimilarityIndex) -> Result<Vec<Vec<f64>>, SearchError> {
+        self.inner.scores_index(queries, None).map(|scores| {
+            scores.rows().into_iter().map(|row| row.to_vec()).collect()
+        })
+    }
+
+    /// Rank every row of a prepared cosine query index using bounded heaps.
+    /// The query corpus is borrowed and need not retain original raw vectors.
+    pub fn top_k_index(
+        &self,
+        queries: &SimilarityIndex,
+        k: usize,
+    ) -> Result<Vec<Vec<SimilarityMatch>>, SearchError> {
+        self.inner.top_k_index(queries, k, None)
+    }
+
+    /// Rank prepared query rows with candidate-local filters and one optional
+    /// candidate exclusion per query. The same validation and tie rules apply
+    /// as in top_k_many_filtered, without reconstructing query coordinates.
+    pub fn top_k_index_filtered(
+        &self,
+        queries: &SimilarityIndex,
+        k: usize,
+        options: SearchOptions<'_>,
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> Result<Vec<Vec<SimilarityMatch>>, SearchError> {
+        self.inner.top_k_index_filtered(queries, k, None, options, exclude_indices)
+    }
+
     fn check_dimensions(&self, dimensions: usize) {
         assert_eq!(
             dimensions,

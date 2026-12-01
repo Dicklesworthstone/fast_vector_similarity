@@ -1,6 +1,7 @@
 //! Shared Spearman scoring with reusable centered average ranks.
 
-use ndarray::ArrayViewMut1;
+use ndarray::{ArrayView1, ArrayViewMut1};
+use std::borrow::Cow;
 
 /// Score already-computed average ranks without allocating centered copies.
 /// Callers validate the original observations before ranking. Each subtraction,
@@ -41,12 +42,12 @@ pub(crate) fn correlation(x: &[f64], y: &[f64]) -> f64 {
 /// Centered average ranks and their norm for one finite, nonconstant vector.
 /// Ranking is performed once; comparisons against prepared rows are linear
 /// scans with no ranking, coordinate copying, or candidate allocation.
-pub(crate) struct PreparedSpearman {
-    ranks: Vec<f64>,
+pub(crate) struct PreparedSpearman<'a> {
+    ranks: Cow<'a, [f64]>,
     norm: f64,
 }
 
-impl PreparedSpearman {
+impl<'a> PreparedSpearman<'a> {
     pub(crate) fn new<I>(values: I) -> Option<Self>
     where
         I: Iterator<Item = f64> + Clone + ExactSizeIterator,
@@ -65,9 +66,22 @@ impl PreparedSpearman {
             return None;
         }
         Some(Self {
-            ranks,
+            ranks: Cow::Owned(ranks),
             norm: variance.sqrt(),
         })
+    }
+
+    /// Reuse centered average ranks and their stored norm as a query. Borrow
+    /// standard rows and copy at most one logical row for strided layouts.
+    pub(crate) fn from_prepared(values: ArrayView1<'a, f64>, norm: f64) -> Option<Self> {
+        if !norm.is_finite() || norm <= 0.0 {
+            return None;
+        }
+        let ranks = values.to_slice().map_or_else(
+            || Cow::Owned(values.iter().copied().collect()),
+            Cow::Borrowed,
+        );
+        Some(Self { ranks, norm })
     }
 
     /// Rank a raw candidate once without copying its original coordinates.
@@ -108,7 +122,7 @@ pub(crate) fn prepare_in_place(mut values: ArrayViewMut1<'_, f64>) -> f64 {
     let Some(prepared) = PreparedSpearman::new(values.iter().copied()) else {
         return f64::NAN;
     };
-    for (value, rank) in values.iter_mut().zip(prepared.ranks) {
+    for (value, &rank) in values.iter_mut().zip(prepared.ranks.iter()) {
         *value = rank;
     }
     prepared.norm

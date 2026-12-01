@@ -24,6 +24,7 @@ pub struct SimilarityMatch {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SearchError {
     QueryDimensionMismatch { expected: usize, actual: usize },
+    IndexMeasureMismatch { expected: SimilarityMeasure, actual: SimilarityMeasure },
     CandidateIndexOutOfBounds { index: usize, corpus_len: usize },
     ExcludedIndexOutOfBounds { index: usize, corpus_len: usize },
     SelectionCorpusMismatch { expected: usize, actual: usize },
@@ -37,6 +38,10 @@ impl fmt::Display for SearchError {
             Self::QueryDimensionMismatch { expected, actual } => write!(
                 formatter,
                 "query has {actual} coordinates; expected {expected}"
+            ),
+            Self::IndexMeasureMismatch { expected, actual } => write!(
+                formatter,
+                "query index uses {actual}; expected {expected}"
             ),
             Self::CandidateIndexOutOfBounds { index, corpus_len } => write!(
                 formatter,
@@ -188,20 +193,19 @@ pub(crate) fn validate_many_exclusions(
     Ok(())
 }
 
-enum QueryPreparation {
+enum QueryPreparation<'a> {
     Invalid,
-    Raw,
-    Cosine(PreparedCosine),
-    Pearson(PreparedCosine),
-    Spearman(PreparedSpearman),
-    Histogram(PreparedHistogram),
+    Raw(Cow<'a, Array1<f64>>),
+    Cosine(PreparedCosine<'a>),
+    Pearson(PreparedCosine<'a>),
+    Spearman(PreparedSpearman<'a>),
+    Histogram(Cow<'a, PreparedHistogram>),
 }
 
 pub(crate) struct QueryScorer<'a> {
-    query: Cow<'a, Array1<f64>>,
     measure: SimilarityMeasure,
     seed: Option<u64>,
-    preparation: QueryPreparation,
+    preparation: QueryPreparation<'a>,
     pub(crate) valid_query: bool,
 }
 
@@ -228,14 +232,55 @@ impl<'a> QueryScorer<'a> {
                 .map(QueryPreparation::Spearman),
             SimilarityMeasure::NormalizedMutualInformation
             | SimilarityMeasure::JensenShannonDependencyMeasure =>
-                PreparedHistogram::new(query.view()).map(QueryPreparation::Histogram),
+                PreparedHistogram::new(query.view())
+                    .map(|histogram| QueryPreparation::Histogram(Cow::Owned(histogram))),
             _ => (!query.is_empty() && query.iter().all(|value| value.is_finite()))
-                .then_some(QueryPreparation::Raw),
+                .then_some(QueryPreparation::Raw(query)),
         }
         .unwrap_or(QueryPreparation::Invalid);
+        Self::with_preparation(preparation, measure, seed)
+    }
+
+    /// Reuse an index row's normalized coordinates or centered ranks directly.
+    /// Its norm records whether the original row had a defined preparation.
+    pub(crate) fn from_prepared_coordinates(
+        coordinates: ArrayView1<'a, f64>,
+        norm: f64,
+        measure: SimilarityMeasure,
+        seed: Option<u64>,
+    ) -> Self {
+        let preparation = match measure {
+            SimilarityMeasure::CosineSimilarity => PreparedCosine::from_prepared(coordinates, norm)
+                .map(QueryPreparation::Cosine),
+            SimilarityMeasure::PearsonCorrelation => PreparedCosine::from_prepared(coordinates, norm)
+                .map(QueryPreparation::Pearson),
+            SimilarityMeasure::SpearmanRho => PreparedSpearman::from_prepared(coordinates, norm)
+                .map(QueryPreparation::Spearman),
+            _ => unreachable!("prepared coordinates require a norm-based metric"),
+        }.unwrap_or(QueryPreparation::Invalid);
+        Self::with_preparation(preparation, measure, seed)
+    }
+
+    /// Borrow compact histogram labels and marginal statistics without copying
+    /// or re-binning. A missing row represents an undefined original query.
+    pub(crate) fn from_prepared_histogram(
+        histogram: Option<&'a PreparedHistogram>,
+        measure: SimilarityMeasure,
+        seed: Option<u64>,
+    ) -> Self {
+        let preparation = histogram.map_or(QueryPreparation::Invalid, |histogram| {
+            QueryPreparation::Histogram(Cow::Borrowed(histogram))
+        });
+        Self::with_preparation(preparation, measure, seed)
+    }
+
+    fn with_preparation(
+        preparation: QueryPreparation<'a>,
+        measure: SimilarityMeasure,
+        seed: Option<u64>,
+    ) -> Self {
         let valid_query = !matches!(&preparation, QueryPreparation::Invalid);
         Self {
-            query,
             measure,
             seed,
             preparation,
@@ -270,8 +315,8 @@ impl<'a> QueryScorer<'a> {
             },
             QueryPreparation::Histogram(_) => PreparedHistogram::new(candidate)
                 .map_or(f64::NAN, |candidate| self.score_histogram(index, &candidate)),
-            QueryPreparation::Raw => score_similarity(
-                self.query.as_ref(),
+            QueryPreparation::Raw(query) => score_similarity(
+                query.as_ref(),
                 &candidate.to_owned(),
                 self.measure,
                 self.candidate_seed(index),

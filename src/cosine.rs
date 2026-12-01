@@ -1,6 +1,7 @@
 //! Scale-safe cosine similarity and reusable query preparation for batch search.
 
 use ndarray::{ArrayView1, ArrayViewMut1};
+use std::borrow::Cow;
 
 #[derive(Default)]
 pub(crate) struct CompensatedSum {
@@ -106,25 +107,38 @@ pub(crate) fn prepare_centered_in_place(mut values: ArrayViewMut1<'_, f64>) -> f
 
 /// Prepare a query once, sharing its scaled coordinates and norm across rows.
 /// A candidate is scanned directly in logical order without allocating a copy.
-pub(crate) struct PreparedCosine {
-    coordinates: Vec<f64>,
+pub(crate) struct PreparedCosine<'a> {
+    coordinates: Cow<'a, [f64]>,
     norm: f64,
 }
 
-impl PreparedCosine {
+impl<'a> PreparedCosine<'a> {
     pub(crate) fn new(values: impl IntoIterator<Item = f64>) -> Option<Self> {
         let mut coordinates: Vec<f64> = values.into_iter().collect();
         let norm = prepare_in_place(ArrayViewMut1::from(&mut coordinates[..]));
         if !norm.is_finite() {
             return None;
         }
-        Some(Self { coordinates, norm })
+        Some(Self { coordinates: Cow::Owned(coordinates), norm })
     }
 
     pub(crate) fn centered(values: ArrayView1<'_, f64>) -> Option<Self> {
         let mut coordinates: Vec<_> = values.iter().copied().collect();
         let norm = prepare_centered_in_place(ArrayViewMut1::from(&mut coordinates[..]));
-        norm.is_finite().then_some(Self { coordinates, norm })
+        norm.is_finite().then_some(Self { coordinates: Cow::Owned(coordinates), norm })
+    }
+
+    /// Borrow a row already normalized or centered by an index. Noncontiguous
+    /// rows need only one logical-order copy; no arithmetic is repeated.
+    pub(crate) fn from_prepared(values: ArrayView1<'a, f64>, norm: f64) -> Option<Self> {
+        if !norm.is_finite() || norm <= 0.0 {
+            return None;
+        }
+        let coordinates = values.to_slice().map_or_else(
+            || Cow::Owned(values.iter().copied().collect()),
+            Cow::Borrowed,
+        );
+        Some(Self { coordinates, norm })
     }
 
     pub(crate) fn score_centered(&self, values: ArrayView1<'_, f64>) -> f64 {
