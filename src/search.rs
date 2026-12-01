@@ -192,6 +192,7 @@ enum QueryPreparation {
     Invalid,
     Raw,
     Cosine(PreparedCosine),
+    Pearson(PreparedCosine),
     Spearman(PreparedSpearman),
     Histogram(PreparedHistogram),
 }
@@ -221,6 +222,8 @@ impl<'a> QueryScorer<'a> {
         let preparation = match measure {
             SimilarityMeasure::CosineSimilarity => PreparedCosine::new(query.iter().copied())
                 .map(QueryPreparation::Cosine),
+            SimilarityMeasure::PearsonCorrelation => PreparedCosine::centered(query.view())
+                .map(QueryPreparation::Pearson),
             SimilarityMeasure::SpearmanRho => PreparedSpearman::new(query.iter().copied())
                 .map(QueryPreparation::Spearman),
             SimilarityMeasure::NormalizedMutualInformation
@@ -256,6 +259,10 @@ impl<'a> QueryScorer<'a> {
             QueryPreparation::Cosine(query) => match prepared_norm {
                 Some(norm) => query.score_prepared(candidate.iter().copied(), norm),
                 None => query.score(candidate.iter().copied()),
+            },
+            QueryPreparation::Pearson(query) => match prepared_norm {
+                Some(norm) => query.score_prepared(candidate.iter().copied(), norm),
+                None => query.score_centered(candidate),
             },
             QueryPreparation::Spearman(query) => match prepared_norm {
                 Some(norm) => query.score_prepared(candidate.iter().copied(), norm),

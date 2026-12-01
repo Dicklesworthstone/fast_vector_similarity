@@ -1,15 +1,15 @@
 //! Scale-safe cosine similarity and reusable query preparation for batch search.
 
-use ndarray::ArrayViewMut1;
+use ndarray::{ArrayView1, ArrayViewMut1};
 
 #[derive(Default)]
-struct CompensatedSum {
+pub(crate) struct CompensatedSum {
     sum: f64,
     correction: f64,
 }
 
 impl CompensatedSum {
-    fn add(&mut self, value: f64) {
+    pub(crate) fn add(&mut self, value: f64) {
         // Neumaier summation retains small contributions even when a later
         // opposite-sign product cancels a much larger running sum.
         let next = self.sum + value;
@@ -21,7 +21,7 @@ impl CompensatedSum {
         self.sum = next;
     }
 
-    fn total(&self) -> f64 {
+    pub(crate) fn total(&self) -> f64 {
         self.sum + self.correction
     }
 }
@@ -54,6 +54,56 @@ pub fn cosine_similarity(x: &[f64], y: &[f64]) -> f64 {
     (products.total() / x_squares.total().sqrt() / y_squares.total().sqrt()).clamp(-1.0, 1.0)
 }
 
+/// Pearson's product-moment correlation of paired observations in [-1, 1].
+/// Returns NaN for fewer than two observations, constant vectors, or any
+/// non-finite value. Unequal lengths panic. Each vector is translated and
+/// scaled before centering, retaining variation near large common offsets.
+pub fn pearson_correlation(x: &[f64], y: &[f64]) -> f64 {
+    assert_eq!(x.len(), y.len(), "Input vectors must have equal lengths");
+    PreparedCosine::centered(ArrayView1::from(x))
+        .map_or(f64::NAN, |query| query.score_centered(ArrayView1::from(y)))
+}
+
+struct Centering {
+    range: crate::FiniteRange,
+    mean: f64,
+}
+
+impl Centering {
+    fn new(values: ArrayView1<'_, f64>) -> Option<Self> {
+        if values.len() < 2 || values.iter().any(|value| !value.is_finite()) {
+            return None;
+        }
+        let range = crate::FiniteRange::new(&values);
+        if range.width == 0.0 {
+            return None;
+        }
+        let mut sum = CompensatedSum::default();
+        for &value in &values {
+            sum.add(range.position(value));
+        }
+        Some(Self { range, mean: sum.total() / values.len() as f64 })
+    }
+
+    fn center(&self, value: f64) -> f64 {
+        self.range.position(value) - self.mean
+    }
+}
+
+/// Replace a row with centered, range-scaled coordinates for Pearson scoring.
+/// Undefined rows keep their original coordinates and a NaN norm.
+pub(crate) fn prepare_centered_in_place(mut values: ArrayViewMut1<'_, f64>) -> f64 {
+    let Some(centering) = Centering::new(values.view()) else {
+        return f64::NAN;
+    };
+    let mut squares = CompensatedSum::default();
+    for value in &mut values {
+        *value = centering.center(*value);
+        squares.add(*value * *value);
+    }
+    squares.total().sqrt()
+}
+
 /// Prepare a query once, sharing its scaled coordinates and norm across rows.
 /// A candidate is scanned directly in logical order without allocating a copy.
 pub(crate) struct PreparedCosine {
@@ -71,6 +121,19 @@ impl PreparedCosine {
         Some(Self { coordinates, norm })
     }
 
+    pub(crate) fn centered(values: ArrayView1<'_, f64>) -> Option<Self> {
+        let mut coordinates: Vec<_> = values.iter().copied().collect();
+        let norm = prepare_centered_in_place(ArrayViewMut1::from(&mut coordinates[..]));
+        norm.is_finite().then_some(Self { coordinates, norm })
+    }
+
+    pub(crate) fn score_centered(&self, values: ArrayView1<'_, f64>) -> f64 {
+        let Some(centering) = Centering::new(values) else {
+            return f64::NAN;
+        };
+        self.score_transformed(values.iter().map(|&value| centering.center(value)))
+    }
+
     pub(crate) fn score<I>(&self, values: I) -> f64
     where
         I: Iterator<Item = f64> + Clone + ExactSizeIterator,
@@ -79,10 +142,13 @@ impl PreparedCosine {
         let Some(scale) = finite_scale(values.clone()) else {
             return f64::NAN;
         };
+        self.score_transformed(values.map(|value| value / scale))
+    }
+
+    fn score_transformed(&self, values: impl Iterator<Item = f64>) -> f64 {
         let mut products = CompensatedSum::default();
         let mut squares = CompensatedSum::default();
-        for (&query, value) in self.coordinates.iter().zip(values) {
-            let candidate = value / scale;
+        for (&query, candidate) in self.coordinates.iter().zip(values) {
             products.add(query * candidate);
             squares.add(candidate * candidate);
         }

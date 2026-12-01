@@ -42,6 +42,7 @@ fn metric_id(measure: SimilarityMeasure) -> u8 {
         SimilarityMeasure::NormalizedMutualInformation => 6,
         SimilarityMeasure::CosineSimilarity => 7,
         SimilarityMeasure::DistanceCorrelation => 8,
+        SimilarityMeasure::PearsonCorrelation => 9,
     }
 }
 
@@ -52,7 +53,8 @@ fn measure(id: u8) -> io::Result<SimilarityMeasure> {
 
 fn representation(measure: SimilarityMeasure) -> u8 {
     match measure {
-        SimilarityMeasure::CosineSimilarity | SimilarityMeasure::SpearmanRho => 1,
+        SimilarityMeasure::CosineSimilarity | SimilarityMeasure::SpearmanRho
+        | SimilarityMeasure::PearsonCorrelation => 1,
         SimilarityMeasure::NormalizedMutualInformation
         | SimilarityMeasure::JensenShannonDependencyMeasure => 2,
         _ => 0,
@@ -416,22 +418,28 @@ fn validate_prepared(measure: SimilarityMeasure, row: &[f64], norm: f64) -> io::
         || row.iter().any(|value| !value.is_finite()) {
         return Err(invalid("invalid prepared row or norm"));
     }
-    let expected = if measure == SimilarityMeasure::CosineSimilarity {
-        if row.iter().fold(0.0_f64, |max, &value| max.max(value.abs())) != 1.0 {
+    let expected = if matches!(measure, SimilarityMeasure::CosineSimilarity | SimilarityMeasure::PearsonCorrelation) {
+        if measure == SimilarityMeasure::PearsonCorrelation {
+            // Unit-range, centered coordinates span one and sum to zero up to
+            // floating-point error. The stored norm uses the cosine kernel.
+            let (min, max) = row.iter().fold((1.0_f64, -1.0_f64), |(lo, hi), &v| {
+                (lo.min(v), hi.max(v))
+            });
+            let tolerance = 4.0 * f64::EPSILON;
+            let mut sum = crate::cosine::CompensatedSum::default();
+            for &v in row { sum.add(v); }
+            if (max - min - 1.0).abs() > tolerance || min < -1.0 || max > 1.0
+                || sum.total().abs() > tolerance * row.len() as f64 {
+                return Err(invalid("invalid centered Pearson coordinates"));
+            }
+        } else if row.iter().fold(0.0_f64, |max, &value| max.max(value.abs())) != 1.0 {
             return Err(invalid("prepared cosine row is not scaled"));
         }
         // The same compensated squares as preparation, without dividing or
         // mutating stored coordinates (which could change score bits).
-        let (mut sum, mut correction) = (0.0_f64, 0.0_f64);
-        for &value in row {
-            let square = value * value;
-            let next = sum + square;
-            correction += if sum.abs() >= square.abs() {
-                (sum - next) + square
-            } else { (square - next) + sum };
-            sum = next;
-        }
-        (sum + correction).sqrt()
+        let mut squares = crate::cosine::CompensatedSum::default();
+        for &value in row { squares.add(value * value); }
+        squares.total().sqrt()
     } else {
         let bound = (row.len() as f64 - 1.0) / 2.0;
         if row.iter().any(|&value| value.abs() > bound || (value * 2.0).fract() != 0.0) {

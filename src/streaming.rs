@@ -564,6 +564,7 @@ impl StreamingTopKMany {
         // matrix copy. No block representation survives this call.
         let prepared = match (block, self.measure) {
             (CandidateBlock::Raw(candidates), SimilarityMeasure::CosineSimilarity
+            | SimilarityMeasure::PearsonCorrelation
             | SimilarityMeasure::SpearmanRho
             | SimilarityMeasure::NormalizedMutualInformation
             | SimilarityMeasure::JensenShannonDependencyMeasure) => {

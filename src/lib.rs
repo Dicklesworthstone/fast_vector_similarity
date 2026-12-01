@@ -14,7 +14,7 @@ mod spearman;
 mod stats;
 mod streaming;
 
-pub use cosine::cosine_similarity;
+pub use cosine::{cosine_similarity, pearson_correlation};
 pub use cosine_index::CosineIndex;
 pub use index::SimilarityIndex;
 pub use pairwise::{

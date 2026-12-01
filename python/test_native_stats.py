@@ -24,6 +24,7 @@ MEASURES = [
     "normalized_mutual_information",
     "cosine_similarity",
     "distance_correlation",
+    "pearson_correlation",
 ]
 X = [float(i + 1) for i in range(47)]
 Y = [float(i // 3 + (i * i + 11 * i) % 31 + 1) for i in range(47)]

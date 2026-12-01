@@ -18,6 +18,7 @@ The library implements a range of classical and modern similarity measures, incl
 6. **Normalized Mutual Information (`normalized_mutual_information`)** (newly introduced for analyzing variable dependence)
 7. **Cosine Similarity (`cosine_similarity`)** (scale-safe directional similarity for embeddings)
 8. **Full-Data Distance Correlation (`distance_correlation`)** (deterministic O(n log n) dependence measurement)
+9. **Pearson Product-Moment Correlation (`pearson_correlation`)** (signed linear association after mean centering)
 
 ### Bootstrapping Technique
 
@@ -337,7 +338,7 @@ column-major `ndarray` layouts preserve logical coordinates and row indices.
 `pairwise_similarity` and `pairwise_distances` compare every pair of rows in one
 corpus in Rust, returning a symmetric square matrix as native Python lists.
 Both accept the same finite numeric sequences and NumPy buffers as the index
-APIs, support all eight measures, and release the GIL during computation.
+APIs, support every measure, and release the GIL during computation.
 
 ```python
 import numpy as np
@@ -423,7 +424,7 @@ For `n` input rows, each function returns `n * (n - 1) / 2` floats in the
 [SciPy condensed order](https://docs.scipy.org/doc/scipy/reference/generated/scipy.spatial.distance.squareform.html):
 `(0, 1), (0, 2), ..., (0, n-1), (1, 2), ..., (n-2, n-1)`.
 Empty and singleton inputs produce an empty list; no self-statistics are
-included. All eight metrics, finite-input validation, array layouts, and seeds
+included. All supported metrics, finite-input validation, array layouts, and seeds
 follow the square API. With the same explicit seed, each value is bit-identical
 to the corresponding upper-triangle square result. Undefined scores remain
 `NaN`, which must be handled before using a consumer that requires finite values.
@@ -840,7 +841,7 @@ the repository's DSR quality workflow.
 
 `StreamingTopK` searches successive candidate blocks without retaining the
 complete corpus. It prepares the query once, scans each block, and merges that
-block's best matches into a bounded running result. All eight metrics use the
+block's best matches into a bounded running result. All supported metrics use the
 same scoring kernels as the existing batch and index APIs.
 
 ```python
@@ -994,7 +995,7 @@ neighbors_by_query = search.matches()
 up to `k` `(original_row_id, score)` pairs. It can be called after any block;
 earlier result snapshots do not change when new blocks arrive. Undefined scores
 are omitted independently for each query. Exact ties prefer the smaller global
-row ID. All eight similarity measures are supported; omitting the measure or
+row ID. All similarity measures are supported; omitting the measure or
 passing `None` selects cosine.
 
 A fixed seed gives each query the same scores as a separate `StreamingTopK` or
@@ -1255,8 +1256,7 @@ Filtering happens **before scoring**, so a sparse selection scans only its
 eligible rows. The bounded top-k heaps retain original IDs and use the same
 score ordering and tie-breaking as unrestricted searches. With an explicit
 seed, filtering leaves each retained candidate's randomized score unchanged;
-it does not renumber the rows or their random streams. All eight metrics support
-these options. Undefined scores remain excluded, and the result can contain
+it does not renumber the rows or their random streams. These options apply to every metric. Undefined scores remain excluded, and the result can contain
 fewer than `k` matches after exclusions and thresholding. The minimum score is
 interpreted in the selected metric's own scale.
 
@@ -1345,7 +1345,7 @@ all_stats = fvs.compute_vector_similarity_stats(x, y, seed=42)
 
 The dictionary keys and values match the existing JSON APIs for identical
 inputs and an explicit seed, including `None` for undefined statistics.
-The `py_compute_...` JSON functions remain available. All eight measures work
+The `py_compute_...` JSON functions remain available. All supported measures work
 through both interfaces.
 
 Native float32/float64 buffers are copied in logical order before computation;
@@ -1364,6 +1364,32 @@ O(number_of_bootstraps × selected_measures) score matrix. The replicate index
 continues to determine its random streams, so changing chunk boundaries or
 worker counts preserves seeded results. Percentile intervals retain the
 existing full-distribution and undefined-replicate rules described below.
+
+### Pearson correlation
+
+Use `pearson_correlation` to compare how two rows vary around their own means.
+Adding a constant or multiplying by a positive factor preserves the coefficient
+when the transformed input values retain their variation. A negative factor
+reverses its sign. Constant vectors and inputs with fewer than two observations
+have undefined correlation.
+
+```python
+import fast_vector_similarity as fvs
+
+rows = [[10., 11., 12., 13.], [13., 12., 11., 10.], [2., 2., 2., 2.]]
+query = [0., 1., 2., 3.]
+index = fvs.SimilarityIndex(rows, "pearson_correlation")
+# Scores are approximately +1, -1, and NaN. Ranking excludes the constant row.
+neighbors = index.top_k(query, 3)
+```
+
+Rust exposes `pearson_correlation(&[f64], &[f64])` and
+`SimilarityMeasure::PearsonCorrelation`. The metric also participates in
+`all` statistics, bootstrap intervals, and every pairwise and retrieval API.
+The implementation range-scales each vector before centering, then computes
+the correlation with compensated sums. A reusable index centers each corpus
+row once and saves its coordinates and norm, so each prepared comparison
+costs one linear dot product.
 
 ### Full-data distance correlation
 

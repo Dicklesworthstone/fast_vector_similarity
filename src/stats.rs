@@ -28,11 +28,12 @@ pub enum SimilarityMeasure {
     NormalizedMutualInformation,
     CosineSimilarity,
     DistanceCorrelation,
+    PearsonCorrelation,
 }
 
 impl SimilarityMeasure {
     /// Every supported statistic, in a stable presentation order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::SpearmanRho,
         Self::KendallTau,
         Self::ApproximateDistanceCorrelation,
@@ -41,6 +42,7 @@ impl SimilarityMeasure {
         Self::NormalizedMutualInformation,
         Self::CosineSimilarity,
         Self::DistanceCorrelation,
+        Self::PearsonCorrelation,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -53,6 +55,7 @@ impl SimilarityMeasure {
             Self::NormalizedMutualInformation => "normalized_mutual_information",
             Self::CosineSimilarity => "cosine_similarity",
             Self::DistanceCorrelation => "distance_correlation",
+            Self::PearsonCorrelation => "pearson_correlation",
         }
     }
 }
@@ -155,6 +158,9 @@ pub fn score_similarity(
             cosine_similarity(&logical_values(x), &logical_values(y))
         }
         SimilarityMeasure::DistanceCorrelation => distance_correlation(x, y),
+        SimilarityMeasure::PearsonCorrelation => {
+            crate::pearson_correlation(&logical_values(x), &logical_values(y))
+        }
     }
 }
 

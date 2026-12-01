@@ -5,7 +5,7 @@ use fast_vector_similarity::{
 };
 use ndarray::{s, Array1};
 
-const MEASURES: [&str; 8] = [
+const MEASURES: [&str; 9] = [
     "spearman_rho",
     "kendall_tau",
     "approximate_distance_correlation",
@@ -14,6 +14,7 @@ const MEASURES: [&str; 8] = [
     "normalized_mutual_information",
     "cosine_similarity",
     "distance_correlation",
+    "pearson_correlation",
 ];
 
 fn reversed_storage(values: &[f64]) -> Array1<f64> {

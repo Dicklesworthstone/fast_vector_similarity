@@ -46,7 +46,7 @@ class HoeffdingTests(unittest.TestCase):
             params["similarity_measure"] = selection
         result = json.loads(fvs.py_compute_vector_similarity_stats(json.dumps(params)))
         self.assertEqual(result["input_vector_dimensions"], len(x))
-        self.assertEqual(len(result), 2 if selection == MEASURE else 9)
+        self.assertEqual(len(result), 2 if selection == MEASURE else 10)
         self.assertIn(MEASURE, result)
         return result
 
@@ -57,7 +57,7 @@ class HoeffdingTests(unittest.TestCase):
         result = json.loads(fvs.py_compute_bootstrapped_similarity_stats(json.dumps(params)))
         self.assertEqual(result["sample_size"], size)
         self.assertEqual(result["number_of_bootstraps"], 8)
-        self.assertEqual(len(result), 4 if selection == MEASURE else 18)
+        self.assertEqual(len(result), 4 if selection == MEASURE else 20)
         self.assertIn(MEASURE, result)
         self.assertIn(STDEV, result)
         return result

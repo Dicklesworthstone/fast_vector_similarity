@@ -9,7 +9,8 @@ import fast_vector_similarity as fvs
 
 MEASURES = ["spearman_rho", "kendall_tau", "approximate_distance_correlation",
             "jensen_shannon_dependency_measure", "hoeffding_d",
-            "normalized_mutual_information", "cosine_similarity", "distance_correlation"]
+            "normalized_mutual_information", "cosine_similarity", "distance_correlation",
+            "pearson_correlation"]
 
 
 def bootstrap(**options):

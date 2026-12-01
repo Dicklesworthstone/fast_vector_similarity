@@ -20,6 +20,8 @@ pub(crate) mod persistence;
 /// compensated norm. Subsequent queries need only the compensated dot product
 /// and cached norm; neither corpus conversion nor normalization is repeated.
 /// Scaling takes place in the owned matrix, without retaining another raw copy.
+/// For Pearson, range scaling and mean centering take place once per row.
+/// Scoring uses the same compensated dot product as cosine.
 /// For Spearman, construction replaces rows with centered average ranks and
 /// caches their norms. Each subsequent query is ranked once; candidate scoring
 /// is an O(dimensions) dot product with no repeated sorting or row allocation.
@@ -57,7 +59,7 @@ enum Corpus {
 
 impl SimilarityIndex {
     /// Take ownership of candidate rows and prepare them for repeated search.
-    /// Construction costs O(rows * dimensions) for cosine and
+    /// Construction costs O(rows * dimensions) for cosine and Pearson, and
     /// O(rows * dimensions * log dimensions) for Spearman. Both replace the
     /// owned coordinates in place and retain one additional norm per row.
     /// NMI and JSD construction costs O(rows * dimensions) plus fixed-size
@@ -81,25 +83,15 @@ impl SimilarityIndex {
                 measure,
             };
         }
-        let prepared_norms = if measure == SimilarityMeasure::CosineSimilarity {
-            Some(
-                candidates
-                    .axis_iter_mut(Axis(0))
-                    .into_par_iter()
-                    .map(prepare_cosine)
-                    .collect(),
-            )
-        } else if measure == SimilarityMeasure::SpearmanRho {
-            Some(
-                candidates
-                    .axis_iter_mut(Axis(0))
-                    .into_par_iter()
-                    .map(prepare_spearman)
-                    .collect(),
-            )
-        } else {
-            None
+        let prepare_row: Option<fn(ndarray::ArrayViewMut1<'_, f64>) -> f64> = match measure {
+            SimilarityMeasure::CosineSimilarity => Some(prepare_cosine),
+            SimilarityMeasure::PearsonCorrelation => Some(crate::cosine::prepare_centered_in_place),
+            SimilarityMeasure::SpearmanRho => Some(prepare_spearman),
+            _ => None,
         };
+        let prepared_norms = prepare_row.map(|prepare| {
+            candidates.axis_iter_mut(Axis(0)).into_par_iter().map(prepare).collect()
+        });
         Self {
             corpus: Corpus::Coordinates {
                 candidates,

@@ -18,7 +18,7 @@ MEASURE = "distance_correlation"
 ALL_MEASURES = {
     "spearman_rho", "kendall_tau", "approximate_distance_correlation",
     "jensen_shannon_dependency_measure", "hoeffding_d",
-    "normalized_mutual_information", "cosine_similarity", MEASURE,
+    "normalized_mutual_information", "cosine_similarity", "pearson_correlation", MEASURE,
 }
 
 
