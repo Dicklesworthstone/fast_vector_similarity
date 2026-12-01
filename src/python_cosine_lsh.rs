@@ -1,0 +1,79 @@
+//! Python access to approximate cosine search over a prepared corpus.
+use crate::{python_index, python_stats, CosineLshError, CosineLshIndex};
+use pyo3::{exceptions::PyValueError, prelude::*};
+
+fn size(value: Option<&PyAny>, name: &str, default: usize) -> PyResult<usize> {
+    value.map_or(Ok(default), |value| python_index::nonnegative_size(value, name))
+}
+
+fn error(err: CosineLshError) -> PyErr {
+    PyValueError::new_err(err.to_string())
+}
+
+/// Build a random-hyperplane index over a CosineIndex or cosine SimilarityIndex.
+/// Defaults to 8 tables, 12 bits per table and seed 0. Returned scores are
+/// exact within the selected buckets. A true nearest neighbor can be missed.
+#[pyclass(name = "CosineLshIndex", module = "fast_vector_similarity", frozen)]
+pub(crate) struct PyCosineLshIndex {
+    inner: CosineLshIndex,
+}
+
+#[pymethods]
+impl PyCosineLshIndex {
+    #[new]
+    #[pyo3(signature = (index, *, tables=None, bits=None, seed=None))]
+    fn new(py: Python<'_>, index: &PyAny, tables: Option<&PyAny>, bits: Option<&PyAny>,
+           seed: Option<&PyAny>) -> PyResult<Self> {
+        let index = python_index::prepared_index(index)?;
+        let tables = size(tables, "tables", 8)?;
+        let bits = size(bits, "bits", 12)?;
+        let seed = python_stats::seed(seed)?.unwrap_or(0);
+        py.allow_threads(|| CosineLshIndex::from_index(index, tables, bits, seed))
+            .map(|inner| Self { inner }).map_err(error)
+    }
+
+    fn __len__(&self) -> usize { self.inner.len() }
+    #[getter]
+    fn dimensions(&self) -> usize { self.inner.dimensions() }
+    #[getter]
+    fn tables(&self) -> usize { self.inner.tables() }
+    #[getter]
+    fn bits(&self) -> usize { self.inner.bits() }
+    #[getter]
+    fn seed(&self) -> u64 { self.inner.seed() }
+
+    /// Return a CandidateSelection with original corpus row IDs. Additional
+    /// probes visit buckets across individual hyperplane boundaries.
+    #[pyo3(signature = (query, *, probes_per_table=None))]
+    fn candidates(&self, py: Python<'_>, query: &PyAny, probes_per_table: Option<&PyAny>)
+        -> PyResult<python_index::PyCandidateSelection> {
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        let query = python_index::vector(py, query, "query")?;
+        py.allow_threads(|| self.inner.candidates(&query, probes))
+            .map(python_index::PyCandidateSelection::from_inner).map_err(error)
+    }
+
+    /// Return one reusable shortlist per query, in input order.
+    #[pyo3(signature = (queries, *, probes_per_table=None))]
+    fn candidates_many(&self, py: Python<'_>, queries: &PyAny, probes_per_table: Option<&PyAny>)
+        -> PyResult<Vec<python_index::PyCandidateSelection>> {
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        let queries = python_index::matrix(py, queries, "queries", Some(self.dimensions()))?;
+        py.allow_threads(|| self.inner.candidates_many(&queries, probes))
+            .map(|rows| rows.into_iter().map(python_index::PyCandidateSelection::from_inner).collect())
+            .map_err(error)
+    }
+
+    /// Rank the shortlisted rows by exact cosine similarity.
+    #[pyo3(signature = (query, k=None, *, probes_per_table=None, min_score=None, exclude_index=None))]
+    fn top_k(&self, py: Python<'_>, query: &PyAny, k: Option<&PyAny>, probes_per_table: Option<&PyAny>,
+             min_score: Option<&PyAny>, exclude_index: Option<&PyAny>) -> PyResult<Vec<(usize, f64)>> {
+        let query = python_index::vector(py, query, "query")?;
+        let k = size(k, "k", 10)?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        let minimum = python_index::minimum_score(min_score)?;
+        let excluded = python_index::optional_index(exclude_index, "exclude_index")?;
+        py.allow_threads(|| self.inner.top_k(&query, k, probes, minimum, excluded))
+            .map(python_index::matches).map_err(error)
+    }
+}

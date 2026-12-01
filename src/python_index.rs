@@ -245,6 +245,10 @@ pub(crate) struct PyCandidateSelection {
     inner: CandidateSelection,
 }
 
+impl PyCandidateSelection {
+    pub(crate) fn from_inner(inner: CandidateSelection) -> Self { Self { inner } }
+}
+
 #[pymethods]
 impl PyCandidateSelection {
     #[new]

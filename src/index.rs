@@ -13,6 +13,10 @@ use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
 use std::sync::Arc;
 
+#[path = "cosine_lsh.rs"]
+mod cosine_lsh;
+pub use cosine_lsh::{CosineLshError, CosineLshIndex};
+
 #[path = "index_io.rs"]
 pub(crate) mod persistence;
 

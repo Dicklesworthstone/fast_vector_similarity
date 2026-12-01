@@ -1280,6 +1280,38 @@ the bundled Shakespeare embeddings and a seeded synthetic corpus, verifies
 rankings against both the existing API and NumPy, and reports index construction
 separately from query latency. Its preencoded JSON baseline excludes serialization.
 
+### Approximate nearest-neighbor retrieval for cosine embeddings
+
+For repeated queries against a large cosine corpus, `CosineLshIndex` builds
+random-hyperplane hash tables over an existing prepared index. Queries visit
+selected buckets and deduplicate the original row IDs. The final ranking uses
+exact cosine scores within that shortlist. A true nearest neighbor can fall
+outside it.
+
+```python
+cosine = fvs.CosineIndex.load("embeddings.fvs")
+lookup = fvs.CosineLshIndex(cosine, tables=8, bits=12, seed=42)
+neighbors = lookup.top_k(query, 10, probes_per_table=4)
+
+# Reuse the candidate IDs to rerank with a different measure on the same rows.
+shortlists = lookup.candidates_many(queries, probes_per_table=4)
+ranked = spearman_index.top_k_many(queries, 10, candidate_indices_by_query=shortlists)
+```
+
+One probe visits the matching bucket in each table. Each additional probe flips
+one bit, starting with the hyperplane nearest the query, up to `bits + 1`
+buckets per table. Increasing probes on a fixed index can only add candidates.
+More bits generally make individual buckets smaller. More tables cost build
+time and memory but give neighbors more opportunities to collide. Use exhaustive
+`CosineIndex.top_k` to measure recall on representative queries.
+
+The default is 8 tables of 12 bits with seed 0. Rust exposes
+`CosineLshIndex::from_index`, `candidates`, `candidates_many`, and `top_k`.
+The index shares the prepared cosine coordinates and stores the hyperplanes
+plus one signature and row ID per valid row per table. Zero or nonfinite rows
+have no postings. A saved cosine snapshot and the same parameters can rebuild
+the candidate index.
+
 ### Reusable indexes for every similarity measure
 
 Build a `SimilarityIndex` once when a corpus will serve multiple queries. It owns

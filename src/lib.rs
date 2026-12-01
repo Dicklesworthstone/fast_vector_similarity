@@ -6,6 +6,7 @@ mod histogram;
 mod index;
 mod kendall;
 mod pairwise;
+mod python_cosine_lsh;
 mod python_density;
 mod python_index;
 mod python_index_reader;
@@ -28,7 +29,7 @@ mod streaming;
 
 pub use cosine::{cosine_similarity, pearson_correlation};
 pub use cosine_index::CosineIndex;
-pub use index::SimilarityIndex;
+pub use index::{CosineLshError, CosineLshIndex, SimilarityIndex};
 pub use index::persistence::{
     dbscan_file, PairwiseFileEdges, ScoreFileEdges, SimilarityEdge,
     silhouette_samples_file, silhouette_score_file, silhouette_scores_file,
@@ -694,6 +695,7 @@ fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(python_density::dbscan_file, m)?)?;
     m.add_class::<python_index::PyCandidateSelection>()?;
     m.add_class::<python_index::PyCosineIndex>()?;
+    m.add_class::<python_cosine_lsh::PyCosineLshIndex>()?;
     m.add_class::<python_index::PySimilarityIndex>()?;
     m.add_class::<python_index_reader::PySimilarityIndexReader>()?;
     m.add_class::<python_index_writer::PySimilarityIndexWriter>()?;
