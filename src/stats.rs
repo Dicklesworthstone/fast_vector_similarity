@@ -1,10 +1,11 @@
 //! Shared metric dispatch and reproducible, numerical bootstrap evaluation.
 
 use crate::{
-    approximate_distance_correlation_with_rng, cosine_similarity, distance_correlation,
-    compute_average_and_stdev_of_25th_to_75th_percentile_func, exact_hoeffdings_d_func,
-    has_non_finite, jensen_shannon_dependency_measure_with_rng, kendall_tau, logical_values,
-    normalized_mutual_information, spearman_rho,
+    approximate_distance_correlation_with_rng, average_rank_from_iter,
+    compute_average_and_stdev_of_25th_to_75th_percentile_func, cosine_similarity,
+    distance_correlation, exact_hoeffdings_d_func, has_non_finite, histogram, hoeffding,
+    jensen_shannon_dependency_measure_with_rng, kendall_tau, logical_values,
+    normalized_mutual_information, spearman, spearman_rho,
 };
 use ndarray::Array1;
 use rand::{
@@ -166,6 +167,100 @@ fn selected_measures(selection: Option<&str>) -> Vec<SimilarityMeasure> {
     }
 }
 
+/// A pair of compatible measures shares preparation within one task. Keeping
+/// each group together avoids retaining caches across unrelated metrics and
+/// avoids locks between parallel metric tasks. Single-measure requests continue
+/// to use the scalar kernels without allocating unused prepared data.
+#[derive(Clone, Copy)]
+enum ScoreTask {
+    Single {
+        slot: usize,
+        measure: SimilarityMeasure,
+    },
+    Ranked { spearman: usize, hoeffding: usize },
+    Histogram { nmi: usize, jsd: usize },
+}
+
+struct TaskScores {
+    first: (usize, f64),
+    second: Option<(usize, f64)>,
+}
+
+impl TaskScores {
+    fn write(self, scores: &mut [f64]) {
+        scores[self.first.0] = self.first.1;
+        if let Some((slot, score)) = self.second {
+            scores[slot] = score;
+        }
+    }
+}
+
+impl ScoreTask {
+    /// The caller validates equal-length, nonempty, finite observations once
+    /// before planning or resampling. Ranking and binning preserve logical
+    /// array order; random metrics still use their existing named streams.
+    fn evaluate(&self, x: &Array1<f64>, y: &Array1<f64>, seed: u64) -> TaskScores {
+        match *self {
+            Self::Single { slot, measure } => TaskScores {
+                first: (slot, score_similarity(x, y, measure, Some(seed))),
+                second: None,
+            },
+            Self::Ranked { spearman, hoeffding } => {
+                let r = Array1::from(average_rank_from_iter(x.iter().copied()));
+                let s = Array1::from(average_rank_from_iter(y.iter().copied()));
+                TaskScores {
+                    first: (
+                        spearman,
+                        spearman::correlation_from_average_ranks(
+                            r.as_slice().unwrap(),
+                            s.as_slice().unwrap(),
+                        ),
+                    ),
+                    second: Some((hoeffding, hoeffding::score_from_ranks(&r, &s))),
+                }
+            }
+            Self::Histogram { nmi, jsd } => {
+                let (nmi_score, jsd_score) = match (
+                    histogram::PreparedHistogram::new(x.view()),
+                    histogram::PreparedHistogram::new(y.view()),
+                ) {
+                    (Some(x), Some(y)) => {
+                        (x.nmi(&y), x.jsd_with_rng(&y, &mut jsd_rng(Some(seed))))
+                    }
+                    _ => (f64::NAN, f64::NAN),
+                };
+                TaskScores {
+                    first: (nmi, nmi_score),
+                    second: Some((jsd, jsd_score)),
+                }
+            }
+        }
+    }
+}
+
+fn score_tasks(measures: &[SimilarityMeasure]) -> Vec<ScoreTask> {
+    use SimilarityMeasure::*;
+    let position = |measure| measures.iter().position(|&selected| selected == measure);
+    let ranks = position(SpearmanRho).zip(position(HoeffdingD));
+    let histograms =
+        position(NormalizedMutualInformation).zip(position(JensenShannonDependencyMeasure));
+    measures
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, &measure)| match (measure, ranks, histograms) {
+            (SpearmanRho, Some((spearman, hoeffding)), _) => {
+                Some(ScoreTask::Ranked { spearman, hoeffding })
+            }
+            (HoeffdingD, Some(_), _) => None,
+            (JensenShannonDependencyMeasure, _, Some((nmi, jsd))) => {
+                Some(ScoreTask::Histogram { nmi, jsd })
+            }
+            (NormalizedMutualInformation, _, Some(_)) => None,
+            _ => Some(ScoreTask::Single { slot, measure }),
+        })
+        .collect()
+}
+
 pub(crate) fn vector_stats(
     x: &Array1<f64>,
     y: &Array1<f64>,
@@ -176,19 +271,18 @@ pub(crate) fn vector_stats(
     let invalid = x.is_empty() || has_non_finite(x.iter().chain(y.iter()));
     let seed = seed.unwrap_or_else(rand::random);
     let measures = selected_measures(selection);
-    let scores: Vec<_> = measures
-        .par_iter()
-        .map(|&measure| {
-            let score = if invalid {
-                f64::NAN
-            } else {
-                score_similarity(x, y, measure, Some(seed))
-            };
-            (measure, score)
-        })
-        .collect();
+    let mut scores = vec![f64::NAN; measures.len()];
+    if !invalid {
+        let completed: Vec<_> = score_tasks(&measures)
+            .par_iter()
+            .map(|task| task.evaluate(x, y, seed))
+            .collect();
+        for task in completed {
+            task.write(&mut scores);
+        }
+    }
     let mut result = json!({ "input_vector_dimensions": x.len() });
-    for (measure, score) in scores {
+    for (measure, score) in measures.iter().zip(scores) {
         result[measure.as_str()] = json!(score);
     }
     result
@@ -359,6 +453,7 @@ fn bootstrap_stats_impl(
     }
 
     let seed = seed.unwrap_or_else(rand::random);
+    let tasks = score_tasks(&measures);
     // A compact numerical matrix replaces a JSON object (and its string keys)
     // for every replicate. Bound the number of outer tasks: metrics can invoke
     // nested Rayon sorting, so one task per replicate could keep many sampled
@@ -391,8 +486,9 @@ fn bootstrap_stats_impl(
                     *sampled_x = x[source];
                     *sampled_y = y[source];
                 }
-                for (slot, &measure) in row.iter_mut().zip(&measures) {
-                    *slot = score_similarity(&sampled_x, &sampled_y, measure, Some(replicate_seed));
+                for task in &tasks {
+                    task.evaluate(&sampled_x, &sampled_y, replicate_seed)
+                        .write(row);
                 }
             }
         });

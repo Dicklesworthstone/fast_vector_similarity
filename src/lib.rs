@@ -309,10 +309,6 @@ pub fn approximate_distance_correlation_with_rng<R: rand::Rng + ?Sized>(
     distance_fast::correlation(&logical_values(&x_subset), &logical_values(&y_subset))
 }
 
-fn dot_product(a: &Array1<f64>, b: &Array1<f64>) -> f64 {
-    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
-}
-
 /// Computes Hoeffding's D in O(n log n) time with O(n) storage.
 /// Returns NaN for fewer than five observations or any NaN or infinite value.
 pub fn exact_hoeffdings_d_func(x: &Array1<f64>, y: &Array1<f64>) -> f64 {
@@ -320,34 +316,9 @@ pub fn exact_hoeffdings_d_func(x: &Array1<f64>, y: &Array1<f64>) -> f64 {
     if x.len() < 5 || has_non_finite(x.iter().chain(y.iter())) {
         return f64::NAN;
     }
-    let n = x.len() as f64;
     let r = Array1::from(average_rank(&logical_values(x)));
     let s = Array1::from(average_rank(&logical_values(y)));
-
-    // Precompute necessary arrays
-    let r_minus = &r - 1.0;
-    let s_minus = &s - 1.0;
-
-    let q = hoeffding::joint_ranks(&r, &s);
-    let q_minus = &q - 1.0;
-
-    let d1 = q_minus.mapv(|v| v * (v - 1.0)).sum();
-    let r_component = r_minus.mapv(|v| v * (v - 1.0));
-    let s_component = s_minus.mapv(|v| v * (v - 1.0));
-
-    let d2 = dot_product(&r_component, &s_component);
-    let r_minus2 = &r - 2.0;
-    let s_minus2 = &s - 2.0;
-    let d3 = r_minus2
-        .iter()
-        .zip(s_minus2.iter())
-        .zip(q_minus.iter())
-        .map(|((&a, &b), &c)| a * b * c)
-        .sum::<f64>();
-
-    let denom = n * (n - 1.0) * (n - 2.0) * (n - 3.0) * (n - 4.0);
-    let numerator = 30.0 * ((n - 2.0) * (n - 3.0) * d1 + d2 - 2.0 * (n - 2.0) * d3);
-    numerator / denom
+    hoeffding::score_from_ranks(&r, &s)
 }
 
 /// Returns NaN for empty inputs, any NaN or infinite observation, or zero total

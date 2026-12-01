@@ -2,6 +2,32 @@
 
 use ndarray::ArrayViewMut1;
 
+/// Score already-computed average ranks without allocating centered copies.
+/// Callers validate the original observations before ranking. Each subtraction,
+/// accumulation, square root, and division follows the prepared scalar path,
+/// preserving its exact scores and undefined-constant convention.
+pub(crate) fn correlation_from_average_ranks(x: &[f64], y: &[f64]) -> f64 {
+    assert_eq!(x.len(), y.len());
+    if x.len() < 2 {
+        return f64::NAN;
+    }
+    let mean_rank = (x.len() as f64 + 1.0) / 2.0;
+    let mut variance_x = 0.0;
+    let mut variance_y = 0.0;
+    let mut covariance = 0.0;
+    for (&x, &y) in x.iter().zip(y) {
+        let x = x - mean_rank;
+        let y = y - mean_rank;
+        variance_x += x * x;
+        variance_y += y * y;
+        covariance += x * y;
+    }
+    if variance_x == 0.0 || variance_y == 0.0 {
+        return f64::NAN;
+    }
+    (covariance / variance_x.sqrt() / variance_y.sqrt()).clamp(-1.0, 1.0)
+}
+
 /// Compute Pearson correlation of average ranks using the same preparation and
 /// dot-product kernel as raw batch search and prepared indexes.
 pub(crate) fn correlation(x: &[f64], y: &[f64]) -> f64 {

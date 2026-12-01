@@ -37,6 +37,13 @@ Several enhancements have been introduced for optimal efficiency:
 - **Efficient Algorithms**: Algorithms like merge sort are used for inversion counting, which improves the speed of measures like Kendall's Tau.
 - **Vectorized Operations**: Many functions leverage vectorized operations using the `ndarray` crate to maximize performance in Rust.
 
+All-measure scalar and bootstrap requests share compatible preparation:
+Spearman and Hoeffding reuse one pair of average-rank arrays, while NMI and JSD
+reuse discretized labels and marginal statistics. Single-measure requests keep
+their scalar paths. The shared work preserves metric-specific random streams,
+logical observation order, undefined-value conventions, and bootstrap summaries
+and intervals.
+
 ### Benchmarking and Verification
 
 The library now includes a benchmarking suite that verifies the correctness of the numerical results while measuring performance gains from recent improvements. This ensures that any changes in computational speed do not affect accuracy (except in intended changes like the Jensen-Shannon measure).

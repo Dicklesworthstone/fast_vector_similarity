@@ -3,6 +3,40 @@
 use ndarray::Array1;
 use rayon::prelude::*;
 
+/// Evaluate Hoeffding's D from validated average ranks. Keeping this separate
+/// from ranking lets multi-measure statistics share the same ranks with
+/// Spearman correlation. The arithmetic order matches the scalar API.
+pub(crate) fn score_from_ranks(r: &Array1<f64>, s: &Array1<f64>) -> f64 {
+    assert_eq!(r.len(), s.len());
+    if r.len() < 5 {
+        return f64::NAN;
+    }
+    let n = r.len() as f64;
+    let r_minus = r - 1.0;
+    let s_minus = s - 1.0;
+    let q = joint_ranks(r, s);
+    let q_minus = &q - 1.0;
+    let d1 = q_minus.mapv(|v| v * (v - 1.0)).sum();
+    let r_component = r_minus.mapv(|v| v * (v - 1.0));
+    let s_component = s_minus.mapv(|v| v * (v - 1.0));
+    let d2 = r_component
+        .iter()
+        .zip(s_component.iter())
+        .map(|(&x, &y)| x * y)
+        .sum::<f64>();
+    let r_minus2 = r - 2.0;
+    let s_minus2 = s - 2.0;
+    let d3 = r_minus2
+        .iter()
+        .zip(s_minus2.iter())
+        .zip(q_minus.iter())
+        .map(|((&a, &b), &c)| a * b * c)
+        .sum::<f64>();
+    let denom = n * (n - 1.0) * (n - 2.0) * (n - 3.0) * (n - 4.0);
+    let numerator = 30.0 * ((n - 2.0) * (n - 3.0) * d1 + d2 - 2.0 * (n - 2.0) * d3);
+    numerator / denom
+}
+
 struct Fenwick {
     counts: Vec<usize>,
 }
