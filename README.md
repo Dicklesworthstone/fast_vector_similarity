@@ -1310,6 +1310,48 @@ Use `cosine_index.as_ref()` to borrow a `CosineIndex` as a `SimilarityIndex`.
 Metric mismatches return `StreamingSearchError::IndexMeasureMismatch`; dimension,
 filter, and row-count errors keep the existing streaming error types.
 
+### Starting a stream from prepared query indexes
+
+`StreamingTopKMany.from_index` starts a search from the rows of a prepared
+query index. `StreamingTopK.from_index` selects one query row, defaulting to
+row zero. The query index determines the measure and dimensions. This lets
+saved query corpora search candidate files or shards without reconstructing
+the original query vectors or loading all candidates together.
+
+```python
+import fast_vector_similarity as fvs
+
+queries = fvs.SimilarityIndex.load("queries.fvs")
+search = fvs.StreamingTopKMany.from_index(queries, 10, seed=42)
+
+for path in ["candidates-0.fvs", "candidates-1.fvs"]:
+    search.add_file(path, chunk_rows=512)
+
+matches_by_query = search.matches()
+
+# Select a single row from the same prepared query corpus.
+single = fvs.StreamingTopK.from_index(queries, 10, query_row=0, seed=42)
+single.add_file("candidates-0.fvs", chunk_rows=512)
+```
+
+Both constructors accept `SimilarityIndex` and `CosineIndex`. They copy cached
+query coordinates/ranks or histogram labels and marginals directly into owned
+stream state, without repeating the cached preparation. The source index can
+then be released; the stream is independent of its lifetime. Raw-only index
+representations use the usual query preparation, including the full-data
+distance-correlation cache. Storage depends on the query batch and retained
+top-k matches, plus the current candidate block.
+
+All existing raw-block, prepared-index, file, filtering, and global row-ID
+contracts continue to apply. With a deterministic measure or explicit seed,
+results match a stream constructed from the original raw query rows. A
+many-query source may have zero rows while retaining its declared dimension;
+a single-query source must contain the selected row, even when `k=0`.
+
+Rust exposes `StreamingTopKMany::from_index(&queries, k, seed)` and
+`StreamingTopK::from_index(&queries, query_row, k, seed)`. The single-query
+constructor returns `Result<_, SearchError>` for an out-of-bounds query row.
+
 ### Searching saved indexes with bounded memory
 
 `StreamingTopK.add_file(path)` and `StreamingTopKMany.add_file(path)` search a

@@ -39,6 +39,12 @@ impl<'a> PreparedHoeffding<'a> {
         Some(Self { ranks })
     }
 
+    /// Retain average ranks independently of their source index. Copy borrowed
+    /// ranks once; already owned ranks move without copying or re-ranking.
+    pub(crate) fn into_owned(self) -> PreparedHoeffding<'static> {
+        PreparedHoeffding { ranks: Cow::Owned(self.ranks.into_owned()) }
+    }
+
     /// Rank one raw candidate without first copying its coordinates.
     pub(crate) fn score(&self, values: ArrayView1<'_, f64>) -> f64 {
         assert_eq!(self.ranks.len(), values.len());
@@ -189,7 +195,8 @@ impl Fenwick {
 /// original observation order. Average ranks lie in [1, n], and distinct rank
 /// groups differ by at least one. Truncating a rank to usize therefore preserves
 /// its strict order and tie groups, without an additional compression sort.
-pub(crate) fn joint_ranks(r: &Array1<f64>, s: &Array1<f64>) -> Array1<f64> {
+#[cfg(test)]
+fn joint_ranks(r: &Array1<f64>, s: &Array1<f64>) -> Array1<f64> {
     joint_rank_views(r.view(), s.view())
 }
 

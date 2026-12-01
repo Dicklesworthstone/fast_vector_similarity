@@ -64,6 +64,30 @@ impl PyStreamingTopK {
         })
     }
 
+    /// Start from one saved query row of a SimilarityIndex or CosineIndex.
+    ///
+    /// query_row defaults to the first row. The metric and dimensions are
+    /// inferred from the index. Cached query data is copied once without
+    /// repeating preparation; the source index is not retained. Numerical
+    /// work releases the GIL. Row validation still runs for k=0.
+    #[staticmethod]
+    #[pyo3(signature = (index, k, query_row=None, *, seed=None))]
+    fn from_index(
+        py: Python<'_>,
+        index: &PyAny,
+        k: &PyAny,
+        query_row: Option<&PyAny>,
+        seed: Option<&PyAny>,
+    ) -> PyResult<Self> {
+        let index = python_index::prepared_index(index)?;
+        let k = python_index::nonnegative_size(k, "k")?;
+        let query_row = python_index::optional_index(query_row, "query_row")?.unwrap_or(0);
+        let seed = python_stats::seed(seed)?;
+        py.allow_threads(|| StreamingTopK::from_index(index, query_row, k, seed))
+            .map(|inner| Self { inner })
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
     /// Append candidate rows with the query's number of coordinates.
     ///
     /// Inputs are copied in logical order before computation. A rejected block
@@ -233,6 +257,28 @@ impl PyStreamingTopKMany {
         let seed = python_stats::seed(seed)?;
         Ok(Self {
             inner: py.allow_threads(|| StreamingTopKMany::new(queries, k, measure, seed)),
+        })
+    }
+
+    /// Start from every saved query row of a SimilarityIndex or CosineIndex.
+    ///
+    /// Query order, metric, and dimensions are inherited from the index,
+    /// including for an empty query set. Cached coordinates, ranks, and
+    /// histograms are copied once without repeating preparation. The source
+    /// index may be released after this call; numerical work releases the GIL.
+    #[staticmethod]
+    #[pyo3(signature = (index, k, *, seed=None))]
+    fn from_index(
+        py: Python<'_>,
+        index: &PyAny,
+        k: &PyAny,
+        seed: Option<&PyAny>,
+    ) -> PyResult<Self> {
+        let index = python_index::prepared_index(index)?;
+        let k = python_index::nonnegative_size(k, "k")?;
+        let seed = python_stats::seed(seed)?;
+        Ok(Self {
+            inner: py.allow_threads(|| StreamingTopKMany::from_index(index, k, seed)),
         })
     }
 

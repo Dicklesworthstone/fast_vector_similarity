@@ -154,6 +154,35 @@ impl StreamingTopK {
         }
     }
 
+    /// Own one query row's cached representation from an immutable index.
+    ///
+    /// The metric and dimensions come from the query index. Cached coordinates,
+    /// ranks, and histograms are copied without normalizing, ranking, or binning
+    /// them again. Raw-only metrics prepare the selected row once. The source
+    /// index can be dropped after this call; later appends need no raw query.
+    /// Row bounds are checked even for k = 0 or an undefined query.
+    pub fn from_index(
+        queries: &SimilarityIndex,
+        query_row: usize,
+        k: usize,
+        seed: Option<u64>,
+    ) -> Result<Self, SearchError> {
+        if query_row >= queries.len() {
+            return Err(SearchError::QueryIndexOutOfBounds {
+                index: query_row,
+                query_count: queries.len(),
+            });
+        }
+        Ok(Self {
+            scorer: queries.query_scorer(query_row, seed).into_owned(),
+            dimensions: queries.dimensions(),
+            k,
+            measure: queries.measure(),
+            rows_seen: 0,
+            best: Vec::new(),
+        })
+    }
+
     /// Scan the next block and update the best matches seen so far.
     ///
     /// Every block must have the query's number of columns, including empty
@@ -422,6 +451,31 @@ impl StreamingTopKMany {
             measure,
             rows_seen: 0,
             best: vec![Vec::new(); queries.nrows()],
+        }
+    }
+
+    /// Own all query rows from a prepared or loaded index, in their saved order.
+    ///
+    /// Cached coordinates, ranks, and histograms are copied once without
+    /// repeating their preparation or reconstructing the raw query corpus.
+    /// Raw-only metrics prepare each row once. The index supplies the measure
+    /// and dimensions, including when it contains no queries, and can be
+    /// released after this call. Persistent storage remains O(q * (d + k)).
+    /// Seeds use each candidate's global row ID, exactly as in [`Self::new`].
+    pub fn from_index(
+        queries: &SimilarityIndex,
+        k: usize,
+        seed: Option<u64>,
+    ) -> Self {
+        let scorers = (0..queries.len()).into_par_iter()
+            .map(|row| queries.query_scorer(row, seed).into_owned()).collect();
+        Self {
+            scorers,
+            dimensions: queries.dimensions(),
+            k,
+            measure: queries.measure(),
+            rows_seen: 0,
+            best: vec![Vec::new(); queries.len()],
         }
     }
 

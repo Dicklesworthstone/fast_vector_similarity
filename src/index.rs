@@ -170,7 +170,8 @@ impl SimilarityIndex {
 
     // Prepared query rows are borrowed where possible. Raw-only metrics and
     // noncontiguous coordinate rows copy at most one row per active worker.
-    fn query_scorer(&self, row: usize, seed: Option<u64>) -> QueryScorer<'_> {
+    // Callers validate the row before obtaining its scorer.
+    pub(crate) fn query_scorer(&self, row: usize, seed: Option<u64>) -> QueryScorer<'_> {
         match &self.corpus {
             Corpus::Coordinates { candidates, prepared_norms } => match prepared_norms {
                 Some(norms) => QueryScorer::from_prepared_coordinates(

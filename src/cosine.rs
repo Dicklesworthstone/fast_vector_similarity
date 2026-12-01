@@ -141,6 +141,15 @@ impl<'a> PreparedCosine<'a> {
         Some(Self { coordinates, norm })
     }
 
+    /// Retain prepared coordinates after their source index is released.
+    /// Already owned coordinates move without copying or normalization.
+    pub(crate) fn into_owned(self) -> PreparedCosine<'static> {
+        PreparedCosine {
+            coordinates: Cow::Owned(self.coordinates.into_owned()),
+            norm: self.norm,
+        }
+    }
+
     pub(crate) fn score_centered(&self, values: ArrayView1<'_, f64>) -> f64 {
         let Some(centering) = Centering::new(values) else {
             return f64::NAN;

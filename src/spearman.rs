@@ -84,6 +84,15 @@ impl<'a> PreparedSpearman<'a> {
         Some(Self { ranks, norm })
     }
 
+    /// Retain centered ranks after their source index is released, without
+    /// ranking or centering again. Already owned ranks move without copying.
+    pub(crate) fn into_owned(self) -> PreparedSpearman<'static> {
+        PreparedSpearman {
+            ranks: Cow::Owned(self.ranks.into_owned()),
+            norm: self.norm,
+        }
+    }
+
     /// Rank a raw candidate once without copying its original coordinates.
     pub(crate) fn score<I>(&self, values: I) -> f64
     where

@@ -22,10 +22,11 @@ pub struct SimilarityMatch {
     pub score: f64,
 }
 
-/// Invalid dimensions or row filters supplied to a filtered search.
+/// Invalid query dimensions, row indices, or search filters.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SearchError {
     QueryDimensionMismatch { expected: usize, actual: usize },
+    QueryIndexOutOfBounds { index: usize, query_count: usize },
     IndexMeasureMismatch { expected: SimilarityMeasure, actual: SimilarityMeasure },
     CandidateIndexOutOfBounds { index: usize, corpus_len: usize },
     ExcludedIndexOutOfBounds { index: usize, corpus_len: usize },
@@ -40,6 +41,10 @@ impl fmt::Display for SearchError {
             Self::QueryDimensionMismatch { expected, actual } => write!(
                 formatter,
                 "query has {actual} coordinates; expected {expected}"
+            ),
+            Self::QueryIndexOutOfBounds { index, query_count } => write!(
+                formatter,
+                "query row index {index} is out of bounds for a query index of length {query_count}"
             ),
             Self::IndexMeasureMismatch { expected, actual } => write!(
                 formatter,
@@ -214,6 +219,28 @@ pub(crate) struct QueryScorer<'a> {
 }
 
 impl<'a> QueryScorer<'a> {
+    /// Retain this scorer independently of borrowed query or index storage.
+    /// Cached coordinates, ranks, and histograms are copied only when borrowed;
+    /// their preparation, seed, and undefined-query state remain unchanged.
+    pub(crate) fn into_owned(self) -> QueryScorer<'static> {
+        let preparation = match self.preparation {
+            QueryPreparation::Invalid => QueryPreparation::Invalid,
+            QueryPreparation::Raw(query) => QueryPreparation::Raw(Cow::Owned(query.into_owned())),
+            QueryPreparation::Cosine(query) => QueryPreparation::Cosine(query.into_owned()),
+            QueryPreparation::Pearson(query) => QueryPreparation::Pearson(query.into_owned()),
+            QueryPreparation::Spearman(query) => QueryPreparation::Spearman(query.into_owned()),
+            QueryPreparation::Hoeffding(query) => QueryPreparation::Hoeffding(query.into_owned()),
+            QueryPreparation::DistanceCorrelation(query) => QueryPreparation::DistanceCorrelation(query),
+            QueryPreparation::Histogram(query) => QueryPreparation::Histogram(Cow::Owned(query.into_owned())),
+        };
+        QueryScorer {
+            measure: self.measure,
+            seed: self.seed,
+            preparation,
+            valid_query: self.valid_query,
+        }
+    }
+
     pub(crate) fn new(
         query: &'a Array1<f64>,
         measure: SimilarityMeasure,
