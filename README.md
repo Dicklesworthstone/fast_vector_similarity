@@ -1861,6 +1861,17 @@ Rust exposes `add_block_with_options`, `add_index_with_options`,
 `add_reader_with_options`, and `add_file_with_options` with one
 `SearchOptions` per query.
 
+When multiple active queries rerank a raw block using cosine, Pearson,
+Spearman, Hoeffding, NMI, or JSD, their shortlists share one preparation of the
+eligible candidate union. Overlapping IDs are deduplicated while collecting
+that union, so temporary ID storage grows with unique eligible rows. Sparse
+shortlists copy and prepare only those rows; an unrestricted active query
+uses the complete block. Each query still scores only its own eligible IDs,
+and exclusions, sampled streams, and tie ordering use the original global
+row IDs. Prepared shards retain their existing representations. Shortlist
+query tasks are bounded by the worker count to limit simultaneous metric
+workspaces and ranking heaps.
+
 The common options use the same block-local convention as `StreamingTopK`.
 Per-query self IDs refer to the concatenation of all supplied blocks, matching
 the IDs returned in results. Both exclusions apply together, and all supplied

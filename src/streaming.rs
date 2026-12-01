@@ -65,6 +65,23 @@ enum CandidateBlock<'a> {
     Prepared(&'a SimilarityIndex),
 }
 
+// A shared representation of only the raw rows used by active query
+// shortlists. Selectors retain their original row IDs; this map changes only
+// coordinate lookup. None means the complete logical block was prepared.
+struct ShortlistPreparation {
+    index: SimilarityIndex,
+    original_ids: Option<Vec<usize>>,
+}
+
+impl ShortlistPreparation {
+    fn score(&self, scorer: &QueryScorer<'_>, row: usize, global_row: usize) -> f64 {
+        let stored = self.original_ids.as_ref().map_or(row, |ids| {
+            ids.binary_search(&row).expect("eligible row is in the prepared union")
+        });
+        self.index.score_with_row_id(scorer, stored, global_row)
+    }
+}
+
 impl CandidateBlock<'_> {
     fn rows(self) -> usize {
         match self {
@@ -567,6 +584,9 @@ impl StreamingTopKMany {
 
     /// Rank each query against its own block-local candidate selection. The
     /// optional additional exclusions are global IDs in the full stream.
+    /// Multiple active queries share preparation of their eligible row union
+    /// for cached metrics. Sparse shortlists do not copy the complete block.
+    /// Original row IDs still determine random streams and tie ordering.
     pub fn add_block_with_options(
         &mut self,
         candidates: &Array2<f64>,
@@ -619,8 +639,60 @@ impl StreamingTopKMany {
         block.validate_schema(self.dimensions, self.measure)?;
         self.validate_query_options(block.rows(), options, exclude_indices)?;
         let next = validate_row_count(block.rows(), self.rows_seen)?;
+        let active = |query: usize| self.scorers[query].valid_query
+            && options[query].candidate_count(block.rows()) != 0;
+        let active_count = (0..self.len()).filter(|&query| active(query)).take(2).count();
+        if self.k == 0 || active_count == 0 {
+            self.rows_seen = next;
+            return Ok(());
+        }
+        let prepared = match (block, self.measure) {
+            (CandidateBlock::Raw(candidates), SimilarityMeasure::CosineSimilarity
+            | SimilarityMeasure::PearsonCorrelation
+            | SimilarityMeasure::SpearmanRho
+            | SimilarityMeasure::HoeffdingD
+            | SimilarityMeasure::NormalizedMutualInformation
+            | SimilarityMeasure::JensenShannonDependencyMeasure) if active_count > 1 => {
+                let original_ids = if (0..self.len()).any(|query| {
+                    active(query) && options[query].selection.is_none()
+                }) {
+                    None
+                } else {
+                    // Deduplicate while collecting: overlapping shortlists
+                    // retain O(unique eligible rows) temporary IDs, not one
+                    // ID per query hit. No full-block bitmap is allocated.
+                    let mut union = std::collections::BTreeSet::new();
+                    for (query, option) in options.iter().enumerate().filter(|&(query, _)| active(query)) {
+                        let self_id = exclude_indices.and_then(|ids| ids[query]);
+                        union.extend(option.selection.expect("active queries have a shortlist")
+                            .indices().iter().copied().filter(|&row| {
+                                option.exclude_index != Some(row)
+                                    && self_id != Some(self.rows_seen + row)
+                            }));
+                    }
+                    if union.is_empty() {
+                        self.rows_seen = next;
+                        return Ok(());
+                    }
+                    (union.len() < candidates.nrows()).then(|| union.into_iter().collect::<Vec<_>>())
+                };
+                let owned = match &original_ids {
+                    Some(ids) => Array2::from_shape_fn((ids.len(), candidates.ncols()), |(row, column)| {
+                        candidates[(ids[row], column)]
+                    }),
+                    None => Array2::from_shape_vec(
+                        candidates.dim(), candidates.iter().copied().collect(),
+                    ).expect("logical coordinates preserve the candidate block shape"),
+                };
+                Some(ShortlistPreparation {
+                    index: SimilarityIndex::new(owned, self.measure), original_ids,
+                })
+            }
+            _ => None,
+        };
         rank_shortlist_chunk(
             &mut self.best, &self.scorers, self.k, block, self.rows_seen, 0, options, exclude_indices,
+            prepared.as_ref(),
         );
         self.rows_seen = next;
         Ok(())
@@ -901,6 +973,7 @@ impl StreamingTopKMany {
             rank_shortlist_chunk(
                 &mut staged, &self.scorers, self.k, CandidateBlock::Prepared(chunk),
                 base, offset - base, options, exclude_indices,
+                None,
             );
         })?;
         self.best = staged;
@@ -1175,27 +1248,34 @@ fn rank_shortlist_chunk(
     chunk_start: usize,
     options: &[SearchOptions<'_>],
     exclude_indices: Option<&[Option<usize>]>,
+    prepared: Option<&ShortlistPreparation>,
 ) {
-    if k == 0 || block.rows() == 0 {
+    if k == 0 || block.rows() == 0 || best.is_empty() {
         return;
     }
     let range = chunk_start..chunk_start + block.rows();
     let single = best.len() == 1;
-    best.par_iter_mut().enumerate().for_each(|(query, previous)| {
-        let scorer = &scorers[query];
-        if !scorer.valid_query {
-            return;
-        }
-        let excluded = exclude_indices.and_then(|ids| ids[query])
-            .and_then(|id| id.checked_sub(base));
-        let mut current = select_top_k_range(range.clone(), k, single, options[query], excluded, |row| {
-            block.score(scorer, row - chunk_start, base + row)
-        });
-        if !current.is_empty() {
-            for entry in &mut current {
-                entry.index += base;
+    let workers = rayon::current_num_threads().min(best.len());
+    let chunk_rows = best.len() / workers + usize::from(best.len() % workers != 0);
+    // Bound simultaneously active query heaps even when a metric performs
+    // nested Rayon work; a task retains just one query's heap at a time.
+    best.par_chunks_mut(chunk_rows).enumerate().for_each(|(chunk, results)| {
+        for (within, previous) in results.iter_mut().enumerate() {
+            let query = chunk * chunk_rows + within;
+            let scorer = &scorers[query];
+            if !scorer.valid_query { continue; }
+            let excluded = exclude_indices.and_then(|ids| ids[query])
+                .and_then(|id| id.checked_sub(base));
+            let mut current = select_top_k_range(range.clone(), k, single, options[query], excluded, |row| {
+                prepared.map_or_else(
+                    || block.score(scorer, row - chunk_start, base + row),
+                    |prepared| prepared.score(scorer, row - chunk_start, base + row),
+                )
+            });
+            if !current.is_empty() {
+                for entry in &mut current { entry.index += base; }
+                *previous = merge_best(previous, &current, k);
             }
-            *previous = merge_best(previous, &current, k);
         }
     });
 }
