@@ -33,6 +33,7 @@ pub enum SearchError {
     ExcludedIndexOutOfBounds { index: usize, corpus_len: usize },
     SelectionCorpusMismatch { expected: usize, actual: usize },
     ExclusionCountMismatch { expected: usize, actual: usize },
+    QueryOptionsCountMismatch { expected: usize, actual: usize },
     InvalidMinScore,
 }
 
@@ -66,6 +67,9 @@ impl fmt::Display for SearchError {
             Self::ExclusionCountMismatch { expected, actual } => write!(
                 formatter,
                 "exclude_indices has {actual} entries; expected {expected}, one per query"
+            ),
+            Self::QueryOptionsCountMismatch { expected, actual } => write!(
+                formatter, "received {actual} query filters; expected {expected}, one per query"
             ),
             Self::InvalidMinScore => formatter.write_str("min_score must be finite"),
         }

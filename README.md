@@ -1036,6 +1036,29 @@ seed argument, matching its existing deterministic API. These return
 `SearchError::IndexMeasureMismatch`. Existing saved-index formats are unchanged.
 
 
+For batched reranking, pass `candidate_indices_by_query` to `top_k_many`
+or `top_k_index`. Supply one shortlist per query. Each entry can be a
+sequence of original candidate IDs, a reusable `CandidateSelection`, or
+`None` to search the full index. An empty shortlist yields no matches for
+that query. This lets a first retrieval stage pass distinct candidates to an
+exact scoring stage without first scoring their union.
+
+```python
+index = fvs.CosineIndex([[1, 0], [0, 1], [-1, 0], [1, 0]])
+matches = index.top_k_many(
+    [[1, 0], [-1, 0], [0, 1]], k=2,
+    candidate_indices_by_query=[[3, 0, 3], [1, 2], []],
+)
+assert matches == [[(0, 1.0), (3, 1.0)], [(2, 1.0), (1, 0.0)], []]
+```
+
+Use either `candidate_indices_by_query` or the shared `candidate_indices`.
+Shared and per-query exclusions and the inclusive score threshold still apply.
+Scores, seeded sampling, and tie ordering refer to the original row IDs.
+Rust exposes `SimilarityIndex::top_k_many_with_options` for raw queries and
+`SimilarityIndex::top_k_index_with_options` for prepared queries. Pass a slice
+of `SearchOptions` in query order and the optional per-query exclusions.
+
 ### Scoring two saved indexes in bounded blocks
 
 `ScoreFileTiles(query_path, candidate_path)` computes the rectangular score

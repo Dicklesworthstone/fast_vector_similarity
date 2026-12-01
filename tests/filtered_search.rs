@@ -472,3 +472,51 @@ fn all_options_are_validated_before_empty_or_zero_k_returns() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn query_specific_filters_match_full_score_reference_for_raw_and_prepared_queries() {
+    let corpus = Array2::from_shape_fn((11, 1009), |(row, column)| {
+        ((column * column + (row + 2) * column + row * 3) % 31) as f64
+    });
+    let queries = corpus.slice(s![..;3, ..;-1]).to_owned();
+    let shortlist = CandidateSelection::new(11, [8, 1, 4, 2, 2]).unwrap();
+    let empty = CandidateSelection::new(11, []).unwrap();
+    let alternate = CandidateSelection::new(11, [10, 3, 7, 2, 1]).unwrap();
+    let options = [
+        SearchOptions { selection: Some(&shortlist), exclude_index: Some(8), min_score: None },
+        SearchOptions { selection: Some(&empty), ..Default::default() },
+        SearchOptions { selection: None, min_score: Some(0.0), ..Default::default() },
+        SearchOptions { selection: Some(&alternate), ..Default::default() },
+    ];
+    let exclusions = [Some(1), None, Some(4), None];
+    for measure in SimilarityMeasure::ALL {
+        let index = SimilarityIndex::new(corpus.clone(), measure);
+        let prepared = SimilarityIndex::new(queries.clone(), measure);
+        let mut expected = Vec::new();
+        for (row, &option) in options.iter().enumerate() {
+            let scores = index.scores(&queries.row(row).to_owned(), Some(379));
+            expected.push(reference(
+                &scores, option.selection.map(CandidateSelection::indices),
+                &[option.exclude_index, exclusions[row]], option.min_score, 3,
+            ));
+        }
+        assert_eq!(index.top_k_many_with_options(&queries, 3, Some(379), &options, Some(&exclusions)).unwrap(), expected);
+        assert_eq!(index.top_k_index_with_options(&prepared, 3, Some(379), &options, Some(&exclusions)).unwrap(), expected);
+    }
+}
+
+#[test]
+fn query_specific_filters_validate_every_row_before_empty_results() {
+    let queries = array![[0., 1.], [1., 0.]];
+    let index = SimilarityIndex::new(queries.clone(), SimilarityMeasure::ALL[0]);
+    let invalid = CandidateSelection::new(1, []).unwrap();
+    let options = [SearchOptions::default(), SearchOptions { selection: Some(&invalid), ..Default::default() }];
+    assert!(matches!(index.top_k_many_with_options(&queries, 0, None, &options[..1], None),
+        Err(SearchError::QueryOptionsCountMismatch { expected: 2, actual: 1 })));
+    assert!(matches!(index.top_k_index_with_options(&index, 0, None, &options, None),
+        Err(SearchError::SelectionCorpusMismatch { .. })));
+    let valid = [SearchOptions::default(); 2];
+    assert!(index.top_k_many_with_options(&queries, 0, None, &valid, Some(&[Some(2), None])).is_err());
+    assert!(index.top_k_many_with_options(&Array2::zeros((0, 3)), 0, None, &[], None).is_err());
+    assert!(index.top_k_many_with_options(&Array2::zeros((0, 2)), 0, None, &[], None).unwrap().is_empty());
+}

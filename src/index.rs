@@ -524,6 +524,68 @@ impl SimilarityIndex {
         }))
     }
 
+    /// Rank each raw query against its own candidate selection and score threshold.
+    /// All filters are validated before any scoring. IDs, seeded scores and ties
+    /// match a separate call to [`Self::top_k_filtered`] for each query.
+    pub fn top_k_many_with_options(
+        &self,
+        queries: &Array2<f64>,
+        k: usize,
+        seed: Option<u64>,
+        options: &[SearchOptions<'_>],
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> Result<Vec<Vec<SimilarityMatch>>, SearchError> {
+        validate_dimensions(queries.ncols(), self.dimensions())?;
+        self.rank_rows_with_options(queries.nrows(), k, options, exclude_indices, |row| {
+            QueryScorer::from_owned(queries.row(row).to_owned(), self.measure, seed)
+        })
+    }
+
+    /// Rank prepared queries against separate shortlists. Options correspond to
+    /// query rows and refer to candidate corpus IDs. Optional per-query exclusions
+    /// combine with each option's exclusion. Empty selections yield empty rows.
+    pub fn top_k_index_with_options(
+        &self,
+        queries: &Self,
+        k: usize,
+        seed: Option<u64>,
+        options: &[SearchOptions<'_>],
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> Result<Vec<Vec<SimilarityMatch>>, SearchError> {
+        self.validate_query_index(queries)?;
+        self.rank_rows_with_options(queries.len(), k, options, exclude_indices, |row| {
+            queries.query_scorer(row, seed)
+        })
+    }
+
+    fn rank_rows_with_options<'q>(
+        &self,
+        queries: usize,
+        k: usize,
+        options: &[SearchOptions<'_>],
+        exclude_indices: Option<&[Option<usize>]>,
+        make_scorer: impl Fn(usize) -> QueryScorer<'q> + Sync,
+    ) -> Result<Vec<Vec<SimilarityMatch>>, SearchError> {
+        if options.len() != queries {
+            return Err(SearchError::QueryOptionsCountMismatch {
+                expected: queries, actual: options.len(),
+            });
+        }
+        for option in options {
+            option.validate(self.len())?;
+        }
+        validate_many_exclusions(exclude_indices, queries, self.len())?;
+        Ok(options.par_iter().enumerate().map(|(row, &option)| {
+            if k == 0 || option.candidate_count(self.len()) == 0 {
+                return Vec::new();
+            }
+            self.top_k_scorer(
+                &make_scorer(row), k, queries == 1, option,
+                exclude_indices.and_then(|indices| indices[row]),
+            )
+        }).collect())
+    }
+
     fn rank_query_rows<'q>(
         &self,
         count: usize,
