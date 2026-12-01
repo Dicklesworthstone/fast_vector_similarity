@@ -290,9 +290,9 @@ impl Marginal {
     }
 }
 
-/// An owned finite query with reusable normalization and marginal preparation.
-/// It is immutable and can be shared by candidate workers. Storage is linear
-/// in the query dimensions; candidates remain prepared one at a time.
+/// Owned finite coordinates with reusable normalization and marginal preparation.
+/// Immutable preparations can be shared by workers and retained for a bounded
+/// input block. Single-query searches still prepare candidates one at a time.
 pub(crate) struct PreparedDistanceCorrelation {
     values: Vec<f64>,
     marginal: Option<Marginal>,
@@ -303,6 +303,22 @@ impl PreparedDistanceCorrelation {
         let values = normalized_values(values)?;
         let marginal = Marginal::new(&values, true);
         Some(Self { values, marginal })
+    }
+
+    pub(crate) fn is_constant(&self) -> bool { self.marginal.is_none() }
+
+    /// Reuse both finite marginals without changing the pair-dependent sweep
+    /// or its floating-point reduction order. A prepared constant has a valid
+    /// zero score; invalid/empty rows never produce a preparation in the first
+    /// place and must remain undefined in the caller.
+    pub(crate) fn score_prepared(&self, candidate: &Self) -> f64 {
+        assert_eq!(self.values.len(), candidate.values.len());
+        match (&self.marginal, &candidate.marginal) {
+            (Some(query), Some(other)) => {
+                correlation_prepared(&self.values, query, &candidate.values, other)
+            }
+            _ => 0.0,
+        }
     }
 
     /// Prepare only the raw candidate, then evaluate the pair-dependent mixed
@@ -491,11 +507,14 @@ mod tests {
                 let x_array = Array1::from(x);
                 let y_array = Array1::from(y);
                 let query = PreparedDistanceCorrelation::new(x_array.view()).unwrap();
+                let candidate = PreparedDistanceCorrelation::new(y_array.view()).unwrap();
                 assert_eq!(query.score(y_array.view()).to_bits(), original.to_bits(), "n={n}, shape={shape}");
+                assert_eq!(query.score_prepared(&candidate).to_bits(), original.to_bits(), "prepared n={n}, shape={shape}");
                 // Repeated candidate comparisons must not mutate the query's
                 // saved ordering when different y values break its x ties.
                 assert_eq!(query.score(x_array.view()).to_bits(), original_correlation(x_array.as_slice().unwrap(), x_array.as_slice().unwrap()).to_bits());
                 assert_eq!(query.score(y_array.view()).to_bits(), original.to_bits());
+                assert_eq!(query.score_prepared(&candidate).to_bits(), original.to_bits());
             }
         }
     }
@@ -506,6 +525,11 @@ mod tests {
         let query = PreparedDistanceCorrelation::new(constant.view()).unwrap();
         let mut candidate = Array1::from_iter((0..4097).map(|i| i as f64));
         assert_eq!(query.score(candidate.view()), 0.0);
+        let prepared_candidate = PreparedDistanceCorrelation::new(candidate.view()).unwrap();
+        assert!(query.is_constant());
+        assert!(!prepared_candidate.is_constant());
+        assert_eq!(query.score_prepared(&prepared_candidate).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(prepared_candidate.score_prepared(&query).to_bits(), 0.0_f64.to_bits());
         for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             candidate[4096] = invalid;
             assert!(query.score(candidate.view()).is_nan());

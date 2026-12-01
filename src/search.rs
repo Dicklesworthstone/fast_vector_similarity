@@ -6,7 +6,7 @@ use crate::histogram::PreparedHistogram;
 use crate::hoeffding::PreparedHoeffding;
 use crate::kendall::PreparedKendall;
 use crate::spearman::PreparedSpearman;
-use crate::{score_similarity, SimilarityMeasure};
+use crate::{score_similarity, SimilarityIndex, SimilarityMeasure};
 use ndarray::{Array1, Array2, ArrayView1};
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -382,6 +382,23 @@ impl<'a> QueryScorer<'a> {
         }
     }
 
+    /// Reuse a full-distance candidate's marginal preparation in a bounded
+    /// tile. Invalid rows stay NaN even when the other operand is constant.
+    pub(crate) fn score_prepared_distance(&self, candidate: &QueryScorer<'_>) -> f64 {
+        debug_assert_eq!(self.measure, SimilarityMeasure::DistanceCorrelation);
+        debug_assert_eq!(candidate.measure, SimilarityMeasure::DistanceCorrelation);
+        match (&self.preparation, &candidate.preparation) {
+            (QueryPreparation::DistanceCorrelation(query),
+             QueryPreparation::DistanceCorrelation(candidate)) => query.score_prepared(candidate),
+            _ => f64::NAN,
+        }
+    }
+
+    fn prepares_distance_candidate(&self) -> bool {
+        matches!(&self.preparation,
+            QueryPreparation::DistanceCorrelation(query) if !query.is_constant())
+    }
+
     /// Score saved marginal ranks without ranking either operand again.
     pub(crate) fn score_hoeffding(&self, ranks: ArrayView1<'_, f64>, valid: bool) -> f64 {
         match &self.preparation {
@@ -405,6 +422,40 @@ impl<'a> QueryScorer<'a> {
             _ => unreachable!("histogram preparation requires a histogram metric"),
         }
     }
+}
+
+/// Own preparations for one caller-bounded index block. At most one outer
+/// task per worker can be preparing a row, including during nested Rayon work.
+/// This helper is not used to cache a complete in-memory candidate corpus.
+pub(crate) fn prepare_query_batch(
+    queries: &SimilarityIndex,
+    seed: impl Fn(usize) -> Option<u64> + Sync,
+) -> Vec<QueryScorer<'static>> {
+    let rows = queries.len();
+    if rows == 0 { return Vec::new(); }
+    let workers = rayon::current_num_threads().min(rows);
+    let chunk_rows = rows / workers + usize::from(rows % workers != 0);
+    (0..workers).into_par_iter().map(|worker| {
+        let start = worker * chunk_rows;
+        let end = (start + chunk_rows).min(rows);
+        (start..end).map(|row| queries.query_scorer(row, seed(row)).into_owned())
+            .collect::<Vec<_>>()
+    }).collect::<Vec<_>>().into_iter().flatten().collect()
+}
+
+/// Preparing a candidate block pays off only when more than one nonconstant
+/// full-distance query uses it. Single-query, constant-only, invalid and other
+/// metric paths keep their current per-score behavior and storage costs.
+pub(crate) fn prepare_distance_candidates(
+    queries: &[QueryScorer<'_>],
+    candidates: &SimilarityIndex,
+) -> Option<Vec<QueryScorer<'static>>> {
+    if candidates.measure() != SimilarityMeasure::DistanceCorrelation
+        || queries.iter().filter(|query| query.prepares_distance_candidate()).take(2).count() < 2
+    {
+        return None;
+    }
+    Some(prepare_query_batch(candidates, |_| None))
 }
 
 impl QueryScorer<'static> {

@@ -2,9 +2,9 @@
 
 use super::pinned::{FileCursor, PinnedSnapshot};
 use super::SnapshotReader;
-use crate::pairwise::{prepared_pairwise_tile, TileScores};
+use crate::pairwise::{prepared_pairwise_tile_with_queries, TileScores};
 use super::file_top_k::merge_tile_rows;
-use crate::search::sorted_matches;
+use crate::search::{sorted_matches, QueryScorer};
 use crate::{SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::Array2;
 use std::collections::BinaryHeap;
@@ -84,8 +84,12 @@ fn tile_position(ordinal: u128, blocks: usize, total: u128) -> (usize, usize) {
 ///
 /// Tiles exactly preserve the existing pairwise seed, undefined-value, and
 /// distance conventions. An omitted seed is drawn once when opened. The
-/// iterator retains at most two prepared input blocks and one output tile,
-/// plus bounded decoding buffers and per-worker metric working storage. Each
+/// iterator retains two bounded decoded input blocks and one output tile,
+/// plus bounded decoding buffers and metric preparation. Kendall ordering and
+/// full-distance query marginals are retained across candidate blocks. Full
+/// distance tiles can also retain one candidate block's marginals, reusing
+/// the query marginals on diagonal tiles. Storage remains O(block_rows *
+/// dimensions + block_rows²), plus per-worker metric working storage. Each
 /// source block scans the candidate snapshot again, trading repeated file I/O
 /// for bounded corpus memory. Retaining returned tiles retains their storage.
 ///
@@ -113,6 +117,7 @@ pub struct PairwiseFileTiles {
     queries: Option<SnapshotReader<FileCursor>>,
     candidates: Option<SnapshotReader<FileCursor>>,
     query: Option<SimilarityIndex>,
+    query_scorers: Option<Vec<QueryScorer<'static>>>,
     total_rows: usize,
     dimensions: usize,
     measure: SimilarityMeasure,
@@ -207,6 +212,7 @@ impl PairwiseFileTiles {
             queries: Some(queries),
             candidates: None,
             query: None,
+            query_scorers: None,
             block_rows,
             mode,
             seed: seed.unwrap_or_else(rand::random),
@@ -274,6 +280,7 @@ impl PairwiseFileTiles {
             State::Open => {}
         }
         self.query = None;
+        self.query_scorers = None;
         let result = (|| {
             if let Some(snapshot) = self.queries.take() { self.drain_pass(snapshot)?; }
             if let Some(snapshot) = self.candidates.take() { self.drain_pass(snapshot)?; }
@@ -293,6 +300,7 @@ impl PairwiseFileTiles {
 
     fn release(&mut self) {
         self.query = None;
+        self.query_scorers = None;
         self.queries = None;
         self.candidates = None;
         self.source = None;
@@ -387,23 +395,38 @@ impl PairwiseFileTiles {
             self.validate_pass(snapshot)?;
         }
 
+        if column_offset >= self.row_offset && self.query_scorers.is_none()
+            && matches!(self.measure,
+                SimilarityMeasure::KendallTau | SimilarityMeasure::DistanceCorrelation)
+        {
+            // Prepare only when this block acts as the canonical query. Graph
+            // batches with k = 0 never enter tile scoring, and lower graph
+            // tiles use the earlier candidate block as their query instead.
+            let query = self.query.as_ref().expect("source block is prepared");
+            self.query_scorers = Some(crate::pairwise::prepare_pairwise_queries(
+                query, self.row_offset, self.seed,
+            ));
+        }
         let query = self.query.as_ref().expect("source block is prepared");
         let values = if column_offset == self.row_offset {
             // The candidate record was decoded and validated as part of its
             // pass, but the diagonal must use one identical source block.
             drop(candidate);
-            prepared_pairwise_tile(
+            prepared_pairwise_tile_with_queries(
                 query, query, self.row_offset, column_offset, self.seed, self.mode,
+                self.query_scorers.as_deref(),
             )
         } else if column_offset < self.row_offset {
             // Graph scores use canonical smaller-ID-first pair orientation.
             // Transpose the owned tile without copying its score buffer.
-            prepared_pairwise_tile(
+            prepared_pairwise_tile_with_queries(
                 &candidate, query, column_offset, self.row_offset, self.seed, self.mode,
+                None,
             ).reversed_axes()
         } else {
-            prepared_pairwise_tile(
+            prepared_pairwise_tile_with_queries(
                 query, &candidate, self.row_offset, column_offset, self.seed, self.mode,
+                self.query_scorers.as_deref(),
             )
         };
         let row_offset = self.row_offset;
@@ -411,9 +434,11 @@ impl PairwiseFileTiles {
             // The selected final tile stays private until all unread tails
             // validate. Explicit finish does not claim uncomputed progress.
             self.query = None;
+            self.query_scorers = None;
             self.finish()?;
         } else if last_column {
             self.query = None;
+            self.query_scorers = None;
             if !ranged && self.next_query_offset == self.total_rows { self.complete(); }
         }
         if ranged { self.tile_offset += 1; }
@@ -535,6 +560,7 @@ impl PairwiseFileTopK {
             scan.read_query_block()?;
             if scan.next_query_offset > self.rows.start { break; }
             scan.query = None;
+            scan.query_scorers = None;
         }
         let offset = self.rows.start.max(scan.row_offset);
         let end = self.rows.end.min(scan.next_query_offset);
@@ -543,6 +569,7 @@ impl PairwiseFileTopK {
         let mut heaps = vec![BinaryHeap::new(); end - offset];
         if k == 0 || scan.dimensions == 0 {
             scan.query = None;
+            scan.query_scorers = None;
         } else {
             while scan.query.is_some() {
                 let (_, column, tile) = scan.next_tile()?.expect("active query has a tile");

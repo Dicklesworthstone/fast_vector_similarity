@@ -1,6 +1,9 @@
 //! Symmetric within-corpus similarity and dissimilarity matrices.
 
-use crate::search::{retain_best, sorted_matches, QueryScorer, RankedMatch};
+use crate::search::{
+    prepare_distance_candidates, prepare_query_batch, retain_best, sorted_matches,
+    QueryScorer, RankedMatch,
+};
 use std::collections::BinaryHeap;
 use crate::{SearchError, SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::Array2;
@@ -514,6 +517,19 @@ fn pair_scorer_at(
     index.query_scorer(i, Some(row_seed))
 }
 
+/// Retain expensive query preparation for one bounded source block. Every
+/// scorer keeps the same global lower-endpoint stream as pair_scorer_at.
+pub(crate) fn prepare_pairwise_queries(
+    index: &SimilarityIndex,
+    row_offset: usize,
+    seed: u64,
+) -> Vec<QueryScorer<'static>> {
+    debug_assert!(row_offset.checked_add(index.len()).is_some());
+    prepare_query_batch(index, |row| {
+        Some(crate::stats::derive_seed(seed, PAIRWISE_STREAM, (row_offset + row) as u64))
+    })
+}
+
 // Divide an even factor first, so an otherwise representable pair count does
 // not overflow its intermediate product. This also handles zero/singleton rows.
 fn pair_count(rows: usize) -> Option<usize> {
@@ -659,7 +675,11 @@ fn fill_pairwise_matrix(
 ) {
     let seed = seed.unwrap_or_else(rand::random);
     let mode = if distances { TileScores::Distances } else { TileScores::Similarities };
-    fill_prepared_pairwise_tile(index, index, 0, 0, seed, mode, output);
+    // Complete resident matrices retain the previous per-worker preparation
+    // bound. Only explicitly bounded file/graph tiles create marginal caches.
+    fill_prepared_pairwise_tile(
+        index, index, (0, 0), seed, mode, output, TileScorers::default(),
+    );
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -683,24 +703,74 @@ pub(crate) fn prepared_pairwise_tile(
     seed: u64,
     mode: TileScores,
 ) -> Array2<f64> {
-    let mut output = Array2::zeros((queries.len(), candidates.len()));
-    fill_prepared_pairwise_tile(
-        queries, candidates, row_offset, column_offset, seed, mode, &mut output,
-    );
-    output
+    prepared_pairwise_tile_with_queries(
+        queries, candidates, row_offset, column_offset, seed, mode, None,
+    )
 }
 
-fn fill_prepared_pairwise_tile(
+// File traversal can retain query scorers across its candidate blocks. The
+// graph path keeps the original entry point and prepares only its current tile.
+pub(crate) fn prepared_pairwise_tile_with_queries(
     queries: &SimilarityIndex,
     candidates: &SimilarityIndex,
     row_offset: usize,
     column_offset: usize,
     seed: u64,
     mode: TileScores,
+    prepared_queries: Option<&[QueryScorer<'static>]>,
+) -> Array2<f64> {
+    let mut output = Array2::zeros((queries.len(), candidates.len()));
+    if queries.is_empty() || candidates.is_empty()
+        || (row_offset == column_offset && queries.len() == 1 && mode != TileScores::Similarities)
+    {
+        return output;
+    }
+    let owned_queries = (prepared_queries.is_none()
+        && queries.measure() == SimilarityMeasure::DistanceCorrelation
+        && queries.len() > 1)
+        .then(|| prepare_pairwise_queries(queries, row_offset, seed));
+    let prepared_queries = prepared_queries.or(owned_queries.as_deref());
+    let owned_candidates = if row_offset != column_offset {
+        prepared_queries.and_then(|queries| prepare_distance_candidates(queries, candidates))
+    } else {
+        None
+    };
+    // A full-distance diagonal block already owns every marginal it needs.
+    // Off-diagonal blocks prepare candidates only when multiple nonconstant
+    // queries can reuse that work. Single-query/constant-only tiles keep the
+    // old raw-candidate path without allocating another candidate cache.
+    let prepared_candidates = if row_offset == column_offset
+        && queries.measure() == SimilarityMeasure::DistanceCorrelation
+    {
+        prepared_queries
+    } else {
+        owned_candidates.as_deref()
+    };
+    fill_prepared_pairwise_tile(
+        queries, candidates, (row_offset, column_offset), seed, mode, &mut output,
+        TileScorers { queries: prepared_queries, candidates: prepared_candidates },
+    );
+    output
+}
+
+#[derive(Default)]
+struct TileScorers<'a> {
+    queries: Option<&'a [QueryScorer<'static>]>,
+    candidates: Option<&'a [QueryScorer<'static>]>,
+}
+
+fn fill_prepared_pairwise_tile(
+    queries: &SimilarityIndex,
+    candidates: &SimilarityIndex,
+    offsets: (usize, usize),
+    seed: u64,
+    mode: TileScores,
     output: &mut Array2<f64>,
+    prepared: TileScorers<'_>,
 ) {
     let distances = mode == TileScores::Distances;
     let skip_self = mode != TileScores::Similarities;
+    let (row_offset, column_offset) = offsets;
     let rows = queries.len();
     let columns = candidates.len();
     let diagonal = row_offset == column_offset;
@@ -712,6 +782,8 @@ fn fill_prepared_pairwise_tile(
     debug_assert!(row_offset.checked_add(rows).is_some());
     debug_assert!(column_offset.checked_add(columns).is_some());
     debug_assert!(diagonal || row_offset + rows <= column_offset);
+    debug_assert!(prepared.queries.is_none_or(|scorers| scorers.len() == rows));
+    debug_assert!(prepared.candidates.is_none_or(|scorers| scorers.len() == columns));
     if rows == 0 || columns == 0 || (diagonal && rows == 1 && skip_self) {
         return;
     }
@@ -732,11 +804,19 @@ fn fill_prepared_pairwise_tile(
                 if first == columns {
                     continue;
                 }
-                let scorer = pair_scorer_at(queries, i, row_offset + i, seed);
+                let owned_scorer;
+                let scorer = if let Some(scorers) = prepared.queries {
+                    &scorers[i]
+                } else {
+                    owned_scorer = pair_scorer_at(queries, i, row_offset + i, seed);
+                    &owned_scorer
+                };
                 for (j, value) in row.iter_mut().enumerate().skip(first) {
-                    *value = pair_value(
-                        candidates.score_with_row_id(&scorer, j, column_offset + j), distances,
-                    );
+                    let score = match prepared.candidates {
+                        Some(scorers) => scorer.score_prepared_distance(&scorers[j]),
+                        None => candidates.score_with_row_id(scorer, j, column_offset + j),
+                    };
+                    *value = pair_value(score, distances);
                 }
             }
         });

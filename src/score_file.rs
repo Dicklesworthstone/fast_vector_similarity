@@ -2,7 +2,7 @@
 
 use super::pinned::{FileCursor, PinnedSnapshot};
 use super::SnapshotReader;
-use crate::search::QueryScorer;
+use crate::search::{prepare_distance_candidates, prepare_query_batch, QueryScorer};
 use crate::{SimilarityIndex, SimilarityMeasure};
 use ndarray::Array2;
 use rayon::prelude::*;
@@ -53,7 +53,10 @@ fn validate_block_sizes(query_rows: usize, candidate_rows: usize) -> io::Result<
 /// Undefined scores remain NaN.
 ///
 /// Memory retains one bounded prepared query batch, one candidate block, and
-/// one output tile, plus decoding buffers and metric working storage. Query
+/// one output tile, plus decoding buffers and metric working storage. When
+/// multiple nonconstant full-distance queries share a tile, its candidate
+/// marginals are prepared once in additional O(candidate_block_rows * dimensions)
+/// space. Single-query and constant-only tiles avoid this extra cache. Query
 /// preparation is retained across candidate blocks, including cached Kendall
 /// ordering and distance-correlation marginals. Candidates
 /// are rescanned for each query block. Both inputs keep their original open
@@ -239,7 +242,7 @@ impl ScoreFileTiles {
                 let snapshot = self.queries.take().expect("query pass just completed");
                 self.query_source.as_mut().expect("open query source").validate_pass(snapshot)?;
             }
-            self.query = Some(prepare_queries(&query, self.seed));
+            self.query = Some(prepare_query_batch(&query, |_| Some(self.seed)));
             drop(query);
             if self.candidates.is_none() {
                 self.candidates = Some(self.candidate_source.as_ref().expect("open candidate source").reader()?);
@@ -277,6 +280,7 @@ fn score_tile(
     let columns = candidates.len();
     let mut output = Array2::zeros((rows, columns));
     if rows == 0 || columns == 0 { return output; }
+    let prepared_candidates = prepare_distance_candidates(queries, candidates);
     let workers = rayon::current_num_threads().min(rows);
     let chunk_rows = rows / workers + usize::from(rows % workers != 0);
     // The saved query batch is reused for every candidate tile. Bounded chunks
@@ -288,28 +292,14 @@ fn score_tile(
             for (offset, row) in values.chunks_mut(columns).enumerate() {
                 let scorer = &queries[chunk * chunk_rows + offset];
                 for (column, value) in row.iter_mut().enumerate() {
-                    *value = candidates.score_with_row_id(scorer, column, candidate_offset + column);
+                    *value = match &prepared_candidates {
+                        Some(prepared) => scorer.score_prepared_distance(&prepared[column]),
+                        None => candidates.score_with_row_id(scorer, column, candidate_offset + column),
+                    };
                 }
             }
         });
     output
-}
-
-fn prepare_queries(queries: &SimilarityIndex, seed: u64) -> Vec<QueryScorer<'static>> {
-    let rows = queries.len();
-    if rows == 0 { return Vec::new(); }
-    let workers = rayon::current_num_threads().min(rows);
-    let chunk_rows = rows / workers + usize::from(rows % workers != 0);
-    // One outer task per worker prevents nested rank sorting from suspending
-    // an unbounded number of in-progress preparations. Completed scorers are
-    // bounded by the requested query block, not by the complete query corpus.
-    (0..workers).into_par_iter().map(|worker| {
-        let start = worker * chunk_rows;
-        let end = (start + chunk_rows).min(rows);
-        (start..end).map(|row| {
-            queries.query_scorer(row, Some(seed)).into_owned()
-        }).collect::<Vec<_>>()
-    }).collect::<Vec<_>>().into_iter().flatten().collect()
 }
 
 impl Iterator for ScoreFileTiles {

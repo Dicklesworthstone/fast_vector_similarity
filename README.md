@@ -604,9 +604,9 @@ not include pairs across blocks.
 #### Complete pairwise output when the corpus exceeds memory
 
 `PairwiseFileTiles` computes a complete pairwise matrix directly from a saved
-prepared index, including pairs that cross input-block boundaries. It holds at
-most two prepared blocks and bounded tile output instead of loading the full
-corpus. Each iteration yields `(row_offset, column_offset, values)`, where
+prepared index, including pairs that cross input-block boundaries. It retains
+bounded query and candidate blocks, their metric preparation, and one output
+tile. Each iteration yields `(row_offset, column_offset, values)`, where
 `values` is a nested list with at most `block_rows` rows and columns. The default
 block size is 128 rows. Only the upper triangle of the block grid is emitted,
 in row-major block order; diagonal tiles are already symmetric. Mirror each
@@ -680,7 +680,11 @@ closure, and the iterator does not retain previous output tiles.
 
 For `n` rows, `d` dimensions, and a block size `b`, resident corpus and output
 storage is O(b × d + b²), plus metric working storage and Python object
-overhead. Candidate data is rescanned for each query block; larger blocks
+overhead. Kendall ordering and full distance-correlation query preparation are
+retained across candidate blocks. Full distance-correlation tiles also share
+candidate marginals when multiple nonconstant queries can reuse them. These
+caches remain bounded by the active blocks. Candidate data is rescanned for
+each query block; larger blocks
 reduce repeated input decoding at the cost of more memory. Exhaustive pairwise
 scoring and a complete matrix on disk still require quadratic work and output
 space. File I/O and numerical work release the GIL; use separate iterators for
@@ -910,6 +914,10 @@ with TemporaryDirectory(dir=destination.parent) as temporary:
 
 Query scorers are prepared once per query block and reused for every candidate
 block, including Kendall ordering and full-data distance-correlation caches.
+For full distance correlation, a tile with at least two nonconstant queries
+also prepares candidate normalization and marginal statistics once per
+candidate block. The pair-dependent scoring step reuses both sets of marginals;
+the additional cache is linear in the candidate block's size.
 The candidate file is rescanned for each query block. With query block size
 `q`, candidate block size `c`, and vector dimension `d`, resident storage is
 O((q + c) × d + q × c), plus metric working storage and Python object overhead.
@@ -2197,6 +2205,22 @@ APIs reuse it across each active source row's comparisons. Distance-correlation
 indexes continue to store raw candidate coordinates, so their existing snapshot
 format and memory representation are unchanged. Scalar and sampled APIs use
 the same numerical kernel and retain their score and sampling contracts.
+
+Bounded file score and pairwise tiles can also share candidate marginals across
+multiple nonconstant queries. Each candidate block is normalized, sorted, and
+reduced once for that tile; every cell still performs its own mixed-distance
+sweep with the same numerical reduction order. These caches are limited to
+active blocks, including tiles used by `PairwiseFileTopK`; the complete resident
+index does not acquire a second corpus-wide representation. Single-query and
+constant-only tiles do not allocate a separate candidate cache.
+
+`examples/benchmark_prepared_distance_tiles.rs` compares one complete saved-query
+and saved-candidate tile with loading both indexes and calling `scores_index`.
+Both paths include input decoding, validation, query preparation, and output
+allocation. It checks score bits before reporting repeated timings for single
+and multiple queries on tied and untied data. Run this release example through
+DSR. Candidate caches consume additional linear storage within the configured
+blocks; benchmark timings are specific to their workload and machine.
 
 `examples/benchmark_dependence_search.rs` compares repeated scalar, batch, and
 indexed searches for both Hoeffding and full-data distance correlation. It
