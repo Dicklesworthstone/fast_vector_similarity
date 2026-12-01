@@ -6,6 +6,8 @@
 //! centered moments from cancellation, including near-independent samples and
 //! a large population with only a few outliers. No observations are sampled.
 
+use ndarray::ArrayView1;
+use std::borrow::Cow;
 use std::ops::{Add, AddAssign, Mul, Sub};
 
 /// A normalized high/low pair, keeping the rounding residual of sums and
@@ -232,65 +234,283 @@ fn mixed_distances(x: &[f64], y: &[f64], order: &[usize], ranks: &[usize], rank_
     mixed.scale(2.0)
 }
 
-/// The caller validates equal-length finite inputs and independently normalizes
-/// each coordinate to [0, 1]. Constants and singleton samples have score zero.
-pub(crate) fn correlation(x: &[f64], y: &[f64]) -> f64 {
-    assert_eq!(x.len(), y.len());
-    let n = x.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    if x.iter().all(|&value| value == x[0]) || y.iter().all(|&value| value == y[0]) {
-        return 0.0;
+/// The parts of double centering that depend on just one marginal. Keeping the
+/// rows in observation order preserves the original high/low reduction order.
+struct Marginal {
+    order: Vec<usize>,
+    ties: Vec<(usize, usize)>,
+    rows: Vec<Wide>,
+    mean: Wide,
+    variance: f64,
+}
+
+impl Marginal {
+    /// Values must be finite, nonempty, and already normalized to [0, 1].
+    /// Constants need no marginal workspace and have a defined score of zero.
+    fn new(values: &[f64], record_ties: bool) -> Option<Self> {
+        if values.iter().all(|&value| value == values[0]) {
+            return None;
+        }
+        let n = values.len();
+        let mut order: Vec<_> = (0..n).collect();
+        order.sort_unstable_by(|&a, &b| values[a].partial_cmp(&values[b]).unwrap());
+        let mut ties = Vec::new();
+        // Only the query needs tie ranges for pair-dependent refinement. A
+        // candidate uses this order for rank compression and needs no ranges.
+        if record_ties {
+            let mut start = 0;
+            while start < n {
+                let mut end = start + 1;
+                while end < n && values[order[end]] == values[order[start]] {
+                    end += 1;
+                }
+                if end > start + 1 {
+                    ties.push((start, end));
+                }
+                start = end;
+            }
+        }
+        Some(Self::from_order(values, order, ties))
     }
 
-    let mut order_x: Vec<_> = (0..n).collect();
-    order_x.sort_unstable_by(|&a, &b| {
-        x[a].partial_cmp(&x[b]).unwrap()
-            .then_with(|| y[a].partial_cmp(&y[b]).unwrap())
-    });
-    let rows_x = distance_rows(x, &order_x);
+    fn from_order(values: &[f64], order: Vec<usize>, ties: Vec<(usize, usize)>) -> Self {
+        let rows = distance_rows(values, &order);
+        let raw_squared = squared_distances(values);
+        let mut total = Wide::default();
+        let mut rows_squared = Wide::default();
+        for &row in &rows {
+            total += row;
+            rows_squared += row * row;
+        }
+        let count = values.len() as f64;
+        let mean = total.divide(count);
+        let variance =
+            (raw_squared - rows_squared.divide(count).scale(2.0) + mean * mean).total();
+        Self { order, ties, rows, mean, variance }
+    }
+}
 
-    let mut order_y: Vec<_> = (0..n).collect();
-    order_y.sort_unstable_by(|&a, &b| y[a].partial_cmp(&y[b]).unwrap());
-    let rows_y = distance_rows(y, &order_y);
-    let mut ranks = vec![0; n];
+/// An owned finite query with reusable normalization and marginal preparation.
+/// It is immutable and can be shared by candidate workers. Storage is linear
+/// in the query dimensions; candidates remain prepared one at a time.
+pub(crate) struct PreparedDistanceCorrelation {
+    values: Vec<f64>,
+    marginal: Option<Marginal>,
+}
+
+impl PreparedDistanceCorrelation {
+    pub(crate) fn new(values: ArrayView1<'_, f64>) -> Option<Self> {
+        let values = normalized_values(values)?;
+        let marginal = Marginal::new(&values, true);
+        Some(Self { values, marginal })
+    }
+
+    /// Prepare only the raw candidate, then evaluate the pair-dependent mixed
+    /// moment. The complete candidate is validated even for a constant query.
+    pub(crate) fn score(&self, candidate: ArrayView1<'_, f64>) -> f64 {
+        assert_eq!(self.values.len(), candidate.len());
+        let Some(query_marginal) = &self.marginal else {
+            return if candidate.iter().all(|value| value.is_finite()) {
+                0.0
+            } else {
+                f64::NAN
+            };
+        };
+        let Some(candidate) = normalized_values(candidate) else {
+            return f64::NAN;
+        };
+        let Some(candidate_marginal) = Marginal::new(&candidate, false) else {
+            return 0.0;
+        };
+        correlation_prepared(
+            &self.values,
+            query_marginal,
+            &candidate,
+            &candidate_marginal,
+        )
+    }
+}
+
+fn normalized_values(values: ArrayView1<'_, f64>) -> Option<Vec<f64>> {
+    if values.is_empty() || values.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let range = crate::FiniteRange::new(&values);
+    Some(values.iter().map(|&value| range.position(value)).collect())
+}
+
+fn correlation_prepared(x: &[f64], marginal_x: &Marginal, y: &[f64], marginal_y: &Marginal) -> f64 {
+    // The dominance sweep needs lexicographic (x, y) order. Its x order is
+    // reusable; only the y order inside an x tie depends on this candidate.
+    // With no x ties, borrow the saved ordering without copying or sorting.
+    let mut order_x = Cow::Borrowed(marginal_x.order.as_slice());
+    if !marginal_x.ties.is_empty() {
+        let order = order_x.to_mut();
+        for &(start, end) in &marginal_x.ties {
+            order[start..end].sort_unstable_by(|&a, &b| y[a].partial_cmp(&y[b]).unwrap());
+        }
+    }
+
+    let mut ranks = vec![0; y.len()];
     let mut rank = 0;
-    for position in 1..n {
-        if y[order_y[position]] != y[order_y[position - 1]] {
+    for position in 1..y.len() {
+        let current = marginal_y.order[position];
+        if y[current] != y[marginal_y.order[position - 1]] {
             rank += 1;
         }
-        ranks[order_y[position]] = rank;
+        ranks[current] = rank;
     }
-    drop(order_y);
-
     let raw_xy = mixed_distances(x, y, &order_x, &ranks, rank + 1);
-    let raw_xx = squared_distances(x);
-    let raw_yy = squared_distances(y);
-    let mut total_x = Wide::default();
-    let mut total_y = Wide::default();
     let mut rows_xy = Wide::default();
-    let mut rows_xx = Wide::default();
-    let mut rows_yy = Wide::default();
-    for (&a, &b) in rows_x.iter().zip(&rows_y) {
-        total_x += a;
-        total_y += b;
+    for (&a, &b) in marginal_x.rows.iter().zip(&marginal_y.rows) {
         rows_xy += a * b;
-        rows_xx += a * a;
-        rows_yy += b * b;
     }
 
     // For symmetric raw distance matrices a and b, double centering gives:
     // sum(A_ij B_ij) = sum(a_ij b_ij) - 2/n sum(a_i. b_i.) + a_.. b_../n².
     // Retain the high/low residuals until after these cancelling operations.
-    let count = n as f64;
-    let mean_x = total_x.divide(count);
-    let mean_y = total_y.divide(count);
-    let covariance = (raw_xy - rows_xy.divide(count).scale(2.0) + mean_x * mean_y).total();
-    let variance_x = (raw_xx - rows_xx.divide(count).scale(2.0) + mean_x * mean_x).total();
-    let variance_y = (raw_yy - rows_yy.divide(count).scale(2.0) + mean_y * mean_y).total();
-    if variance_x <= 0.0 || variance_y <= 0.0 {
+    let covariance = (raw_xy - rows_xy.divide(x.len() as f64).scale(2.0)
+        + marginal_x.mean * marginal_y.mean).total();
+    if marginal_x.variance <= 0.0 || marginal_y.variance <= 0.0 {
         return 0.0;
     }
-    (covariance / variance_x.sqrt() / variance_y.sqrt()).clamp(0.0, 1.0).sqrt()
+    (covariance / marginal_x.variance.sqrt() / marginal_y.variance.sqrt())
+        .clamp(0.0, 1.0)
+        .sqrt()
+}
+
+/// The caller validates equal-length finite inputs and independently normalizes
+/// each coordinate to [0, 1]. Constants and singleton samples have score zero.
+/// This shares the prepared-query kernel without copying normalized slices.
+pub(crate) fn correlation(x: &[f64], y: &[f64]) -> f64 {
+    assert_eq!(x.len(), y.len());
+    if x.is_empty() {
+        return f64::NAN;
+    }
+    if x.iter().all(|&value| value == x[0]) || y.iter().all(|&value| value == y[0]) {
+        return 0.0;
+    }
+    // One-off scalar/sampled calls have no saved query to reuse. Keep their
+    // original single lexicographic sort instead of first sorting by x and
+    // then re-sorting its ties by y. No further tie refinement is needed.
+    let mut order_x: Vec<_> = (0..x.len()).collect();
+    order_x.sort_unstable_by(|&a, &b| {
+        x[a].partial_cmp(&x[b]).unwrap()
+            .then_with(|| y[a].partial_cmp(&y[b]).unwrap())
+    });
+    let marginal_x = Marginal::from_order(x, order_x, Vec::new());
+    let marginal_y = Marginal::new(y, false).expect("nonconstant input was checked");
+    correlation_prepared(x, &marginal_x, y, &marginal_y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::Array1;
+
+    // Pin the pre-cache calculation, including its joint (x, y) sort and the
+    // interleaved observation-order accumulations. An independent dense oracle
+    // tests the statistic elsewhere; this catches last-bit changes caused by
+    // moving marginal arithmetic outside the candidate loop.
+    fn original_correlation(x: &[f64], y: &[f64]) -> f64 {
+        let n = x.len();
+        if x.iter().all(|&value| value == x[0]) || y.iter().all(|&value| value == y[0]) {
+            return 0.0;
+        }
+        let mut order_x: Vec<_> = (0..n).collect();
+        order_x.sort_unstable_by(|&a, &b| {
+            x[a].partial_cmp(&x[b]).unwrap()
+                .then_with(|| y[a].partial_cmp(&y[b]).unwrap())
+        });
+        let rows_x = distance_rows(x, &order_x);
+        let mut order_y: Vec<_> = (0..n).collect();
+        order_y.sort_unstable_by(|&a, &b| y[a].partial_cmp(&y[b]).unwrap());
+        let rows_y = distance_rows(y, &order_y);
+        let mut ranks = vec![0; n];
+        let mut rank = 0;
+        for position in 1..n {
+            if y[order_y[position]] != y[order_y[position - 1]] {
+                rank += 1;
+            }
+            ranks[order_y[position]] = rank;
+        }
+        let raw_xy = mixed_distances(x, y, &order_x, &ranks, rank + 1);
+        let raw_xx = squared_distances(x);
+        let raw_yy = squared_distances(y);
+        let mut total_x = Wide::default();
+        let mut total_y = Wide::default();
+        let mut rows_xy = Wide::default();
+        let mut rows_xx = Wide::default();
+        let mut rows_yy = Wide::default();
+        for (&a, &b) in rows_x.iter().zip(&rows_y) {
+            total_x += a;
+            total_y += b;
+            rows_xy += a * b;
+            rows_xx += a * a;
+            rows_yy += b * b;
+        }
+        let count = n as f64;
+        let mean_x = total_x.divide(count);
+        let mean_y = total_y.divide(count);
+        let covariance = (raw_xy - rows_xy.divide(count).scale(2.0) + mean_x * mean_y).total();
+        let variance_x = (raw_xx - rows_xx.divide(count).scale(2.0) + mean_x * mean_x).total();
+        let variance_y = (raw_yy - rows_yy.divide(count).scale(2.0) + mean_y * mean_y).total();
+        if variance_x <= 0.0 || variance_y <= 0.0 {
+            return 0.0;
+        }
+        (covariance / variance_x.sqrt() / variance_y.sqrt()).clamp(0.0, 1.0).sqrt()
+    }
+
+    #[test]
+    fn cached_marginals_preserve_original_floating_point_scores() {
+        let mut state = 0x4e21_c9b8_073a_6d5f_u64;
+        let mut random = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        for n in [2, 5, 17, 64, 257, 1001, 4096] {
+            for shape in 0..5 {
+                let mut x: Vec<_> = (0..n).map(|_| random()).collect();
+                let mut y: Vec<_> = (0..n).map(|_| random()).collect();
+                for values in [&mut x, &mut y] {
+                    for value in values.iter_mut() {
+                        *value = match shape {
+                            1 => (*value * 5.0).floor() / 4.0,
+                            2 => *value * 1e-300,
+                            3 => 1.0 - *value * 1e-14,
+                            4 => if *value < 0.5 { -0.0 } else { 0.0 },
+                            _ => *value,
+                        };
+                    }
+                    values[0] = 0.0;
+                    values[n - 1] = 1.0;
+                }
+                y.rotate_left(n / 2);
+                let original = original_correlation(&x, &y);
+                assert_eq!(correlation(&x, &y).to_bits(), original.to_bits(), "n={n}, shape={shape}");
+                let x_array = Array1::from(x);
+                let y_array = Array1::from(y);
+                let query = PreparedDistanceCorrelation::new(x_array.view()).unwrap();
+                assert_eq!(query.score(y_array.view()).to_bits(), original.to_bits(), "n={n}, shape={shape}");
+                // Repeated candidate comparisons must not mutate the query's
+                // saved ordering when different y values break its x ties.
+                assert_eq!(query.score(x_array.view()).to_bits(), original_correlation(x_array.as_slice().unwrap(), x_array.as_slice().unwrap()).to_bits());
+                assert_eq!(query.score(y_array.view()).to_bits(), original.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn constant_preparation_still_validates_every_candidate_coordinate() {
+        let constant = Array1::from_elem(4097, f64::MAX);
+        let query = PreparedDistanceCorrelation::new(constant.view()).unwrap();
+        let mut candidate = Array1::from_iter((0..4097).map(|i| i as f64));
+        assert_eq!(query.score(candidate.view()), 0.0);
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            candidate[4096] = invalid;
+            assert!(query.score(candidate.view()).is_nan());
+            assert!(PreparedDistanceCorrelation::new(candidate.view()).is_none());
+        }
+        assert!(PreparedDistanceCorrelation::new(Array1::zeros(0).view()).is_none());
+    }
 }

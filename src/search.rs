@@ -1,6 +1,7 @@
 //! Parallel query-to-corpus scoring and bounded-storage exact top-k search.
 
 use crate::cosine::PreparedCosine;
+use crate::distance_fast::PreparedDistanceCorrelation;
 use crate::histogram::PreparedHistogram;
 use crate::hoeffding::PreparedHoeffding;
 use crate::spearman::PreparedSpearman;
@@ -201,6 +202,7 @@ enum QueryPreparation<'a> {
     Pearson(PreparedCosine<'a>),
     Spearman(PreparedSpearman<'a>),
     Hoeffding(PreparedHoeffding<'a>),
+    DistanceCorrelation(PreparedDistanceCorrelation),
     Histogram(Cow<'a, PreparedHistogram>),
 }
 
@@ -234,6 +236,8 @@ impl<'a> QueryScorer<'a> {
                 .map(QueryPreparation::Spearman),
             SimilarityMeasure::HoeffdingD => PreparedHoeffding::new(query.iter().copied())
                 .map(QueryPreparation::Hoeffding),
+            SimilarityMeasure::DistanceCorrelation => PreparedDistanceCorrelation::new(query.view())
+                .map(QueryPreparation::DistanceCorrelation),
             SimilarityMeasure::NormalizedMutualInformation
             | SimilarityMeasure::JensenShannonDependencyMeasure =>
                 PreparedHistogram::new(query.view())
@@ -329,6 +333,7 @@ impl<'a> QueryScorer<'a> {
                 None => query.score(candidate.iter().copied()),
             },
             QueryPreparation::Hoeffding(query) => query.score(candidate),
+            QueryPreparation::DistanceCorrelation(query) => query.score(candidate),
             QueryPreparation::Histogram(_) => PreparedHistogram::new(candidate)
                 .map_or(f64::NAN, |candidate| self.score_histogram(index, &candidate)),
             QueryPreparation::Raw(query) => score_similarity(
@@ -388,7 +393,8 @@ impl QueryScorer<'static> {
 /// matching scores in this function and [`top_k_similarity`]. Reordering the
 /// corpus changes the random streams assigned to its rows. Cosine, Pearson,
 /// Spearman, Hoeffding, NMI, and JSD prepare the query once without copying raw
-/// candidate coordinates.
+/// candidate coordinates. Full-data distance correlation reuses the query's
+/// normalization, sorted order, marginal distance sums, and variance.
 /// Raw candidates still need preparation; reusable indexes cache their norms,
 /// centered ranks, or compact histogram labels and marginals.
 pub fn batch_similarity(

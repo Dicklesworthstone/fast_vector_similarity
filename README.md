@@ -1607,6 +1607,29 @@ methods. A seed does not change the scalar full-data score; it still determines
 which paired observations are drawn by a bootstrap. Existing approximate
 sampling behavior and named random streams are unchanged.
 
+Batch scoring, index searches, and streaming searches prepare each full-data
+distance-correlation query once. The cached query contains normalized values,
+sorted coordinate order, marginal distance sums, and centered variance. Each
+candidate still needs its own preparation and the pair-dependent mixed-distance
+sweep. Equal query values require sorting candidate values within those tied
+groups; queries without ties reuse their sorted order directly. The overall
+per-comparison bounds remain `O(D log D)` time and `O(D)` working storage.
+
+Streaming searches retain this query preparation across raw blocks, prepared
+indexes, and saved-file chunks. Many-query searches bound active preparation by
+their worker count; streaming query batches retain one cache per query. Pairwise
+APIs reuse it across each active source row's comparisons. Distance-correlation
+indexes continue to store raw candidate coordinates, so their existing snapshot
+format and memory representation are unchanged. Scalar and sampled APIs use
+the same numerical kernel and retain their score and sampling contracts.
+
+`examples/benchmark_dependence_search.rs` compares repeated scalar, batch, and
+indexed searches for both Hoeffding and full-data distance correlation. It
+checks exact score bits before timing, uses one worker and deterministic tied
+and untied corpora, and reports median scan latency separately from index
+construction. Run the release-mode example through DSR, following the
+repository's validation policy. Timings depend on the workload and machine.
+
 The approximate metric evaluates its selected observations with the same fast
 kernel as the full-data metric. It retains the 1,000-observation cap, reservoir
 sampling, and caller-owned RNG continuation. Scores may differ in their last
