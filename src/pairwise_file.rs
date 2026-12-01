@@ -1,5 +1,6 @@
 //! Bounded pairwise tiles over one pinned prepared-index snapshot.
 
+use super::pinned::{FileCursor, PinnedSnapshot};
 use super::SnapshotReader;
 use crate::pairwise::{prepared_pairwise_tile, TileScores};
 use super::file_top_k::merge_tile_rows;
@@ -7,12 +8,10 @@ use crate::search::sorted_matches;
 use crate::{SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::Array2;
 use std::collections::BinaryHeap;
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::iter::FusedIterator;
 use std::ops::{Bound, Range, RangeBounds};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum State {
@@ -20,35 +19,6 @@ enum State {
     Validated,
     Closed,
     Failed,
-}
-
-// File::try_clone shares the operating-system cursor, so independent buffered
-// readers cannot use it directly. Each cursor keeps its own position and moves
-// the one pinned handle only while holding the lock. SnapshotReader supplies
-// buffering above this adapter, avoiding a seek and lock for every scalar.
-struct FileCursor {
-    source: Arc<Mutex<File>>,
-    position: u64,
-}
-
-impl FileCursor {
-    fn new(source: &Arc<Mutex<File>>) -> Self {
-        Self { source: Arc::clone(source), position: 0 }
-    }
-}
-
-impl Read for FileCursor {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        let mut source = self.source.lock().map_err(|_| {
-            io::Error::new(io::ErrorKind::Other, "pairwise snapshot file lock is poisoned")
-        })?;
-        source.seek(SeekFrom::Start(self.position))?;
-        let count = source.read(output)?;
-        self.position = self.position.checked_add(count as u64).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "pairwise snapshot offset overflows")
-        })?;
-        Ok(count)
-    }
 }
 
 fn validate_block_rows(block_rows: usize) -> io::Result<()> {
@@ -65,6 +35,41 @@ fn validate_block_rows(block_rows: usize) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn invalid_range() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "expected 0 <= start_tile <= stop_tile <= total_tiles",
+    )
+}
+
+// The snapshot header limits rows to u64 and to the platform's index space.
+// Even the full inclusive block triangle therefore fits in u128. Divide an
+// even factor first so the intermediate product cannot be larger than needed.
+fn triangular(blocks: usize) -> u128 {
+    let blocks = blocks as u128;
+    if blocks % 2 == 0 { (blocks / 2) * (blocks + 1) }
+    else { blocks * ((blocks + 1) / 2) }
+}
+
+fn row_start(row: usize, blocks: usize, total: u128) -> u128 {
+    total - triangular(blocks - row)
+}
+
+// Invert upper-triangle row order exactly, including when ordinals exceed
+// usize. Floating square roots lose boundary precision for large snapshots.
+fn tile_position(ordinal: u128, blocks: usize, total: u128) -> (usize, usize) {
+    debug_assert!(ordinal < total);
+    let (mut low, mut high) = (0, blocks);
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        if row_start(middle, blocks, total) <= ordinal { low = middle; }
+        else { high = middle; }
+    }
+    let within_row = usize::try_from(ordinal - row_start(low, blocks, total))
+        .expect("a tile row has at most usize::MAX entries");
+    (low, low + within_row)
 }
 
 /// Compute pairwise score or distance tiles without loading a complete corpus.
@@ -95,8 +100,16 @@ fn validate_block_rows(block_rows: usize) -> io::Result<()> {
 /// `finish` validates unread input without computing omitted tiles. `close`
 /// and Drop release the file without further reads or claiming validation.
 /// An error is yielded once, releases the source, and fuses the iterator.
+///
+/// [`Self::open_range`] selects tile ordinals in this same block-grid order.
+/// It skips preceding pair calculations and can resume inside a block row or
+/// partition work between independent consumers. Ordinals use u128 because a
+/// valid zero-width snapshot can have more than usize::MAX tiles. The selected
+/// range's last tile is withheld until all unread input is also validated.
+/// Replays require the same immutable snapshot, block size, distance mode,
+/// and seed; [`Self::seed`] exposes even an automatically selected root seed.
 pub struct PairwiseFileTiles {
-    source: Option<Arc<Mutex<File>>>,
+    source: Option<PinnedSnapshot>,
     queries: Option<SnapshotReader<FileCursor>>,
     candidates: Option<SnapshotReader<FileCursor>>,
     query: Option<SimilarityIndex>,
@@ -106,10 +119,14 @@ pub struct PairwiseFileTiles {
     block_rows: usize,
     mode: TileScores,
     seed: u64,
+    blocks: usize,
+    total_tiles: u128,
+    start_tile: u128,
+    stop_tile: u128,
+    tile_offset: u128,
     next_query_offset: usize,
     row_offset: usize,
     column_offset: usize,
-    validated_hash: Option<u64>,
     state: State,
 }
 
@@ -129,19 +146,63 @@ impl PairwiseFileTiles {
         Self::open_mode(path, seed, block_rows, mode)
     }
 
+    /// Compute only the requested tile ordinals of a saved prepared index.
+    ///
+    /// Bounds follow ordinary Rust ranges; an unbounded end means total_tiles.
+    /// Query and candidate prefixes are decoded without scoring skipped pairs,
+    /// preserving bounded memory and global pair seed identities. Finishing
+    /// a range, including an empty one, still validates the complete snapshot.
+    /// No output is yielded for an empty range. Invalid or overflowing bounds
+    /// return InvalidInput; every bound is checked before pair computation.
+    pub fn open_range(
+        path: impl AsRef<Path>,
+        seed: Option<u64>,
+        block_rows: usize,
+        distances: bool,
+        range: impl RangeBounds<u128>,
+    ) -> io::Result<Self> {
+        let mode = if distances { TileScores::Distances } else { TileScores::Similarities };
+        Self::open_mode_range(path, seed, block_rows, mode, range)
+    }
+
     fn open_mode(
         path: impl AsRef<Path>,
         seed: Option<u64>,
         block_rows: usize,
         mode: TileScores,
     ) -> io::Result<Self> {
+        Self::open_mode_range(path, seed, block_rows, mode, ..)
+    }
+
+    fn open_mode_range(
+        path: impl AsRef<Path>,
+        seed: Option<u64>,
+        block_rows: usize,
+        mode: TileScores,
+        range: impl RangeBounds<u128>,
+    ) -> io::Result<Self> {
         validate_block_rows(block_rows)?;
-        let source = Arc::new(Mutex::new(File::open(path)?));
-        let queries = SnapshotReader::new(FileCursor::new(&source))?;
+        let start = match range.start_bound() {
+            Bound::Unbounded => 0,
+            Bound::Included(&value) => value,
+            Bound::Excluded(&value) => value.checked_add(1).ok_or_else(invalid_range)?,
+        };
+        let stop = match range.end_bound() {
+            Bound::Unbounded => None,
+            Bound::Excluded(&value) => Some(value),
+            Bound::Included(&value) => Some(value.checked_add(1).ok_or_else(invalid_range)?),
+        };
+        if stop.is_some_and(|stop| start > stop) { return Err(invalid_range()); }
+        let (source, queries) = PinnedSnapshot::open(path)?;
+        let rows = source.len();
+        let blocks = rows / block_rows + usize::from(rows % block_rows != 0);
+        let total_tiles = triangular(blocks);
+        let stop = stop.unwrap_or(total_tiles);
+        if start > stop || stop > total_tiles { return Err(invalid_range()); }
         Ok(Self {
-            total_rows: queries.len(),
-            dimensions: queries.dimensions(),
-            measure: queries.measure(),
+            total_rows: rows,
+            dimensions: source.dimensions(),
+            measure: source.measure(),
             source: Some(source),
             queries: Some(queries),
             candidates: None,
@@ -149,10 +210,14 @@ impl PairwiseFileTiles {
             block_rows,
             mode,
             seed: seed.unwrap_or_else(rand::random),
+            blocks,
+            total_tiles,
+            start_tile: start,
+            stop_tile: stop,
+            tile_offset: start,
             next_query_offset: 0,
             row_offset: 0,
             column_offset: 0,
-            validated_hash: None,
             state: State::Open,
         })
     }
@@ -165,6 +230,25 @@ impl PairwiseFileTiles {
     pub fn measure(&self) -> SimilarityMeasure { self.measure }
 
     pub fn block_rows(&self) -> usize { self.block_rows }
+
+    /// Number of tiles in the complete grid, independent of this range.
+    /// This is unvalidated header metadata, never a collection size hint.
+    pub fn total_tiles(&self) -> u128 { self.total_tiles }
+
+    /// First selected tile ordinal, inclusive.
+    pub fn start_tile(&self) -> u128 { self.start_tile }
+
+    /// End of the selected tile range, exclusive.
+    pub fn stop_tile(&self) -> u128 { self.stop_tile }
+
+    /// Next tile ordinal. Only successfully returned tiles advance it.
+    /// Explicit finish skips computation without changing this progress.
+    pub fn tile_offset(&self) -> u128 { self.tile_offset }
+
+    /// Root seed selected at opening, including when none was supplied.
+    /// Save this with the source identity, block size and next tile ordinal
+    /// to reproduce the same random streams on a later ranged traversal.
+    pub fn seed(&self) -> u64 { self.seed }
 
     pub fn is_distances(&self) -> bool { self.mode == TileScores::Distances }
 
@@ -225,40 +309,16 @@ impl PairwiseFileTiles {
     }
 
     fn new_pass(&self) -> io::Result<SnapshotReader<FileCursor>> {
-        let source = self.source.as_ref().expect("open iterator has a file");
-        let snapshot = SnapshotReader::new(FileCursor::new(source))?;
-        if snapshot.len() != self.total_rows || snapshot.dimensions() != self.dimensions
-            || snapshot.measure() != self.measure
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "index snapshot schema changed while reading pairwise tiles",
-            ));
-        }
-        Ok(snapshot)
+        self.source.as_ref().expect("open iterator has a file").reader()
     }
 
     fn validate_pass(&mut self, snapshot: SnapshotReader<FileCursor>) -> io::Result<()> {
-        // finish consumes the decoder. Capture its complete hash immediately
-        // beforehand, but compare or retain it only after checksum and EOF pass.
-        let hash = snapshot.decoder.hash;
-        snapshot.finish()?;
-        if self.validated_hash.is_some_and(|expected| expected != hash) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "index snapshot changed while reading pairwise tiles",
-            ));
-        }
-        self.validated_hash = Some(hash);
-        Ok(())
+        self.source.as_mut().expect("open iterator has a file").validate_pass(snapshot)
     }
 
-    fn drain_pass(&mut self, mut snapshot: SnapshotReader<FileCursor>) -> io::Result<()> {
-        snapshot.skip_empty_raw_rows();
-        while snapshot.remaining_rows() != 0 {
-            drop(snapshot.read_chunk(self.block_rows)?);
-        }
-        self.validate_pass(snapshot)
+    fn drain_pass(&mut self, snapshot: SnapshotReader<FileCursor>) -> io::Result<()> {
+        self.source.as_mut().expect("open iterator has a file")
+            .drain_pass(snapshot, self.block_rows)
     }
 
     // Advance the pinned source-row scan. Its final block is withheld until
@@ -280,19 +340,44 @@ impl PairwiseFileTiles {
     }
 
     fn next_tile(&mut self) -> io::Result<Option<(usize, usize, Array2<f64>)>> {
+        let ranged = self.mode != TileScores::Neighbors;
+        if ranged && self.tile_offset == self.stop_tile {
+            // Empty ranges still verify every source record, checksum and EOF.
+            self.finish()?;
+            return Ok(None);
+        }
+
         if self.query.is_none() {
-            self.read_query_block()?;
-            if self.is_closed() { return Ok(None); }
+            if ranged {
+                let (row_block, column_block) = tile_position(
+                    self.tile_offset, self.blocks, self.total_tiles,
+                );
+                let row_offset = row_block * self.block_rows;
+                let column_offset = column_block * self.block_rows;
+                PinnedSnapshot::skip_rows(
+                    self.queries.as_mut().expect("source rows remain unread"),
+                    row_offset - self.next_query_offset, self.block_rows,
+                )?;
+                self.next_query_offset = row_offset;
+                self.read_query_block()?;
+                self.candidates = Some(self.new_pass()?);
+                PinnedSnapshot::skip_rows(
+                    self.candidates.as_mut().expect("new candidate scan exists"),
+                    column_offset, self.block_rows,
+                )?;
+                self.column_offset = column_offset;
+            } else {
+                self.read_query_block()?;
+                if self.is_closed() { return Ok(None); }
+            }
         }
         if self.candidates.is_none() {
+            // Graph rows need every candidate block, including lower-ID rows.
+            // Upper-triangle ranges initialize their exact column above.
             self.candidates = Some(self.new_pass()?);
             self.column_offset = 0;
         }
         let candidates = self.candidates.as_mut().expect("source block has a candidate scan");
-        while self.mode != TileScores::Neighbors && self.column_offset < self.row_offset {
-            let skipped = candidates.read_chunk(self.block_rows)?;
-            self.column_offset += skipped.len();
-        }
         let candidate = candidates.read_chunk(self.block_rows)?;
         let column_offset = self.column_offset;
         self.column_offset += candidate.len();
@@ -311,8 +396,8 @@ impl PairwiseFileTiles {
                 query, query, self.row_offset, column_offset, self.seed, self.mode,
             )
         } else if column_offset < self.row_offset {
-            // Pairwise statistics (including seeded ones) always use the
-            // smaller global ID as query. Transpose the owned tile in place.
+            // Graph scores use canonical smaller-ID-first pair orientation.
+            // Transpose the owned tile without copying its score buffer.
             prepared_pairwise_tile(
                 &candidate, query, column_offset, self.row_offset, self.seed, self.mode,
             ).reversed_axes()
@@ -322,12 +407,19 @@ impl PairwiseFileTiles {
             )
         };
         let row_offset = self.row_offset;
-        if last_column {
+        if ranged && self.tile_offset + 1 == self.stop_tile {
+            // The selected final tile stays private until all unread tails
+            // validate. Explicit finish does not claim uncomputed progress.
             self.query = None;
-            if self.next_query_offset == self.total_rows { self.complete(); }
+            self.finish()?;
+        } else if last_column {
+            self.query = None;
+            if !ranged && self.next_query_offset == self.total_rows { self.complete(); }
         }
+        if ranged { self.tile_offset += 1; }
         Ok(Some((row_offset, column_offset, values)))
     }
+
 }
 
 impl Iterator for PairwiseFileTiles {
@@ -418,6 +510,7 @@ impl PairwiseFileTopK {
     pub fn row_start(&self) -> usize { self.rows.start }
     pub fn row_stop(&self) -> usize { self.rows.end }
     pub fn k(&self) -> usize { self.k }
+    pub fn seed(&self) -> u64 { self.scan.seed() }
     pub fn min_score(&self) -> Option<f64> { self.min_score }
     pub fn is_closed(&self) -> bool { self.scan.is_closed() }
     pub fn is_validated(&self) -> bool { self.scan.is_validated() }

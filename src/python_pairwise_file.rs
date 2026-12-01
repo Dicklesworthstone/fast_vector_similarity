@@ -15,6 +15,14 @@ pub(crate) fn tile_error(error: io::Error) -> PyErr {
 
 pub(crate) struct TileRows(usize);
 
+struct TileOffset(u128);
+
+impl<'py> FromPyObject<'py> for TileOffset {
+    fn extract(value: &'py PyAny) -> PyResult<Self> {
+        python_index::nonnegative_u128(value, "start_tile").map(Self)
+    }
+}
+
 impl<'py> FromPyObject<'py> for TileRows {
     fn extract(value: &'py PyAny) -> PyResult<Self> {
         let rows = python_index::nonnegative_size(value, "block_rows")?;
@@ -79,6 +87,9 @@ pub(crate) fn pairwise_top_k_file(
 /// an exceptional exit closes. Stage external output until validation succeeds.
 /// File I/O and numerical work release the GIL. Serialize one iterator's use;
 /// independent instances can run concurrently. No collection length hint exists.
+/// start_tile and stop_tile select a half-open range of global tile ordinals.
+/// Skipped prefixes are decoded without scoring; the complete source still
+/// validates before the last selected tile. Save seed and tile_offset to resume.
 #[pyclass(name = "PairwiseFileTiles", module = "fast_vector_similarity")]
 pub(crate) struct PyPairwiseFileTiles {
     inner: PairwiseFileTiles,
@@ -87,19 +98,32 @@ pub(crate) struct PyPairwiseFileTiles {
 #[pymethods]
 impl PyPairwiseFileTiles {
     #[new]
-    #[pyo3(signature = (path, *, block_rows=TileRows(128), seed=None, distances=false))]
-    #[pyo3(text_signature = "(path, *, block_rows=128, seed=None, distances=False)")]
+    #[pyo3(signature = (path, *, block_rows=TileRows(128), seed=None, distances=false, start_tile=TileOffset(0), stop_tile=None))]
+    #[pyo3(text_signature = "(path, *, block_rows=128, seed=None, distances=False, start_tile=0, stop_tile=None)")]
     fn new(
         py: Python<'_>,
         path: &PyAny,
         block_rows: TileRows,
         seed: Option<&PyAny>,
         distances: bool,
+        start_tile: TileOffset,
+        stop_tile: Option<&PyAny>,
     ) -> PyResult<Self> {
         let seed = python_stats::seed(seed)?;
+        let stop_tile = stop_tile.filter(|value| !value.is_none())
+            .map(|value| python_index::nonnegative_u128(value, "stop_tile")).transpose()?;
+        if stop_tile.is_some_and(|stop| start_tile.0 > stop) {
+            return Err(PyValueError::new_err("start_tile must not exceed stop_tile"));
+        }
         let path = python_index::snapshot_path(py, path)?;
-        let inner = py.allow_threads(|| PairwiseFileTiles::open(path, seed, block_rows.0, distances))
-            .map_err(tile_error)?;
+        let inner = py.allow_threads(|| match stop_tile {
+            Some(stop) => PairwiseFileTiles::open_range(
+                path, seed, block_rows.0, distances, start_tile.0..stop,
+            ),
+            None => PairwiseFileTiles::open_range(
+                path, seed, block_rows.0, distances, start_tile.0..,
+            ),
+        }).map_err(tile_error)?;
         Ok(Self { inner })
     }
 
@@ -160,6 +184,21 @@ impl PyPairwiseFileTiles {
 
     #[getter]
     fn block_rows(&self) -> usize { self.inner.block_rows() }
+
+    #[getter]
+    fn total_tiles(&self) -> u128 { self.inner.total_tiles() }
+
+    #[getter]
+    fn tile_offset(&self) -> u128 { self.inner.tile_offset() }
+
+    #[getter]
+    fn start_tile(&self) -> u128 { self.inner.start_tile() }
+
+    #[getter]
+    fn stop_tile(&self) -> u128 { self.inner.stop_tile() }
+
+    #[getter]
+    fn seed(&self) -> u64 { self.inner.seed() }
 
     #[getter]
     fn distances(&self) -> bool { self.inner.is_distances() }
@@ -275,6 +314,9 @@ impl PyPairwiseFileTopK {
 
     #[getter]
     fn min_score(&self) -> Option<f64> { self.inner.min_score() }
+
+    #[getter]
+    fn seed(&self) -> u64 { self.inner.seed() }
 
     #[getter]
     fn start_row(&self) -> usize { self.inner.row_start() }

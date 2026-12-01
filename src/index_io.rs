@@ -22,6 +22,9 @@ pub use reader::SimilarityIndexReader;
 mod score_file;
 pub use score_file::ScoreFileTiles;
 
+#[path = "pinned_snapshot.rs"]
+mod pinned;
+
 #[path = "pairwise_file.rs"]
 mod file_tiles;
 pub use file_tiles::{PairwiseFileTiles, PairwiseFileTopK};

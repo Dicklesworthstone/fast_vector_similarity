@@ -676,6 +676,13 @@ pub(crate) fn nonnegative_size(value: &PyAny, name: &str) -> PyResult<usize> {
     )))
 }
 
+pub(crate) fn nonnegative_u128(value: &PyAny, name: &str) -> PyResult<u128> {
+    real_numeric_type(value, name)?;
+    value.extract::<u128>().map_err(|_| PyValueError::new_err(format!(
+        "{name} must be a non-negative integer fitting 128 bits"
+    )))
+}
+
 fn seed(value: Option<&PyAny>) -> PyResult<Option<u64>> {
     let Some(value) = value.filter(|value| !value.is_none()) else {
         return Ok(None);

@@ -691,6 +691,63 @@ an iterator of `io::Result<(usize, usize, Array2<f64>)>`. Its metadata, `finish`
 `close`, `is_closed`, and `is_validated` follow the same contracts. The iterator
 is fused after exhaustion or error and retains no borrowed caller data.
 
+#### Resuming and partitioning file-backed pairwise jobs
+
+`PairwiseFileTiles` accepts `start_tile=0` and `stop_tile=None` to select a
+half-open range of tile positions in the complete upper-triangle traversal.
+These positions count tiles, not vector rows or individual pairs. A range can
+start or end in the middle of a block-grid row. Skipped input is decoded with
+bounded memory without scoring the preceding tiles, so an interrupted job can
+restart at its next tile and independent workers can process disjoint ranges.
+
+```python
+import fast_vector_similarity as fvs
+
+# Use the same immutable snapshot contents and block size for every partition.
+with fvs.PairwiseFileTiles("embeddings.fvs", block_rows=128, seed=42) as plan:
+    total_tiles = plan.total_tiles
+    actual_seed = plan.seed
+    # Context exit validates the source without computing the tile matrix.
+
+worker_count = 4
+worker_number = 2
+start = total_tiles * worker_number // worker_count
+stop = total_tiles * (worker_number + 1) // worker_count
+with fvs.PairwiseFileTiles(
+    "embeddings.fvs", block_rows=128, seed=actual_seed,
+    start_tile=start, stop_tile=stop,
+) as tiles:
+    for row, column, values in tiles:
+        write_tile(row, column, values)  # Your staged output sink.
+        next_tile_to_save = tiles.tile_offset
+```
+
+The read-only `tile_offset` is the next actual tile position. Save it only after
+durably writing that tile's output, together with `block_rows`, `distances`,
+`seed`, and the immutable source version. Resuming with the saved seed also
+reproduces a run that originally omitted `seed`: the chosen root seed is now
+available through the property. A successful explicit `finish()` validates
+input and skips omitted calculations; it does not advance `tile_offset` over
+uncomputed work.
+
+`start_tile` and `stop_tile` expose the chosen range, while `total_tiles` always
+describes the whole source. For `m = ceil(total_rows / block_rows)` blocks,
+there are `m * (m + 1) / 2` tiles. Rust uses `u128` tile positions and Python
+uses integers, so valid positions do not overflow a machine-sized row index.
+The mapping from tile positions to row/column offsets uses integer arithmetic.
+Ranges must satisfy `0 <= start_tile <= stop_tile <= total_tiles`.
+
+The final selected tile is withheld until the entire source validates, including
+unselected prefixes and suffixes. An empty range performs validation and yields
+no tiles. Each partition must complete successfully before its staged output
+is published, and output from separate runs must refer to the same immutable
+source contents. The existing lifetime, corruption, and no-allocation-hint
+contracts apply to ranged traversal too.
+
+Rust provides `PairwiseFileTiles::open_range(path, seed, block_rows, distances,
+range)`, accepting standard `RangeBounds<u128>`, including `start..stop`,
+`start..`, and `..`. Existing `open` calls still traverse the complete source.
+
 #### Exact neighbor graphs from corpora larger than memory
 
 `pairwise_top_k_file` builds a complete exact nearest-neighbor graph directly
@@ -785,6 +842,12 @@ empty lists while still validating the input. Snapshot pinning, `finish()`,
 
 Rust exposes `PairwiseFileTopK::open(path, k, seed, block_rows, min_score)`.
 Its iterator yields `io::Result<(usize, Vec<Vec<SimilarityMatch>>)>`.
+
+An omitted seed is chosen once per graph iterator. Read `graph.seed` and save
+it with the immutable source identity to reproduce the graph in another run.
+The existing `k`, `min_score`, schema, block-size, and lifecycle properties remain
+available. Exhaust the iterator before publishing a complete graph; `finish()`
+validates unread input while omitting any uncomputed neighbor batches.
 
 To resume at a saved row or split the graph between workers, pass
 `start_row` (inclusive) and `stop_row` (exclusive). Omitting `stop_row`
