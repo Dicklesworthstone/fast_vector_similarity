@@ -127,6 +127,26 @@ impl fmt::Display for PairwiseChunksError {
 
 impl Error for PairwiseChunksError {}
 
+/// Invalid position or span requested on a bounded pairwise traversal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PairwiseRangeError {
+    /// Both endpoints must fit the triangle and start must not exceed end.
+    OutOfBounds,
+    /// The requested span exceeds the configured per-read output limit.
+    ExceedsChunkSize,
+}
+
+impl fmt::Display for PairwiseRangeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::OutOfBounds => "expected 0 <= start <= stop <= total_pairs",
+            Self::ExceedsChunkSize => "requested pair range exceeds chunk_size",
+        })
+    }
+}
+
+impl Error for PairwiseRangeError {}
+
 /// An owned, bounded-output traversal of distinct unordered corpus pairs.
 ///
 /// Each item is `(offset, values)`, where `offset` is the zero-based position
@@ -196,6 +216,38 @@ impl PairwiseChunks {
         self.offset
     }
 
+    /// Set the next condensed offset without evaluating the skipped pairs.
+    /// Seeking to total_pairs exhausts the iterator until the next seek.
+    /// Invalid positions leave the current position unchanged.
+    pub fn seek(&mut self, offset: usize) -> Result<(), PairwiseRangeError> {
+        if offset > self.total {
+            return Err(PairwiseRangeError::OutOfBounds);
+        }
+        self.offset = offset;
+        Ok(())
+    }
+
+    /// Score a half-open span without moving the iterator. The requested
+    /// length may be at most chunk_size. Offset boundaries need not align
+    /// with rows or chunks. All reads reuse the same corpus and root seed.
+    pub fn read_range(&self, range: std::ops::Range<usize>) -> Result<Vec<f64>, PairwiseRangeError> {
+        if range.start > range.end || range.end > self.total {
+            return Err(PairwiseRangeError::OutOfBounds);
+        }
+        if range.len() > self.chunk_size {
+            return Err(PairwiseRangeError::ExceedsChunkSize);
+        }
+        Ok(self.score_range(range.start, range.len()))
+    }
+
+    fn score_range(&self, start: usize, count: usize) -> Vec<f64> {
+        let mut values = vec![0.0; count];
+        score_condensed_range(
+            &self.candidates, &self.index, self.seed, self.distances, self.total, start, &mut values,
+        );
+        values
+    }
+
     /// Maximum number of values returned by one call to next().
     pub fn chunk_size(&self) -> usize {
         self.chunk_size
@@ -211,16 +263,7 @@ impl Iterator for PairwiseChunks {
         }
         let start = self.offset;
         let count = self.chunk_size.min(self.total - start);
-        let mut values = vec![0.0; count];
-        score_condensed_range(
-            &self.candidates,
-            &self.index,
-            self.seed,
-            self.distances,
-            self.total,
-            start,
-            &mut values,
-        );
+        let values = self.score_range(start, count);
         self.offset += count;
         Some((start, values))
     }

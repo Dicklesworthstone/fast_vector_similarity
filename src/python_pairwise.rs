@@ -144,6 +144,20 @@ impl PyPairwiseChunks {
         py.allow_threads(|| self.inner.next())
     }
 
+    /// Resume iteration at a condensed offset without scoring preceding pairs.
+    fn seek(&mut self, offset: &PyAny) -> PyResult<()> {
+        let offset = python_index::nonnegative_size(offset, "offset")?;
+        self.inner.seek(offset).map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    /// Read [start, stop) without moving the cursor. Length is limited to chunk_size.
+    fn read_range(&self, py: Python<'_>, start: &PyAny, stop: &PyAny) -> PyResult<Vec<f64>> {
+        let start = python_index::nonnegative_size(start, "start")?;
+        let stop = python_index::nonnegative_size(stop, "stop")?;
+        py.allow_threads(|| self.inner.read_range(start..stop))
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
     /// Number of pairs in the complete condensed result.
     #[getter]
     fn total_pairs(&self) -> usize {

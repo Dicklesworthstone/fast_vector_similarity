@@ -20,7 +20,7 @@ pub use index::SimilarityIndex;
 pub use pairwise::{
     pairwise_distances, pairwise_distances_chunks, pairwise_distances_condensed,
     pairwise_similarity, pairwise_similarity_chunks, pairwise_similarity_condensed,
-    pairwise_top_k, PairwiseChunks, PairwiseChunksError,
+    pairwise_top_k, PairwiseChunks, PairwiseChunksError, PairwiseRangeError,
 };
 pub use streaming::{StreamingSearchError, StreamingTopK, StreamingTopKMany};
 pub use search::{

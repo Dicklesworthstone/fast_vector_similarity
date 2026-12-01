@@ -491,6 +491,28 @@ and rejects zero/oversized chunks or a pair count that cannot fit in `usize`
 before preparing the corpus.
 
 
+A saved condensed offset is sufficient to resume an interrupted write. Recreate
+the iterator with the same row order, measure, and explicit seed, then call
+`seek(offset)`. The next chunk starts at that offset, even in the middle of a
+triangle row. Seeking to `total_pairs` marks the traversal complete. For
+independent reads, `read_range(start, stop)` returns just those scores and
+leaves the cursor in place. Each read is limited to `chunk_size` values.
+
+```python
+pairs = fvs.pairwise_distances_chunks(rows, seed=17, chunk_size=4096)
+# Read a sample from the far end without scoring the preceding pairs.
+tail = pairs.read_range(max(0, pairs.total_pairs - 10), pairs.total_pairs)
+# Resume a sequential consumer at its first unwritten pair.
+pairs.seek(first_unwritten_offset)
+for offset, values in pairs:
+    output[offset:offset + len(values)] = values
+```
+
+In Rust the same operations are `chunks.seek(offset)?` and
+`chunks.read_range(start..stop)?`. Invalid ranges leave the cursor untouched.
+Overlapping reads on one traversal reproduce the same pair values, including
+when it chose a random seed at construction.
+
 #### Exact nearest-neighbor graphs
 
 Use `pairwise_top_k` to find the strongest neighbors of **every row in one
