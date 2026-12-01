@@ -22,6 +22,10 @@ pub use reader::SimilarityIndexReader;
 mod score_file;
 pub use score_file::ScoreFileTiles;
 
+#[path = "matrix_npy.rs"]
+mod matrix_npy;
+pub use matrix_npy::{write_pairwise_matrix_npy, write_score_matrix_npy};
+
 #[path = "pinned_snapshot.rs"]
 mod pinned;
 
@@ -200,6 +204,21 @@ fn create_temporary(
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not create temporary index file"))
 }
 
+fn write_atomically(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let (temporary, mut file, permissions) = create_temporary(path, false)?;
+    let result = (|| {
+        write(&mut file)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() { let _ = fs::remove_file(&temporary); }
+    result
+}
+
 impl SimilarityIndex {
     /// Write a versioned little-endian snapshot of the prepared index.
     /// Coordinates, norms, labels and marginals retain their exact float bits.
@@ -241,18 +260,7 @@ impl SimilarityIndex {
     /// replacing an existing file preserves its permission bits.
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
-        let (temporary, mut file, permissions) = create_temporary(path, false)?;
-        let result = (|| {
-            self.write_to(&mut file)?;
-            if let Some(permissions) = permissions {
-                file.set_permissions(permissions)?;
-            }
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temporary, path)
-        })();
-        if result.is_err() { let _ = fs::remove_file(&temporary); }
-        result
+        write_atomically(path, |file| self.write_to(file))
     }
 
     /// Load a prepared index from a snapshot file.

@@ -5,7 +5,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::io;
 
-fn score_error(error: io::Error) -> PyErr {
+pub(crate) fn score_error(error: io::Error) -> PyErr {
     if error.kind() == io::ErrorKind::InvalidInput {
         PyValueError::new_err(error.to_string())
     } else {
@@ -13,7 +13,7 @@ fn score_error(error: io::Error) -> PyErr {
     }
 }
 
-fn block_rows(value: Option<&PyAny>, name: &str) -> PyResult<usize> {
+pub(crate) fn block_rows(value: Option<&PyAny>, name: &str) -> PyResult<usize> {
     let rows = value.map_or(Ok(128), |value| python_index::nonnegative_size(value, name))?;
     if rows == 0 {
         return Err(PyValueError::new_err("block row counts must be positive"));

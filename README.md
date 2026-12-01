@@ -882,35 +882,32 @@ diagonal cells when both paths refer to the same file. This API preserves
 directed query-to-corpus semantics; `PairwiseFileTiles` separately provides
 symmetric unordered-pair semantics. Undefined scores remain `NaN`.
 
+For a complete matrix on disk, write a NumPy file directly. Both native writers
+return the seed used and publish the destination after validating the inputs and
+syncing the output. NumPy can open the result as a memory map, including its
+shape and dtype, without loading the complete matrix into RAM.
+
 ```python
-import os
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import numpy as np
 import fast_vector_similarity as fvs
 
-destination = Path("query_candidate_scores.f64")
-with TemporaryDirectory(dir=destination.parent) as temporary:
-    staged = Path(temporary) / "scores.f64"
-    with fvs.ScoreFileTiles(
-        "queries.fvs", "candidates.fvs",
-        query_block_rows=64, candidate_block_rows=512, seed=42,
-    ) as tiles:
-        shape = (tiles.query_rows, tiles.candidate_rows)
-        if not all(shape):
-            staged.write_bytes(b"")
-        else:
-            output = np.memmap(staged, mode="w+", dtype=np.float64, shape=shape)
-            try:
-                for query, candidate, values in tiles:
-                    block = np.asarray(values, dtype=np.float64)
-                    height, width = block.shape
-                    output[query:query + height, candidate:candidate + width] = block
-                output.flush()
-            finally:
-                del output
-    os.replace(staged, destination)
+seed = fvs.write_score_matrix_npy(
+    "queries.fvs", "candidates.fvs", "scores.npy",
+    query_block_rows=64, candidate_block_rows=512, seed=42,
+)
+scores = np.load("scores.npy", mmap_mode="r")
+first_ten = scores[0, :10]
+
+# For symmetric pairwise distances within one corpus:
+fvs.write_pairwise_matrix_npy(
+    "candidates.fvs", "distances.npy", block_rows=128, seed=seed, distances=True,
+)
 ```
+
+The output is a row-major little-endian float64 array and occupies eight bytes
+per cell plus a small header. Both functions accept a new or existing output
+path distinct from the input. Empty axes retain their shape. For symmetric
+similarities, omit `distances=True`. Rust exposes the same two functions.
 
 Query scorers are prepared once per query block and reused for every candidate
 block, including Kendall ordering and full-data distance-correlation caches.
@@ -932,7 +929,8 @@ no tiles but still validate both sources, including on normal context exit.
 `finish()` validates unread input without computing omitted scores; `close()`
 and exceptional context exits release resources without validation. Earlier
 tiles remain provisional, so publish staged output only after successful
-completion as shown above. Errors close and permanently end the iterator.
+completion. The native NumPy writers handle staging and publication automatically.
+Errors close and permanently end the iterator.
 
 Read-only properties expose `query_rows`, `candidate_rows`, `dimensions`,
 `similarity_measure`, both block sizes, `seed`, `closed`, and `validated`.
