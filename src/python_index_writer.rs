@@ -1,0 +1,152 @@
+//! Native Python construction of prepared snapshots from bounded input blocks.
+
+use crate::{python_index, SimilarityIndexWriter, SimilarityMeasure};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use std::io;
+
+fn writer_error(error: io::Error) -> PyErr {
+    if error.kind() == io::ErrorKind::InvalidInput {
+        PyValueError::new_err(error.to_string())
+    } else {
+        python_index::snapshot_error(error)
+    }
+}
+
+fn require_open(writer: &SimilarityIndexWriter) -> PyResult<()> {
+    if writer.is_closed() {
+        Err(PyValueError::new_err("index writer is closed"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Build one prepared index file from successive bounded blocks.
+///
+/// The measure and dimension are fixed at construction. add_block prepares
+/// only the supplied rows; add_index writes an existing prepared representation
+/// directly. No complete corpus or previous block is retained. An existing
+/// destination is unchanged until finish successfully publishes the snapshot.
+/// A normal context-manager exit finishes; an exceptional exit aborts.
+/// Abandoning an unfinished writer removes its temporary file.
+///
+/// Python inputs are validated and owned before preparation. Preparation and
+/// file I/O release the GIL. Serialize operations on one writer; independent
+/// writers may execute concurrently. The output uses the ordinary snapshot
+/// format accepted by SimilarityIndex.load and StreamingTopK.add_file.
+#[pyclass(name = "SimilarityIndexWriter", module = "fast_vector_similarity")]
+pub(crate) struct PySimilarityIndexWriter {
+    inner: SimilarityIndexWriter,
+}
+
+#[pymethods]
+impl PySimilarityIndexWriter {
+    #[new]
+    #[pyo3(signature = (path, dimensions, similarity_measure = "cosine_similarity"))]
+    fn new(
+        py: Python<'_>,
+        path: &PyAny,
+        dimensions: &PyAny,
+        similarity_measure: &str,
+    ) -> PyResult<Self> {
+        let dimensions = python_index::nonnegative_size(dimensions, "dimensions")?;
+        let measure = similarity_measure
+            .parse::<SimilarityMeasure>()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let path = python_index::snapshot_path(py, path)?;
+        let inner = py
+            .allow_threads(|| SimilarityIndexWriter::create(path, dimensions, measure))
+            .map_err(writer_error)?;
+        Ok(Self { inner })
+    }
+
+    /// Prepare and append one finite matrix of rows to the pending snapshot.
+    ///
+    /// Row order is preserved across blocks, including undefined statistics.
+    /// Invalid input or schema leaves the writer usable and its row count
+    /// unchanged. An I/O failure closes the writer without publishing it.
+    fn add_block(&mut self, py: Python<'_>, candidates: &PyAny) -> PyResult<()> {
+        require_open(&self.inner)?;
+        let candidates = python_index::matrix(
+            py, candidates, "candidates", Some(self.inner.dimensions()),
+        )?;
+        py.allow_threads(|| self.inner.add_block(candidates))
+            .map_err(writer_error)
+    }
+
+    /// Append a matching immutable SimilarityIndex or CosineIndex directly.
+    ///
+    /// Cached preparation is written without copying or reconstructing the
+    /// corpus. The source index is borrowed only for this call.
+    fn add_index(&mut self, py: Python<'_>, index: &PyAny) -> PyResult<()> {
+        require_open(&self.inner)?;
+        let index = python_index::prepared_index(index)?;
+        py.allow_threads(|| self.inner.add_index(index))
+            .map_err(writer_error)
+    }
+
+    /// Finalize counts and checksum, sync, and atomically publish the file.
+    ///
+    /// Finalization makes a bounded sequential pass over the temporary file;
+    /// it never loads the complete corpus. Success closes the writer and is
+    /// idempotent. Finishing an aborted or failed writer raises ValueError.
+    fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
+        py.allow_threads(|| self.inner.finish()).map_err(writer_error)
+    }
+
+    /// Close and discard unfinished output, preserving any destination file.
+    ///
+    /// Repeated aborts are harmless. Aborting after a successful finish does
+    /// not remove the published file.
+    fn abort(&mut self, py: Python<'_>) -> PyResult<()> {
+        py.allow_threads(|| self.inner.abort()).map_err(writer_error)
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        require_open(&slf.inner)?;
+        Ok(slf)
+    }
+
+    fn __exit__(
+        &mut self,
+        py: Python<'_>,
+        exc_type: &PyAny,
+        _exc_value: &PyAny,
+        _traceback: &PyAny,
+    ) -> PyResult<bool> {
+        if !self.inner.is_closed() {
+            if exc_type.is_none() {
+                py.allow_threads(|| self.inner.finish()).map_err(writer_error)?;
+            } else {
+                py.allow_threads(|| self.inner.abort()).map_err(writer_error)?;
+            }
+        }
+        Ok(false)
+    }
+
+    #[getter]
+    fn rows_written(&self) -> usize {
+        self.inner.rows_written()
+    }
+
+    #[getter]
+    fn dimensions(&self) -> usize {
+        self.inner.dimensions()
+    }
+
+    #[getter]
+    fn similarity_measure(&self) -> &'static str {
+        self.inner.measure().as_str()
+    }
+
+    #[getter]
+    fn closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    #[getter]
+    fn finished(&self) -> bool {
+        self.inner.is_finished()
+    }
+}
+

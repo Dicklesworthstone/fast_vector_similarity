@@ -717,8 +717,9 @@ dimension-assertion and NaN contracts, including non-finite corpus rows.
 Save a prepared `SimilarityIndex` or `CosineIndex` once and restore it in another
 process without supplying the original embeddings. The snapshot stores the
 fixed measure, dimensions, row order, and the representation already used for
-search: scaled cosine coordinates and norms, centered Spearman ranks and norms,
-compact NMI/JSD bins and marginals, or raw coordinates for the other measures.
+search: scaled cosine coordinates and norms, centered Pearson coordinates and
+Spearman ranks with their norms, compact NMI/JSD bins and marginals, or raw
+coordinates for the other measures.
 Loading restores that state directly, without reranking or rebinning it.
 
 ```python
@@ -771,6 +772,71 @@ and `save(path)` / `load(path)` for files, on both index types. All return
 `std::io::Result`. Stream writes may leave partial output on failure; use
 `save` when replacing a file. The reader consumes one complete snapshot and
 requires EOF after its checksum.
+
+### Building saved indexes from bounded input batches
+
+`SimilarityIndexWriter` creates a saved prepared corpus without holding the
+complete corpus in memory. Its measure and dimension are fixed at construction.
+Each `add_block` prepares and writes just the supplied rows, and `add_index`
+writes a matching prepared `SimilarityIndex` or `CosineIndex` directly.
+
+```python
+import fast_vector_similarity as fvs
+
+# batches yields matrices with 768 coordinates per row.
+with fvs.SimilarityIndexWriter(
+    "corpus.fvs", dimensions=768, similarity_measure="cosine_similarity",
+) as writer:
+    for block in batches:
+        writer.add_block(block)
+    print(writer.rows_written)
+
+# Search the resulting file without loading the complete index.
+search = fvs.StreamingTopKMany(queries, 10, seed=42)
+search.add_file("corpus.fvs", chunk_rows=2048)
+neighbors = search.matches()
+```
+
+Raw and prepared blocks can be interleaved, including empty blocks. Their rows
+are concatenated in append order, and undefined statistics retain their row
+positions. All nine metrics are supported. For the same input rows and metric,
+the resulting bytes match a snapshot saved from one complete index. The output
+uses the existing format and works with `load`, `read_from`, and streamed
+`add_file` searches.
+
+The writer holds bounded I/O buffers plus the current block and its preparation;
+it retains no previous blocks. Because the final row count and histogram payload
+size may be unknown initially, `finish()` fills the final header and makes one
+bounded sequential pass over the temporary file to compute its checksum. That
+pass adds disk I/O without loading the corpus into memory.
+
+The destination is published atomically only after finalization and syncing.
+An existing destination remains unchanged while blocks are appended. On Unix,
+the temporary file is private; the published file preserves an existing
+destination's permission bits, or uses mode 0600 for a new file. Parent
+directories must already exist. Python accepts strings, bytes, and
+`os.PathLike` paths, and releases the GIL during preparation and I/O.
+
+A normal context-manager exit calls `finish()`; an exception before publication
+calls `abort()` and propagates the exception. Explicit `abort()` and abandoning
+an unfinished writer also discard its temporary output. `finish()` is
+idempotent after success. Appending after closure or finishing an aborted or
+failed writer raises `ValueError`; aborting an already finished writer leaves
+the published file intact.
+
+Invalid block data, dimensions, or measures do not consume rows and leave the
+writer usable. A write or publication failure closes the writer and preserves
+the destination; filesystem errors retain their `OSError` subclasses. Read-only
+properties expose `rows_written`, `dimensions`, `similarity_measure`,
+`closed`, and `finished`. Serialize operations on one writer; separate writers
+can build different files concurrently.
+
+Rust exposes `SimilarityIndexWriter::create(path, dimensions, measure)`,
+`add_block(Array2<f64>)`, `add_index(&SimilarityIndex)`, `finish()`, and
+`abort()`, with `std::io::Result` errors and matching lifecycle behavior.
+The writer takes ownership of raw blocks and borrows prepared indexes only
+during each append. Dropping an unfinished writer abandons its temporary file.
+
 
 ### Prepared Spearman search
 
@@ -1190,8 +1256,9 @@ search.add_file("new-corpus.fvs", chunk_rows=2048)
 `chunk_rows` is a positive maximum number of resident candidate rows; omission
 or `None` uses 4096. Working storage includes that prepared chunk, query state,
 top-k selection heaps, staged best matches, and each metric's working memory.
-It does not grow with the number of rows in the saved file. Building a new
-snapshot still uses the existing index construction API.
+It does not grow with the number of rows in the saved file. Use
+`SimilarityIndexWriter` to construct new snapshots from bounded input batches
+as well.
 
 The same filters are available as with `add_index`. `candidate_indices` and
 `exclude_index` refer to positions within the **whole file**, independent of

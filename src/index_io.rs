@@ -5,16 +5,21 @@ use crate::{histogram::PreparedHistogram, SimilarityMeasure};
 use ndarray::Array2;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+
+#[path = "index_writer.rs"]
+mod writer;
+pub use writer::SimilarityIndexWriter;
 
 const MAGIC: &[u8; 8] = b"FVSIDX\0\0";
 const VERSION: u32 = 1;
 const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
 const HISTOGRAM_METADATA: u64 = 21 * 8;
+const HEADER_BYTES: u64 = 40;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn invalid(message: &str) -> io::Error {
@@ -69,6 +74,100 @@ fn coordinate_payload(rows: u64, dimensions: u64, prepared: bool) -> io::Result<
         .ok_or_else(|| invalid("index payload size overflows"))
 }
 
+fn index_payload(index: &SimilarityIndex) -> io::Result<u64> {
+    let rows = u64::try_from(index.len()).map_err(|_| invalid("too many index rows"))?;
+    let dimensions = u64::try_from(index.dimensions())
+        .map_err(|_| invalid("too many index dimensions"))?;
+    match &index.corpus {
+        Corpus::Coordinates { .. } => {
+            coordinate_payload(rows, dimensions, representation(index.measure) == 1)
+        }
+        Corpus::Histograms { rows, .. } => rows.iter().try_fold(0u64, |total, row| {
+            let length = if row.is_some() {
+                dimensions.checked_add(HISTOGRAM_METADATA + 1)
+            } else { Some(1) };
+            length.and_then(|length| total.checked_add(length))
+                .ok_or_else(|| invalid("index payload size overflows"))
+        }),
+    }
+}
+
+fn write_header<W: Write>(
+    writer: &mut Encoder<W>,
+    measure: SimilarityMeasure,
+    rows: u64,
+    dimensions: u64,
+    payload: u64,
+) -> io::Result<()> {
+    writer.bytes(MAGIC)?;
+    writer.bytes(&VERSION.to_le_bytes())?;
+    writer.bytes(&[metric_id(measure), representation(measure), 0, 0])?;
+    writer.bytes(&rows.to_le_bytes())?;
+    writer.bytes(&dimensions.to_le_bytes())?;
+    writer.bytes(&payload.to_le_bytes())
+}
+
+fn write_records<W: Write>(index: &SimilarityIndex, writer: &mut Encoder<W>) -> io::Result<()> {
+    match &index.corpus {
+        Corpus::Coordinates { candidates, prepared_norms } => {
+            // Raw zero-coordinate rows have no records. Do not walk a huge
+            // logical zero-sized matrix merely to write an empty payload.
+            if candidates.ncols() == 0 && prepared_norms.is_none() {
+                return Ok(());
+            }
+            for (index, row) in candidates.rows().into_iter().enumerate() {
+                if let Some(norms) = prepared_norms { writer.number(norms[index])?; }
+                for &value in row { writer.number(value)?; }
+            }
+        }
+        Corpus::Histograms { rows, .. } => {
+            for row in rows {
+                if let Some(row) = row {
+                    let (labels, probabilities, entropy) = row.stored_parts();
+                    writer.bytes(&[1])?;
+                    writer.bytes(labels)?;
+                    for &probability in probabilities { writer.number(probability)?; }
+                    writer.number(entropy)?;
+                } else { writer.bytes(&[0])?; }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Save and incremental construction use the same private sibling files and
+// replacement permissions. The incremental writer also reads its final body
+// to checksum the completed header without retaining the serialized corpus.
+fn create_temporary(
+    path: &Path,
+    readable: bool,
+) -> io::Result<(PathBuf, File, Option<fs::Permissions>)> {
+    if path.file_name().is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "index path must name a file"));
+    }
+    let parent = path.parent().filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let permissions = match fs::metadata(path) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    for _ in 0..128 {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = parent.join(format!(".fvs-index-{}-{sequence}.tmp", std::process::id()));
+        let mut options = OpenOptions::new();
+        options.read(readable).write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&temporary) {
+            Ok(file) => return Ok((temporary, file, permissions)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not create temporary index file"))
+}
+
 impl SimilarityIndex {
     /// Write a versioned little-endian snapshot of the prepared index.
     /// Coordinates, norms, labels and marginals retain their exact float bits.
@@ -79,44 +178,11 @@ impl SimilarityIndex {
         let rows = u64::try_from(self.len()).map_err(|_| invalid("too many index rows"))?;
         let dimensions = u64::try_from(self.dimensions())
             .map_err(|_| invalid("too many index dimensions"))?;
-        let storage = representation(self.measure);
-        let payload = match &self.corpus {
-            Corpus::Coordinates { .. } => coordinate_payload(rows, dimensions, storage == 1)?,
-            Corpus::Histograms { rows, .. } => rows.iter().try_fold(0u64, |total, row| {
-                let length = if row.is_some() {
-                    dimensions.checked_add(HISTOGRAM_METADATA + 1)
-                } else { Some(1) };
-                length.and_then(|length| total.checked_add(length))
-                    .ok_or_else(|| invalid("index payload size overflows"))
-            })?,
-        };
-        let mut writer = Encoder { inner: BufWriter::new(writer), hash: HASH_OFFSET };
-        writer.bytes(MAGIC)?;
-        writer.bytes(&VERSION.to_le_bytes())?;
-        writer.bytes(&[metric_id(self.measure), storage, 0, 0])?;
-        writer.bytes(&rows.to_le_bytes())?;
-        writer.bytes(&dimensions.to_le_bytes())?;
-        writer.bytes(&payload.to_le_bytes())?;
-        match &self.corpus {
-            Corpus::Coordinates { candidates, prepared_norms } => {
-                for (index, row) in candidates.rows().into_iter().enumerate() {
-                    if let Some(norms) = prepared_norms { writer.number(norms[index])?; }
-                    for &value in row { writer.number(value)?; }
-                }
-            }
-            Corpus::Histograms { rows, .. } => {
-                for row in rows {
-                    if let Some(row) = row {
-                        let (labels, probabilities, entropy) = row.stored_parts();
-                        writer.bytes(&[1])?;
-                        writer.bytes(labels)?;
-                        for &probability in probabilities { writer.number(probability)?; }
-                        writer.number(entropy)?;
-                    } else { writer.bytes(&[0])?; }
-                }
-            }
-        }
-        writer.inner.write_all(&writer.hash.to_le_bytes())?;
+        let payload = index_payload(self)?;
+        let mut writer = Encoder { inner: BufWriter::new(writer), hash: Some(HASH_OFFSET) };
+        write_header(&mut writer, self.measure, rows, dimensions, payload)?;
+        write_records(self, &mut writer)?;
+        writer.inner.write_all(&writer.hash.expect("snapshot hashing is enabled").to_le_bytes())?;
         writer.inner.flush()
     }
 
@@ -141,33 +207,7 @@ impl SimilarityIndex {
     /// replacing an existing file preserves its permission bits.
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
-        if path.file_name().is_none() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "index path must name a file"));
-        }
-        let parent = path.parent().filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let permissions = match fs::metadata(path) {
-            Ok(metadata) => Some(metadata.permissions()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        let mut output = None;
-        for _ in 0..128 {
-            let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let temporary = parent.join(format!(".fvs-index-{}-{sequence}.tmp", std::process::id()));
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            options.mode(0o600);
-            match options.open(&temporary) {
-                Ok(file) => { output = Some((temporary, file)); break; }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        let (temporary, mut file) = output.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::AlreadyExists, "could not create temporary index file")
-        })?;
+        let (temporary, mut file, permissions) = create_temporary(path, false)?;
         let result = (|| {
             self.write_to(&mut file)?;
             if let Some(permissions) = permissions {
@@ -330,13 +370,15 @@ impl<R: Read> SnapshotReader<R> {
 
 struct Encoder<W: Write> {
     inner: BufWriter<W>,
-    hash: u64,
+    // Incremental construction hashes the finalized header and body together
+    // on its bounded reread, so it need not hash discarded per-block streams.
+    hash: Option<u64>,
 }
 
 impl<W: Write> Encoder<W> {
     fn bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.inner.write_all(bytes)?;
-        hash_bytes(&mut self.hash, bytes);
+        if let Some(hash) = &mut self.hash { hash_bytes(hash, bytes); }
         Ok(())
     }
 

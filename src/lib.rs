@@ -6,6 +6,7 @@ mod histogram;
 mod index;
 mod pairwise;
 mod python_index;
+mod python_index_writer;
 mod python_pairwise;
 mod python_stats;
 mod python_streaming;
@@ -17,6 +18,7 @@ mod streaming;
 pub use cosine::{cosine_similarity, pearson_correlation};
 pub use cosine_index::CosineIndex;
 pub use index::SimilarityIndex;
+pub use index::persistence::SimilarityIndexWriter;
 pub use pairwise::{
     pairwise_distances, pairwise_distances_chunks, pairwise_distances_condensed,
     pairwise_similarity, pairwise_similarity_chunks, pairwise_similarity_condensed,
@@ -664,6 +666,7 @@ fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_class::<python_index::PyCandidateSelection>()?;
     m.add_class::<python_index::PyCosineIndex>()?;
     m.add_class::<python_index::PySimilarityIndex>()?;
+    m.add_class::<python_index_writer::PySimilarityIndexWriter>()?;
     m.add_class::<python_streaming::PyStreamingTopK>()?;
     m.add_class::<python_streaming::PyStreamingTopKMany>()?;
     m.add_class::<python_pairwise::PyPairwiseChunks>()?;
