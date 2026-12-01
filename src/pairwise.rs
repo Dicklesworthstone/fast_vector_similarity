@@ -501,7 +501,16 @@ fn pair_scorer(
     i: usize,
     seed: u64,
 ) -> QueryScorer<'_> {
-    let row_seed = crate::stats::derive_seed(seed, PAIRWISE_STREAM, i as u64);
+    pair_scorer_at(index, i, i, seed)
+}
+
+fn pair_scorer_at(
+    index: &SimilarityIndex,
+    i: usize,
+    row_id: usize,
+    seed: u64,
+) -> QueryScorer<'_> {
+    let row_seed = crate::stats::derive_seed(seed, PAIRWISE_STREAM, row_id as u64);
     index.query_scorer(i, Some(row_seed))
 }
 
@@ -648,8 +657,52 @@ fn fill_pairwise_matrix(
     distances: bool,
     output: &mut Array2<f64>,
 ) {
-    let rows = index.len();
     let seed = seed.unwrap_or_else(rand::random);
+    fill_prepared_pairwise_tile(index, index, 0, 0, seed, distances, output);
+}
+
+// Evaluate two bounded blocks of one saved corpus in the upper-triangle block
+// grid. The caller guarantees matching schemas and disjoint off-diagonal row
+// ranges. A diagonal tile passes the same block as both arguments. Global row
+// IDs preserve the complete pairwise matrix's random streams across blocks.
+pub(crate) fn prepared_pairwise_tile(
+    queries: &SimilarityIndex,
+    candidates: &SimilarityIndex,
+    row_offset: usize,
+    column_offset: usize,
+    seed: u64,
+    distances: bool,
+) -> Array2<f64> {
+    let mut output = Array2::zeros((queries.len(), candidates.len()));
+    fill_prepared_pairwise_tile(
+        queries, candidates, row_offset, column_offset, seed, distances, &mut output,
+    );
+    output
+}
+
+fn fill_prepared_pairwise_tile(
+    queries: &SimilarityIndex,
+    candidates: &SimilarityIndex,
+    row_offset: usize,
+    column_offset: usize,
+    seed: u64,
+    distances: bool,
+    output: &mut Array2<f64>,
+) {
+    let rows = queries.len();
+    let columns = candidates.len();
+    let diagonal = row_offset == column_offset;
+    debug_assert_eq!(queries.measure(), candidates.measure());
+    debug_assert_eq!(queries.dimensions(), candidates.dimensions());
+    debug_assert_eq!(output.dim(), (rows, columns));
+    debug_assert!(row_offset <= column_offset);
+    debug_assert!(!diagonal || rows == columns);
+    debug_assert!(row_offset.checked_add(rows).is_some());
+    debug_assert!(column_offset.checked_add(columns).is_some());
+    debug_assert!(diagonal || row_offset + rows <= column_offset);
+    if rows == 0 || columns == 0 || (diagonal && rows == 1 && distances) {
+        return;
+    }
     let values = output
         .as_slice_mut()
         .expect("new output has standard layout");
@@ -658,27 +711,31 @@ fn fill_pairwise_matrix(
     // Bound the number of live query preparations, including when a metric
     // itself uses Rayon and suspends its caller while other tasks run.
     values
-        .par_chunks_mut(chunk_rows * rows)
+        .par_chunks_mut(chunk_rows * columns)
         .enumerate()
         .for_each(|(chunk, values)| {
-            for (offset, row) in values.chunks_mut(rows).enumerate() {
+            for (offset, row) in values.chunks_mut(columns).enumerate() {
                 let i = chunk * chunk_rows + offset;
-                let first = i + usize::from(distances);
-                if first == rows {
+                let first = if diagonal { i + usize::from(distances) } else { 0 };
+                if first == columns {
                     continue;
                 }
-                let scorer = pair_scorer(index, i, seed);
+                let scorer = pair_scorer_at(queries, i, row_offset + i, seed);
                 for (j, value) in row.iter_mut().enumerate().skip(first) {
-                    *value = pair_value(index.score(&scorer, j), distances);
+                    *value = pair_value(
+                        candidates.score_with_row_id(&scorer, j, column_offset + j), distances,
+                    );
                 }
             }
         });
     // Every source entry is above the diagonal, and every destination is below
     // it. Mirror after parallel scoring without aliasing or unsafe access.
-    for i in 1..rows {
-        let (earlier, row_and_later) = values.split_at_mut(i * rows);
-        for j in 0..i {
-            row_and_later[j] = earlier[j * rows + i];
+    if diagonal {
+        for i in 1..rows {
+            let (earlier, row_and_later) = values.split_at_mut(i * columns);
+            for j in 0..i {
+                row_and_later[j] = earlier[j * columns + i];
+            }
         }
     }
 }

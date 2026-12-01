@@ -599,6 +599,96 @@ still takes quadratic work. Applying a pairwise method separately to blocks
 from `SimilarityIndexReader` computes only pairs within each block; it does
 not include pairs across blocks.
 
+#### Complete pairwise output when the corpus exceeds memory
+
+`PairwiseFileTiles` computes a complete pairwise matrix directly from a saved
+prepared index, including pairs that cross input-block boundaries. It holds at
+most two prepared blocks and bounded tile output instead of loading the full
+corpus. Each iteration yields `(row_offset, column_offset, values)`, where
+`values` is a nested list with at most `block_rows` rows and columns. The default
+block size is 128 rows. Only the upper triangle of the block grid is emitted,
+in row-major block order; diagonal tiles are already symmetric. Mirror each
+off-diagonal tile by transposing it to fill the lower triangle.
+
+The following example writes a disk-backed distance matrix and publishes it
+only after the complete input has validated:
+
+```python
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import numpy as np
+import fast_vector_similarity as fvs
+
+destination = Path("distances.f64")
+with TemporaryDirectory(dir=destination.parent) as temporary:
+    staged = Path(temporary) / "distances.f64"
+    with fvs.PairwiseFileTiles(
+        "embeddings.fvs", block_rows=128, seed=42, distances=True,
+    ) as tiles:
+        row_count = tiles.total_rows
+        if row_count == 0:
+            staged.write_bytes(b"")  # A zero-length file cannot be memory-mapped.
+        else:
+            output = np.memmap(
+                staged, mode="w+", dtype=np.float64,
+                shape=(row_count, row_count),
+            )
+            try:
+                for row, column, values in tiles:
+                    block = np.asarray(values, dtype=np.float64)
+                    height, width = block.shape
+                    output[row:row + height, column:column + width] = block
+                    if row != column:
+                        output[column:column + width, row:row + height] = block.T
+                output.flush()
+            finally:
+                del output
+    os.replace(staged, destination)
+```
+
+Omit `distances=True` to obtain similarities. With the same explicit seed, the
+assembled output is bit-identical to `pairwise_similarity` or
+`pairwise_distances` on the original corpus, independently of block size and
+worker count. An omitted seed is selected once per iterator. Similarity
+diagonals contain the actual self-statistics, distance diagonals are exactly
+zero, and undefined off-diagonal scores remain `NaN`. Distances retain the
+score-complement interpretation and limitations described above. All nine
+measures and legacy Hoeffding snapshots are supported.
+
+The iterator keeps one source file open and uses independent logical read
+positions for query and candidate passes. Replacing its pathname does not
+switch later passes to the replacement. The source contents must remain
+unchanged: complete passes verify the checksum and exact EOF, and their
+checksums must agree. Earlier tiles are provisional; the final tile is withheld
+until validation succeeds. A read, decoding, or checksum error closes the
+source, raises an exception, and permanently ends iteration. Stage output as
+above so an error cannot publish a partial matrix.
+
+`finish()` validates unfinished input with bounded memory and **skips remaining
+pair calculations**. It closes the iterator and is idempotent after success.
+`close()` and abandonment release the source without validation. A normal
+context-manager exit calls `finish()`; an exceptional exit closes without
+masking the original exception. An explicit early close followed by a normal
+context exit raises `ValueError`, preserving the context's validation promise.
+The read-only properties are `total_rows`, `dimensions`, `similarity_measure`,
+`block_rows`, `distances`, `closed`, and `validated`. No collection length hint
+is derived from untrusted file headers. Returned tiles remain usable after
+closure, and the iterator does not retain previous output tiles.
+
+For `n` rows, `d` dimensions, and a block size `b`, resident corpus and output
+storage is O(b × d + b²), plus metric working storage and Python object
+overhead. Candidate data is rescanned for each query block; larger blocks
+reduce repeated input decoding at the cost of more memory. Exhaustive pairwise
+scoring and a complete matrix on disk still require quadratic work and output
+space. File I/O and numerical work release the GIL; use separate iterators for
+concurrent consumers.
+
+Rust exposes `PairwiseFileTiles::open(path, seed, block_rows, distances)` and
+an iterator of `io::Result<(usize, usize, Array2<f64>)>`. Its metadata, `finish`,
+`close`, `is_closed`, and `is_validated` follow the same contracts. The iterator
+is fused after exhaustion or error and retains no borrowed caller data.
+
 ### Reusable cosine index and native array inputs
 
 For repeated queries over the same embeddings, construct a `CosineIndex` once.

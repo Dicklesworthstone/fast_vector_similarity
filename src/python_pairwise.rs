@@ -15,7 +15,7 @@ use pyo3::types::PyList;
 
 // Convert one row at a time directly to the Python result, without retaining
 // an additional Vec<Vec<f64>> copy of the quadratic Rust matrix.
-fn into_python(py: Python<'_>, values: Array2<f64>) -> PyResult<PyObject> {
+pub(crate) fn into_python(py: Python<'_>, values: Array2<f64>) -> PyResult<PyObject> {
     let result = PyList::empty(py);
     for row in values.rows() {
         result.append(PyList::new(py, row.iter().copied()))?;

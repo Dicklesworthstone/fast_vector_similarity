@@ -1,0 +1,138 @@
+//! Native Python pairwise traversal of corpora larger than memory.
+
+use crate::{python_index, python_pairwise, python_stats, PairwiseFileTiles};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use std::io;
+
+fn tile_error(error: io::Error) -> PyErr {
+    if error.kind() == io::ErrorKind::InvalidInput {
+        PyValueError::new_err(error.to_string())
+    } else {
+        python_index::snapshot_error(error)
+    }
+}
+
+struct TileRows(usize);
+
+impl<'py> FromPyObject<'py> for TileRows {
+    fn extract(value: &'py PyAny) -> PyResult<Self> {
+        let rows = python_index::nonnegative_size(value, "block_rows")?;
+        if rows == 0 {
+            return Err(PyValueError::new_err("block_rows must be positive"));
+        }
+        if rows.checked_mul(rows).is_none_or(|values| values > isize::MAX as usize / 8) {
+            return Err(PyValueError::new_err("block_rows exceeds addressable tile size"));
+        }
+        Ok(Self(rows))
+    }
+}
+
+/// Compute upper-triangle tiles directly from a saved prepared index.
+///
+/// Each item is (row_offset, column_offset, values), where values is a nested
+/// list with at most block_rows rows and columns. Off-diagonal rectangles can
+/// be mirrored by transposing them; diagonal tiles are already symmetric.
+/// With an explicit seed, assembling the tiles exactly reproduces the ordinary
+/// pairwise matrix. distances=True selects score complements and zero diagonals.
+///
+/// Only two prepared blocks and bounded tile output are retained. Candidate
+/// blocks are rescanned for each query block using the same pinned file handle.
+/// The source file must remain unchanged. Earlier tiles are provisional until
+/// complete validation. Exhaustion validates before returning the final tile.
+/// finish() validates unread input without computing the remaining tiles.
+/// close() and abandonment do not validate. A normal context exit finishes;
+/// an exceptional exit closes. Stage external output until validation succeeds.
+/// File I/O and numerical work release the GIL. Serialize one iterator's use;
+/// independent instances can run concurrently. No collection length hint exists.
+#[pyclass(name = "PairwiseFileTiles", module = "fast_vector_similarity")]
+pub(crate) struct PyPairwiseFileTiles {
+    inner: PairwiseFileTiles,
+}
+
+#[pymethods]
+impl PyPairwiseFileTiles {
+    #[new]
+    #[pyo3(signature = (path, *, block_rows=TileRows(128), seed=None, distances=false))]
+    #[pyo3(text_signature = "(path, *, block_rows=128, seed=None, distances=False)")]
+    fn new(
+        py: Python<'_>,
+        path: &PyAny,
+        block_rows: TileRows,
+        seed: Option<&PyAny>,
+        distances: bool,
+    ) -> PyResult<Self> {
+        let seed = python_stats::seed(seed)?;
+        let path = python_index::snapshot_path(py, path)?;
+        let inner = py.allow_threads(|| PairwiseFileTiles::open(path, seed, block_rows.0, distances))
+            .map_err(tile_error)?;
+        Ok(Self { inner })
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> { slf }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<(usize, usize, PyObject)>> {
+        match py.allow_threads(|| self.inner.next()) {
+            None => Ok(None),
+            Some(Err(error)) => Err(tile_error(error)),
+            Some(Ok((row, column, values))) => {
+                Ok(Some((row, column, python_pairwise::into_python(py, values)?)))
+            }
+        }
+    }
+
+    /// Validate all unfinished input, skipping any remaining pair calculations.
+    /// Success closes the source and can be repeated. A closed, unvalidated
+    /// iterator cannot later claim validation and raises ValueError.
+    fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
+        py.allow_threads(|| self.inner.finish()).map_err(tile_error)
+    }
+
+    /// Release input blocks and the file without scanning unread content.
+    fn close(&mut self, py: Python<'_>) {
+        py.allow_threads(|| self.inner.close());
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        if slf.inner.is_closed() {
+            return Err(PyValueError::new_err("pairwise file iterator is closed"));
+        }
+        Ok(slf)
+    }
+
+    fn __exit__(
+        &mut self,
+        py: Python<'_>,
+        exc_type: &PyAny,
+        _exc_value: &PyAny,
+        _traceback: &PyAny,
+    ) -> PyResult<bool> {
+        if exc_type.is_none() {
+            py.allow_threads(|| self.inner.finish()).map_err(tile_error)?;
+        } else {
+            py.allow_threads(|| self.inner.close());
+        }
+        Ok(false)
+    }
+
+    #[getter]
+    fn total_rows(&self) -> usize { self.inner.total_rows() }
+
+    #[getter]
+    fn dimensions(&self) -> usize { self.inner.dimensions() }
+
+    #[getter]
+    fn similarity_measure(&self) -> &'static str { self.inner.measure().as_str() }
+
+    #[getter]
+    fn block_rows(&self) -> usize { self.inner.block_rows() }
+
+    #[getter]
+    fn distances(&self) -> bool { self.inner.is_distances() }
+
+    #[getter]
+    fn closed(&self) -> bool { self.inner.is_closed() }
+
+    #[getter]
+    fn validated(&self) -> bool { self.inner.is_validated() }
+}

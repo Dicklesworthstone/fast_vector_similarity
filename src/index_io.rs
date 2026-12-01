@@ -18,6 +18,10 @@ pub use writer::SimilarityIndexWriter;
 mod reader;
 pub use reader::SimilarityIndexReader;
 
+#[path = "pairwise_file.rs"]
+mod file_tiles;
+pub use file_tiles::PairwiseFileTiles;
+
 const MAGIC: &[u8; 8] = b"FVSIDX\0\0";
 const LEGACY_VERSION: u32 = 1;
 const RANK_VERSION: u32 = 2;
