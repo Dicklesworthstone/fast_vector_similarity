@@ -401,6 +401,41 @@ Rust exposes `pairwise_similarity(&corpus, measure, seed)` and
 Logical ndarray layouts and original row order are preserved, and non-finite
 Rust inputs retain the existing undefined-score convention.
 
+#### Condensed pairs for hierarchical clustering
+
+Use `pairwise_distances_condensed` when a consumer accepts one distance per
+distinct unordered pair, such as SciPy hierarchical clustering. This computes
+the condensed vector directly: no square output matrix, diagonal, or mirrored
+triangle is allocated. `pairwise_similarity_condensed` provides similarities
+in the same order for consumers that need the original scores.
+
+```python
+import numpy as np
+import fast_vector_similarity as fvs
+from scipy.cluster.hierarchy import linkage
+
+vectors = [[1.0, 2.0, 3.0], [2.0, -1.0, 4.0], [-2.0, 3.0, 1.0]]
+distances = np.asarray(fvs.pairwise_distances_condensed(vectors), dtype=float)
+clusters = linkage(distances, method="average")
+```
+
+For `n` input rows, each function returns `n * (n - 1) / 2` floats in the
+[SciPy condensed order](https://docs.scipy.org/doc/scipy/reference/generated/scipy.spatial.distance.squareform.html):
+`(0, 1), (0, 2), ..., (0, n-1), (1, 2), ..., (n-2, n-1)`.
+Empty and singleton inputs produce an empty list; no self-statistics are
+included. All eight metrics, finite-input validation, array layouts, and seeds
+follow the square API. With the same explicit seed, each value is bit-identical
+to the corresponding upper-triangle square result. Undefined scores remain
+`NaN`, which must be handled before using a consumer that requires finite values.
+Distance values retain the square API's score-complement interpretation.
+
+The output remains quadratic, but requires roughly half the numerical storage
+of a square matrix: `4 * n * (n - 1)` bytes for Rust `f64` values, compared with
+`8 * n * n` bytes. Python returns a flat list, whose objects have additional
+overhead. Work is divided by pair count to balance the parallel scan, with a
+bounded number of live query preparations. Rust exposes both functions with
+the same arguments as the square versions and returns `Vec<f64>`.
+
 ### Reusable cosine index and native array inputs
 
 For repeated queries over the same embeddings, construct a `CosineIndex` once.

@@ -17,7 +17,10 @@ mod streaming;
 pub use cosine::cosine_similarity;
 pub use cosine_index::CosineIndex;
 pub use index::SimilarityIndex;
-pub use pairwise::{pairwise_distances, pairwise_similarity};
+pub use pairwise::{
+    pairwise_distances, pairwise_distances_condensed, pairwise_similarity,
+    pairwise_similarity_condensed,
+};
 pub use streaming::{StreamingSearchError, StreamingTopK, StreamingTopKMany};
 pub use search::{
     batch_similarity, top_k_similarity, top_k_similarity_filtered, CandidateSelection,
@@ -664,6 +667,8 @@ fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_class::<python_streaming::PyStreamingTopKMany>()?;
     m.add_function(wrap_pyfunction!(python_pairwise::pairwise_similarity, m)?)?;
     m.add_function(wrap_pyfunction!(python_pairwise::pairwise_distances, m)?)?;
+    m.add_function(wrap_pyfunction!(python_pairwise::pairwise_similarity_condensed, m)?)?;
+    m.add_function(wrap_pyfunction!(python_pairwise::pairwise_distances_condensed, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_vector_similarity_stats, m)?)?;
     m.add_function(wrap_pyfunction!(python_stats::compute_vector_similarity_stats, m)?)?;
     m.add_function(wrap_pyfunction!(python_stats::compute_bootstrapped_similarity_stats, m)?)?;

@@ -62,6 +62,123 @@ pub fn pairwise_distances(
     pairwise_matrix(candidates, measure, seed, true)
 }
 
+/// Compute one similarity for every distinct unordered pair of corpus rows.
+///
+/// The condensed result contains n * (n - 1) / 2 entries in upper-triangle row
+/// order: (0, 1), (0, 2), ..., (0, n - 1), (1, 2), ..., (n - 2, n - 1).
+/// Diagonal statistics are omitted. Empty and singleton corpora return an
+/// empty vector. Undefined pair scores remain NaN.
+///
+/// With an explicit seed, every entry is bit-identical to the corresponding
+/// upper-triangle entry of [`pairwise_similarity`], including randomized
+/// measures. Logical array order, corpus preparation, and pair streams have the
+/// same meaning. Output is still quadratic, but stores each pair only once:
+/// no square matrix, diagonal, or mirrored triangle is ever allocated.
+/// Parallel work is balanced by pair count, with at most one live query per
+/// worker chunk plus the shared prepared corpus and metric working storage.
+pub fn pairwise_similarity_condensed(
+    candidates: &Array2<f64>,
+    measure: SimilarityMeasure,
+    seed: Option<u64>,
+) -> Vec<f64> {
+    pairwise_condensed(candidates, measure, seed, false)
+}
+
+/// Compute score-complement dissimilarities in condensed upper-triangle order.
+///
+/// The order matches SciPy's pdist/squareform convention, allowing consumers
+/// such as hierarchical clustering to use the vector directly. Off-diagonal
+/// values equal [`pairwise_distances`]: max(0, 1 - similarity), with NaN for
+/// undefined scores. No diagonal entries are included. These score complements
+/// retain the mathematical limitations documented by [`pairwise_distances`].
+///
+/// Preparation, seeded scores, and storage match
+/// [`pairwise_similarity_condensed`]. No square intermediate is allocated.
+pub fn pairwise_distances_condensed(
+    candidates: &Array2<f64>,
+    measure: SimilarityMeasure,
+    seed: Option<u64>,
+) -> Vec<f64> {
+    pairwise_condensed(candidates, measure, seed, true)
+}
+
+// Divide an even factor first, so an otherwise representable pair count does
+// not overflow its intermediate product. This also handles zero/singleton rows.
+fn pair_count(rows: usize) -> Option<usize> {
+    if rows % 2 == 0 {
+        (rows / 2).checked_mul(rows.saturating_sub(1))
+    } else {
+        rows.checked_mul((rows - 1) / 2)
+    }
+}
+
+// `total` has already passed the allocation-size check. Every suffix triangle
+// fits inside it, so this subtraction and the suffix pair count cannot overflow.
+fn row_start(row: usize, rows: usize, total: usize) -> usize {
+    total - pair_count(rows - row).expect("suffix triangle fits in the result")
+}
+
+fn pairwise_condensed(
+    candidates: &Array2<f64>,
+    measure: SimilarityMeasure,
+    seed: Option<u64>,
+    distances: bool,
+) -> Vec<f64> {
+    let rows = candidates.nrows();
+    let total = pair_count(rows)
+        .filter(|&count| count <= isize::MAX as usize / std::mem::size_of::<f64>())
+        .expect("condensed pairwise output size overflows");
+    let mut output = vec![0.0; total];
+    if total == 0 {
+        return output;
+    }
+    let index = SimilarityIndex::new(candidates.to_owned(), measure);
+    let seed = seed.unwrap_or_else(rand::random);
+    let workers = rayon::current_num_threads().min(total);
+    let chunk_pairs = total / workers + usize::from(total % workers != 0);
+    output
+        .par_chunks_mut(chunk_pairs)
+        .enumerate()
+        .for_each(|(chunk, values)| {
+            let start = chunk * chunk_pairs;
+            // Find the row containing this chunk's first pair using integer
+            // arithmetic, avoiding rounded square-root inversion at large n.
+            let (mut low, mut high) = (0, rows - 1);
+            while low + 1 < high {
+                let middle = low + (high - low) / 2;
+                if row_start(middle, rows, total) <= start {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            let mut i = low;
+            let mut j = i + 1 + start - row_start(i, rows, total);
+            let mut written = 0;
+            while written < values.len() {
+                let query = candidates.row(i).to_owned();
+                let row_seed = crate::stats::derive_seed(seed, PAIRWISE_STREAM, i as u64);
+                let scorer = QueryScorer::new(&query, measure, Some(row_seed));
+                let count = (rows - j).min(values.len() - written);
+                for (offset, value) in values[written..written + count].iter_mut().enumerate() {
+                    *value = pair_value(index.score(&scorer, j + offset), distances);
+                }
+                written += count;
+                i += 1;
+                j = i + 1;
+            }
+        });
+    output
+}
+
+fn pair_value(score: f64, distances: bool) -> f64 {
+    if distances && score.is_finite() {
+        (1.0 - score).max(0.0)
+    } else {
+        score
+    }
+}
+
 fn pairwise_matrix(
     candidates: &Array2<f64>,
     measure: SimilarityMeasure,
@@ -94,12 +211,7 @@ fn pairwise_matrix(
                 let row_seed = crate::stats::derive_seed(seed, PAIRWISE_STREAM, i as u64);
                 let scorer = QueryScorer::new(&query, measure, Some(row_seed));
                 for (j, value) in row.iter_mut().enumerate().skip(first) {
-                    let score = index.score(&scorer, j);
-                    *value = if distances && score.is_finite() {
-                        (1.0 - score).max(0.0)
-                    } else {
-                        score
-                    };
+                    *value = pair_value(index.score(&scorer, j), distances);
                 }
             }
         });

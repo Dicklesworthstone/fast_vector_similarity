@@ -1,6 +1,10 @@
 //! Native Python square matrices using the shared validated array boundary.
 
 use crate::{pairwise_distances as distances, pairwise_similarity as similarities};
+use crate::{
+    pairwise_distances_condensed as condensed_distances,
+    pairwise_similarity_condensed as condensed_similarities,
+};
 use crate::{python_index, python_stats, SimilarityMeasure};
 use ndarray::Array2;
 use pyo3::exceptions::PyValueError;
@@ -64,4 +68,48 @@ pub(crate) fn pairwise_distances(
     let seed = python_stats::seed(seed)?;
     let candidates = python_index::matrix(py, candidates, "candidates", None)?;
     into_python(py, py.allow_threads(|| distances(&candidates, measure, seed)))
+}
+
+/// Distinct-pair similarities in condensed upper-triangle order.
+///
+/// Returns n*(n-1)/2 floats ordered (0,1), (0,2), ..., (1,2), ... . Diagonal
+/// statistics are omitted, undefined scores remain NaN, and no square matrix
+/// is allocated. Seeded entries exactly match pairwise_similarity. Input
+/// validation and released-GIL computation follow the square matrix API.
+#[pyfunction]
+#[pyo3(signature = (candidates, similarity_measure = "cosine_similarity", *, seed = None))]
+pub(crate) fn pairwise_similarity_condensed(
+    py: Python<'_>,
+    candidates: &PyAny,
+    similarity_measure: &str,
+    seed: Option<&PyAny>,
+) -> PyResult<Vec<f64>> {
+    let measure = similarity_measure
+        .parse::<SimilarityMeasure>()
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let seed = python_stats::seed(seed)?;
+    let candidates = python_index::matrix(py, candidates, "candidates", None)?;
+    Ok(py.allow_threads(|| condensed_similarities(&candidates, measure, seed)))
+}
+
+/// Score-complement dissimilarities in SciPy-compatible condensed order.
+///
+/// Returns one float per distinct unordered pair, in the same order as pdist.
+/// Values match pairwise_distances without allocating its square matrix.
+/// Undefined distances remain NaN; no diagonal is included. The output still
+/// uses quadratic memory, and score complements need not satisfy metric axioms.
+#[pyfunction]
+#[pyo3(signature = (candidates, similarity_measure = "cosine_similarity", *, seed = None))]
+pub(crate) fn pairwise_distances_condensed(
+    py: Python<'_>,
+    candidates: &PyAny,
+    similarity_measure: &str,
+    seed: Option<&PyAny>,
+) -> PyResult<Vec<f64>> {
+    let measure = similarity_measure
+        .parse::<SimilarityMeasure>()
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let seed = python_stats::seed(seed)?;
+    let candidates = python_index::matrix(py, candidates, "candidates", None)?;
+    Ok(py.allow_threads(|| condensed_distances(&candidates, measure, seed)))
 }
