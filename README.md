@@ -2174,6 +2174,25 @@ row IDs. Prepared shards retain their existing representations. Shortlist
 query tasks are bounded by the worker count to limit simultaneous metric
 workspaces and ranking heaps.
 
+Per-query shortlists also share full-distance-correlation candidate marginals,
+including approximate distance correlation at or below 1,000 dimensions.
+The ranker merges the sorted eligible IDs incrementally and prepares at most
+32 shared candidates at a time. It retains O(query count) cursor and membership
+metadata, without collecting the complete candidate union or copying the raw
+corpus. Only candidates used by multiple nonconstant queries receive this
+shared preparation. Candidates used once keep ordinary scoring, and constant
+queries retain their inexpensive candidate-validity checks.
+An initial scan of the eligible IDs detects completely disjoint shortlists
+and keeps them on the existing ranking path before allocating cache windows.
+
+This applies to raw blocks, prepared shards, readers, and saved files with
+distinct per-query selections. Original IDs still control both exclusions and
+tie ordering. Above the sampling cap, approximate distance correlation keeps
+its candidate-specific sampled streams. File appends remain transactional.
+The example `benchmark_streaming_shortlist_distance_cache` checks exact result
+parity against independent single-query streams before comparing overlapping
+and disjoint shortlists at several dimensions.
+
 The common options use the same block-local convention as `StreamingTopK`.
 Per-query self IDs refer to the concatenation of all supplied blocks, matching
 the IDs returned in results. Both exclusions apply together, and all supplied

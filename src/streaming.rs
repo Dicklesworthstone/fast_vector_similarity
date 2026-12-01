@@ -8,7 +8,7 @@ use crate::search::{
 use crate::{CandidateSelection, SearchError, SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
-use std::{collections::BinaryHeap, error::Error, fmt};
+use std::{cmp::Reverse, collections::BinaryHeap, error::Error, fmt};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -589,6 +589,10 @@ impl StreamingTopKMany {
     /// optional additional exclusions are global IDs in the full stream.
     /// Multiple active queries share preparation of their eligible row union
     /// for cached metrics. Sparse shortlists do not copy the complete block.
+    /// Distance marginals are shared in windows of at most 32 eligible rows;
+    /// merging shortlist cursors uses O(queries) metadata without collecting
+    /// the complete union. Approximate distance uses this only at or below
+    /// its sampling cap. Constants retain zero scores against finite rows.
     /// Original row IDs still determine random streams and tie ordering.
     pub fn add_block_with_options(
         &mut self,
@@ -694,7 +698,8 @@ impl StreamingTopKMany {
             _ => None,
         };
         rank_shortlist_chunk(
-            &mut self.best, &self.scorers, self.k, block, self.rows_seen, 0, options, exclude_indices,
+            &mut self.best, &self.scorers, self.k, block, self.measure,
+            self.rows_seen, 0, options, exclude_indices,
             prepared.as_ref(),
         );
         self.rows_seen = next;
@@ -977,7 +982,7 @@ impl StreamingTopKMany {
         visit_snapshot(snapshot, chunk_rows, base, SearchOptions::default(), |chunk, offset, _| {
             rank_shortlist_chunk(
                 &mut staged, &self.scorers, self.k, CandidateBlock::Prepared(chunk),
-                base, offset - base, options, exclude_indices,
+                self.measure, base, offset - base, options, exclude_indices,
                 None,
             );
         })?;
@@ -1257,6 +1262,7 @@ fn rank_shortlist_chunk(
     scorers: &[QueryScorer<'_>],
     k: usize,
     block: CandidateBlock<'_>,
+    measure: SimilarityMeasure,
     base: usize,
     chunk_start: usize,
     options: &[SearchOptions<'_>],
@@ -1266,6 +1272,10 @@ fn rank_shortlist_chunk(
     if k == 0 || block.rows() == 0 || best.is_empty() {
         return;
     }
+    let cached_distance = shares_distance_marginals(measure, scorers)
+        && rank_shortlist_distance_chunk(
+            best, scorers, k, block, measure, base, chunk_start, options, exclude_indices,
+        );
     let range = chunk_start..chunk_start + block.rows();
     let single = best.len() == 1;
     let workers = rayon::current_num_threads().min(best.len());
@@ -1276,7 +1286,9 @@ fn rank_shortlist_chunk(
         for (within, previous) in results.iter_mut().enumerate() {
             let query = chunk * chunk_rows + within;
             let scorer = &scorers[query];
-            if !scorer.valid_query { continue; }
+            if !scorer.valid_query || cached_distance && scorer.prepares_distance_candidate() {
+                continue;
+            }
             let excluded = exclude_indices.and_then(|ids| ids[query])
                 .and_then(|id| id.checked_sub(base));
             let mut current = select_top_k_range(range.clone(), k, single, options[query], excluded, |row| {
@@ -1291,6 +1303,165 @@ fn rank_shortlist_chunk(
             }
         }
     });
+}
+
+// Advance one sorted shortlist, or an implicit unrestricted selection. The
+// positions are bounded to this decoded chunk, while IDs still address the
+// original block/snapshot. Both exclusions are applied before preparation.
+fn next_shortlist_row(
+    options: SearchOptions<'_>,
+    excluded: Option<usize>,
+    mut position: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    while position < end {
+        let row = options.selection.map_or(position, |selection| selection.indices()[position]);
+        if options.exclude_index != Some(row) && excluded != Some(row) {
+            return Some((row, position));
+        }
+        position += 1;
+    }
+    None
+}
+
+// Share at most 32 candidate marginals without allocating the complete union
+// or its query/candidate incidence matrix. A k-way merge holds one next ID per
+// nonconstant query; each touched query gets a 32-bit mask for this window.
+// Constants retain their existing O(d) candidate-validity checks, and rows
+// used by only one nonconstant query retain ordinary one-candidate scoring.
+// Work is proportional to eligible shortlist entries rather than queries times
+// the full union, so mostly disjoint sparse selections remain sparse. Cursor,
+// mask and work metadata use O(queries) space, and candidate storage is O(32*d).
+// Existing result vectors become heap backing storage; only participating
+// queries are converted, and the long-history/short-block merge path is kept.
+#[allow(clippy::too_many_arguments)]
+fn rank_shortlist_distance_chunk(
+    best: &mut [Vec<SimilarityMatch>],
+    scorers: &[QueryScorer<'_>],
+    k: usize,
+    block: CandidateBlock<'_>,
+    measure: SimilarityMeasure,
+    base: usize,
+    chunk_start: usize,
+    options: &[SearchOptions<'_>],
+    exclude_indices: Option<&[Option<usize>]>,
+) -> bool {
+    const MARGINAL_BLOCK_ROWS: usize = 32;
+    let chunk_end = chunk_start + block.rows();
+    let exclusion = |query: usize| exclude_indices.and_then(|ids| ids[query])
+        .and_then(|global| global.checked_sub(base));
+    // Entries are (original row, query, position, end position). Repeated row
+    // IDs are consumed together, and each query contributes at most one entry.
+    let mut cursors = BinaryHeap::new();
+    for (query, scorer) in scorers.iter().enumerate() {
+        if !scorer.prepares_distance_candidate() { continue; }
+        let (start, end) = options[query].selection.map_or((chunk_start, chunk_end), |selection| {
+            let ids = selection.indices();
+            (ids.partition_point(|&row| row < chunk_start), ids.partition_point(|&row| row < chunk_end))
+        });
+        let Some((row, position)) = next_shortlist_row(options[query], exclusion(query), start, end) else {
+            continue;
+        };
+        if best[query].len() > end - start { return false; }
+        cursors.push(Reverse((row, query, position, end)));
+    }
+    // A constant query needs only candidate validity, and a single nonconstant
+    // query cannot amortize candidate preparation over repeated comparisons.
+    if cursors.len() < 2 { return false; }
+
+    // Distinct query lists can overlap in their bounding ranges without
+    // sharing any eligible row. Check the actual sorted IDs before converting
+    // results or allocating cache windows. Each query has one cursor, so an
+    // equal heap head after a pop necessarily belongs to another query. Stop
+    // at the first reusable candidate; fully disjoint lists keep the ordinary
+    // query-parallel scan with only O(queries) preflight metadata.
+    let mut probe = cursors.clone();
+    let mut overlapping = false;
+    while let Some(Reverse((row, query, position, end))) = probe.pop() {
+        if probe.peek().is_some_and(|entry| entry.0.0 == row) {
+            overlapping = true;
+            break;
+        }
+        if let Some((next, position)) = next_shortlist_row(
+            options[query], exclusion(query), position + 1, end,
+        ) {
+            probe.push(Reverse((next, query, position, end)));
+        }
+    }
+    if !overlapping { return false; }
+    drop(probe);
+
+    let mut heaps: Vec<Option<BinaryHeap<RankedMatch>>> = (0..best.len()).map(|_| None).collect();
+    for &Reverse((_, query, _, _)) in &cursors {
+        heaps[query] = Some(std::mem::take(&mut best[query]).into_iter().map(RankedMatch).collect());
+    }
+    let mut masks = vec![0_u32; best.len()];
+    let mut active = Vec::new();
+    let mut rows = Vec::with_capacity(MARGINAL_BLOCK_ROWS);
+    let mut shared = Vec::with_capacity(MARGINAL_BLOCK_ROWS);
+    let mut work = Vec::new();
+    while !cursors.is_empty() {
+        rows.clear();
+        shared.clear();
+        while rows.len() < MARGINAL_BLOCK_ROWS {
+            let Some(&Reverse((row, _, _, _))) = cursors.peek() else { break; };
+            let bit = 1_u32 << rows.len();
+            let mut users = 0;
+            while cursors.peek().is_some_and(|entry| entry.0.0 == row) {
+                let Reverse((_, query, position, end)) = cursors.pop().expect("matching cursor exists");
+                users += 1;
+                if masks[query] == 0 { active.push(query); }
+                masks[query] |= bit;
+                if let Some((next, position)) = next_shortlist_row(
+                    options[query], exclusion(query), position + 1, end,
+                ) {
+                    cursors.push(Reverse((next, query, position, end)));
+                }
+            }
+            rows.push(row);
+            shared.push(users > 1);
+        }
+        let marginals: Vec<_> = rows.par_iter().zip(&shared).map(|(&row, &shared)| {
+            if !shared { return None; }
+            let local = row - chunk_start;
+            Some(match block {
+                CandidateBlock::Prepared(index) => index.query_scorer(local, None).into_owned(),
+                CandidateBlock::Raw(candidates) => QueryScorer::from_owned(
+                    candidates.row(local).to_owned(), measure, None,
+                ),
+            })
+        }).collect();
+        for &query in &active {
+            work.push((query, masks[query], heaps[query].take().expect("active query owns one heap")));
+        }
+        work.par_iter_mut().for_each(|(query, mask, heap)| {
+            let query = *query;
+            let mut remaining = *mask;
+            while remaining != 0 {
+                let position = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let index = base + rows[position];
+                let score = marginals[position].as_ref().map_or_else(
+                    || block.score(&scorers[query], rows[position] - chunk_start, index),
+                    |candidate| scorers[query].score_prepared_distance(candidate),
+                );
+                if score.is_finite()
+                    && options[query].min_score.map_or(true, |minimum| score >= minimum)
+                {
+                    retain_best(heap, RankedMatch(SimilarityMatch { index, score }), k);
+                }
+            }
+        });
+        for (query, _, heap) in work.drain(..) {
+            heaps[query] = Some(heap);
+            masks[query] = 0;
+        }
+        active.clear();
+    }
+    for (previous, heap) in best.iter_mut().zip(heaps) {
+        if let Some(heap) = heap { *previous = sorted_matches(heap); }
+    }
+    true
 }
 
 fn snapshot_matches(
