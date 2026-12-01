@@ -941,6 +941,30 @@ length hint is derived from input headers. Rust exposes
 candidate_block_rows)` with the same metadata and lifecycle contracts and
 items of type `io::Result<(usize, usize, Array2<f64>)>`.
 
+#### Exporting condensed distances from a saved index
+
+`write_pairwise_condensed_npy` writes a one-dimensional float64 NumPy file in
+SciPy condensed order. For `n` rows it stores exactly `n * (n - 1) / 2` values.
+The writer reads the prepared corpus in bounded blocks and writes strict
+upper-triangle row segments directly into their final positions. It validates
+the snapshot before publishing the file. Empty and singleton snapshots produce
+shape `(0,)`.
+
+```python
+import fast_vector_similarity as fvs
+import numpy as np
+from scipy.cluster.hierarchy import linkage
+
+seed = fvs.write_pairwise_condensed_npy("vectors.fvs", "distances.npy", block_rows=128)
+distances = np.load("distances.npy", mmap_mode="r")
+clusters = linkage(distances, method="average")
+```
+
+The default stores distances. Pass `distances=False` for similarities or pass
+the returned `seed` to replay sampled statistics. As with the in-memory
+condensed calculation, undefined statistics yield NaN. SciPy linkage requires
+finite distances and has its own working-memory requirements.
+
 ### Reusable cosine index and native array inputs
 
 For repeated queries over the same embeddings, construct a `CosineIndex` once.

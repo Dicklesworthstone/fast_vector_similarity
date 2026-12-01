@@ -38,3 +38,20 @@ pub(crate) fn write_pairwise_matrix_npy(
     py.allow_threads(|| crate::write_pairwise_matrix_npy(index, output, seed, rows, distances))
         .map_err(score_error)
 }
+
+/// Save pairwise distances directly to a one-dimensional, float64 .npy file
+/// in SciPy condensed order. Set distances=False for similarities. Returns
+/// the seed used. The snapshot and output are processed with bounded tiles.
+#[pyfunction]
+#[pyo3(signature = (index_path, output_path, *, seed=None, block_rows=None, distances=true))]
+pub(crate) fn write_pairwise_condensed_npy(
+    py: Python<'_>, index_path: &PyAny, output_path: &PyAny,
+    seed: Option<&PyAny>, block_rows: Option<&PyAny>, distances: bool,
+) -> PyResult<u64> {
+    let rows = crate::python_score_file::block_rows(block_rows, "block_rows")?;
+    let seed = python_stats::seed(seed)?;
+    let index = python_index::snapshot_path(py, index_path)?;
+    let output = python_index::snapshot_path(py, output_path)?;
+    py.allow_threads(|| crate::write_pairwise_condensed_npy(index, output, seed, rows, distances))
+        .map_err(score_error)
+}
