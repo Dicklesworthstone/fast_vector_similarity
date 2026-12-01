@@ -860,6 +860,81 @@ incur no pair scoring. Exhaustion and `finish()` validate the full snapshot,
 including for an empty range. In Rust, pass a range such as `4000..6000`
 or `4000..` as the final argument to `PairwiseFileTopK::open_range`.
 
+### Streaming full score matrices between saved corpora
+
+`ScoreFileTiles` produces every score between a saved query corpus and a saved
+candidate corpus while bounding both inputs and the output buffer. It yields
+`(query_offset, candidate_offset, values)` in query-block outer order and
+candidate-block inner order. Each tile has at most `query_block_rows` rows and
+`candidate_block_rows` columns; both defaults are 128. The two snapshots must
+use the same measure and dimensions, while their row counts may differ.
+
+With an explicit seed, the complete result is exactly
+`candidates.scores_index(queries, seed=seed)`. Original global candidate IDs
+determine random streams across all blocks. This matters for sampled metrics:
+calling `scores_index` separately on candidate blocks would restart their row
+IDs at zero and change those streams. Every matrix cell is scored, including
+diagonal cells when both paths refer to the same file. This API preserves
+directed query-to-corpus semantics; `PairwiseFileTiles` separately provides
+symmetric unordered-pair semantics. Undefined scores remain `NaN`.
+
+```python
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import numpy as np
+import fast_vector_similarity as fvs
+
+destination = Path("query_candidate_scores.f64")
+with TemporaryDirectory(dir=destination.parent) as temporary:
+    staged = Path(temporary) / "scores.f64"
+    with fvs.ScoreFileTiles(
+        "queries.fvs", "candidates.fvs",
+        query_block_rows=64, candidate_block_rows=512, seed=42,
+    ) as tiles:
+        shape = (tiles.query_rows, tiles.candidate_rows)
+        if not all(shape):
+            staged.write_bytes(b"")
+        else:
+            output = np.memmap(staged, mode="w+", dtype=np.float64, shape=shape)
+            try:
+                for query, candidate, values in tiles:
+                    block = np.asarray(values, dtype=np.float64)
+                    height, width = block.shape
+                    output[query:query + height, candidate:candidate + width] = block
+                output.flush()
+            finally:
+                del output
+    os.replace(staged, destination)
+```
+
+Query scorers are prepared once per query block and reused for every candidate
+block, including Kendall ordering and full-data distance-correlation caches.
+The candidate file is rescanned for each query block. With query block size
+`q`, candidate block size `c`, and vector dimension `d`, resident storage is
+O((q + c) × d + q × c), plus metric working storage and Python object overhead.
+The complete output still contains `query_rows * candidate_rows` values; write
+or consume each tile before requesting the next to keep output buffers bounded.
+
+Both open file handles are retained throughout traversal, and input contents
+must stay unchanged. Every completed candidate pass validates its checksum
+and exact EOF and must agree with earlier passes. The final tile is withheld
+until both complete inputs validate. Empty query or candidate corpora yield
+no tiles but still validate both sources, including on normal context exit.
+`finish()` validates unread input without computing omitted scores; `close()`
+and exceptional context exits release resources without validation. Earlier
+tiles remain provisional, so publish staged output only after successful
+completion as shown above. Errors close and permanently end the iterator.
+
+Read-only properties expose `query_rows`, `candidate_rows`, `dimensions`,
+`similarity_measure`, both block sizes, `seed`, `closed`, and `validated`.
+An omitted seed is chosen once and exposed for replay. File I/O, preparation,
+and scoring release the GIL. Returned tiles own their data, and no collection
+length hint is derived from input headers. Rust exposes
+`ScoreFileTiles::open(query_path, candidate_path, seed, query_block_rows,
+candidate_block_rows)` with the same metadata and lifecycle contracts and
+items of type `io::Result<(usize, usize, Array2<f64>)>`.
+
 ### Reusable cosine index and native array inputs
 
 For repeated queries over the same embeddings, construct a `CosineIndex` once.
@@ -1121,54 +1196,6 @@ Scores, seeded sampling, and tie ordering refer to the original row IDs.
 Rust exposes `SimilarityIndex::top_k_many_with_options` for raw queries and
 `SimilarityIndex::top_k_index_with_options` for prepared queries. Pass a slice
 of `SearchOptions` in query order and the optional per-query exclusions.
-
-### Scoring two saved indexes in bounded blocks
-
-`ScoreFileTiles(query_path, candidate_path)` computes the rectangular score
-matrix between two saved indexes. The indexes must use the same measure and
-coordinate width. They can have different row counts. Each item contains the
-first query row, the first candidate row, and a nested list of scores for that
-rectangle. Both offsets refer to the original files. With an explicit seed,
-assembling the rectangles reproduces
-`candidates.scores_index(queries, seed=seed)` on `SimilarityIndex`, including
-randomized metrics and `NaN` entries. Passing the same file for both arguments
-still uses query-to-candidate scoring over the full rectangle.
-
-This example writes a row-major matrix of little-endian 64-bit floats. Its
-shape is `(scores.query_rows, scores.candidate_rows)`. The destination appears
-after both snapshots pass validation.
-
-```python
-import os
-from pathlib import Path
-import struct
-from tempfile import TemporaryDirectory
-import fast_vector_similarity as fvs
-
-destination = Path("scores.f64")
-with TemporaryDirectory(dir=destination.parent) as temporary:
-    staged = Path(temporary) / "scores.f64"
-    with staged.open("wb") as output, fvs.ScoreFileTiles(
-        "queries.fvs", "candidates.fvs", seed=42,
-        query_block_rows=64, candidate_block_rows=512,
-    ) as scores:
-        for q, c, block in scores:
-            for i, row in enumerate(block, start=q):
-                output.seek(8 * (i * scores.candidate_rows + c))
-                output.write(struct.pack(f"<{len(row)}d", *row))
-    os.replace(staged, destination)
-```
-
-The iterator scans the candidate file for each query block. The two block
-sizes independently control the resident inputs and their product bounds each
-score tile. An empty axis yields no tiles and still validates both files.
-Keep both snapshots unchanged during iteration. Exhaustion, `finish()`, and a
-normal context exit validate the inputs. `close()` and an exceptional exit
-release the files immediately. File reads and numerical scoring release the GIL.
-
-Rust exposes `ScoreFileTiles::open(query_path, candidate_path, seed,
-query_block_rows, candidate_block_rows)`, yielding
-`io::Result<(usize, usize, Array2<f64>)>`.
 
 ### Saving and restoring prepared indexes
 

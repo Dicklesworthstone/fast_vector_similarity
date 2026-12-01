@@ -1,44 +1,101 @@
-//! Bounded query-by-candidate scoring over two saved prepared indexes.
+//! Bounded rectangular scoring between two pinned prepared-index snapshots.
 
-use super::{invalid, SimilarityIndexReader, SnapshotReader};
+use super::pinned::{FileCursor, PinnedSnapshot};
+use super::SnapshotReader;
+use crate::search::QueryScorer;
 use crate::{SimilarityIndex, SimilarityMeasure};
 use ndarray::Array2;
-use std::fs::File;
-use std::io::{self, Seek};
+use rayon::prelude::*;
+use std::io;
 use std::iter::FusedIterator;
 use std::path::Path;
 
-/// Stream rectangular similarity tiles from two saved indexes.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum State {
+    Open,
+    Validated,
+    Closed,
+    Failed,
+}
+
+fn validate_block_sizes(query_rows: usize, candidate_rows: usize) -> io::Result<()> {
+    if query_rows == 0 || candidate_rows == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "query_block_rows and candidate_block_rows must be positive",
+        ));
+    }
+    if query_rows.checked_mul(candidate_rows)
+        .filter(|&values| values <= isize::MAX as usize / std::mem::size_of::<f64>())
+        .is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "query_block_rows times candidate_block_rows exceeds the maximum score tile size",
+        ));
+    }
+    Ok(())
+}
+
+/// Stream a query-by-candidate score matrix from two saved prepared indexes.
 ///
-/// Items are (global query offset, global candidate offset, scores) in row-major
-/// block order. Scores use the query and candidate roles of
-/// [`SimilarityIndex::scores_index`], including its per-candidate random streams.
-/// The two paths may designate the same file; every matrix entry is still scored
-/// in its original direction. Empty axes yield no tiles and validate both files.
+/// Items are `(query_offset, candidate_offset, values)`, in query-block outer
+/// and candidate-block inner order. Every matrix cell is emitted exactly once.
+/// Each output has at most `query_block_rows` rows and `candidate_block_rows`
+/// columns. There is no mirroring or special diagonal treatment, including
+/// when both paths name the same snapshot.
 ///
-/// Both file handles are pinned at open. Keep the files unchanged during use.
-/// The query index is decoded once and the candidate index rescanned per query
-/// block. Complete candidate passes must agree in checksum. A final tile is
-/// returned only after both inputs validate; stage earlier results until then.
-/// Storage is bounded by the two configured blocks, their rectangular output
-/// and the scoring kernel's per-worker workspace.
+/// With an explicit seed, reassembling tiles exactly reproduces
+/// `candidate_index.scores_index(&query_index, seed)`. Candidate streams use
+/// original global row IDs, independently of either block size. An omitted
+/// seed is chosen once and exposed by [`Self::seed`] for replay. These are
+/// query-to-corpus streams, not the unordered-pair streams of PairwiseFileTiles.
+/// Undefined scores remain NaN.
+///
+/// Memory retains one bounded prepared query batch, one candidate block, and
+/// one output tile, plus decoding buffers and metric working storage. Query
+/// preparation is retained across candidate blocks, including cached Kendall
+/// ordering and distance-correlation marginals. Candidates
+/// are rescanned for each query block. Both inputs keep their original open
+/// file handles, so replacing a pathname does not switch later scans to a new
+/// file. Input contents must remain unchanged in place while being read.
+///
+/// Earlier tiles are provisional until complete validation. Every completed
+/// candidate pass validates its checksum and exact EOF and must agree with
+/// previous passes. Its final tile is withheld until that pass validates; the
+/// iterator's final tile is withheld until both inputs have validated. Empty
+/// query or candidate corpora produce no tiles but still validate both inputs.
+/// Errors close resources and fuse iteration after yielding the error once.
+/// Stage externally written output until iteration or `finish` succeeds.
+///
+/// `finish` validates unfinished input without computing omitted scores.
+/// `close` and Drop release the sources without reading further or claiming
+/// validation. Returned tiles own their data and outlive the iterator.
 pub struct ScoreFileTiles {
-    queries: SimilarityIndexReader<File>,
-    source: Option<File>,
-    candidates: Option<SnapshotReader<File>>,
-    query: Option<SimilarityIndex>,
+    query_source: Option<PinnedSnapshot>,
+    candidate_source: Option<PinnedSnapshot>,
+    queries: Option<SnapshotReader<FileCursor>>,
+    candidates: Option<SnapshotReader<FileCursor>>,
+    query: Option<Vec<QueryScorer<'static>>>,
+    query_rows: usize,
     candidate_rows: usize,
+    dimensions: usize,
+    measure: SimilarityMeasure,
+    query_block_rows: usize,
     candidate_block_rows: usize,
-    row_offset: usize,
-    column_offset: usize,
-    seed: Option<u64>,
-    candidate_hash: Option<u64>,
-    validated: bool,
+    seed: u64,
+    next_query_offset: usize,
+    query_offset: usize,
+    candidate_offset: usize,
+    state: State,
 }
 
 impl ScoreFileTiles {
-    /// Open two saved indexes with the same dimensions and similarity measure.
-    /// Both block sizes must be positive and their product must fit a score tile.
+    /// Open both saved inputs and validate their metric/dimension schema.
+    ///
+    /// Invalid block sizes are rejected before opening either path. Schema
+    /// compatibility is checked even for empty corpora. No row or tile storage
+    /// is preallocated from untrusted snapshot header counts.
     pub fn open(
         query_path: impl AsRef<Path>,
         candidate_path: impl AsRef<Path>,
@@ -46,149 +103,230 @@ impl ScoreFileTiles {
         query_block_rows: usize,
         candidate_block_rows: usize,
     ) -> io::Result<Self> {
-        if query_block_rows == 0 || candidate_block_rows == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "block sizes must be positive"));
+        validate_block_sizes(query_block_rows, candidate_block_rows)?;
+        let (query_source, queries) = PinnedSnapshot::open(query_path)?;
+        let (candidate_source, candidates) = PinnedSnapshot::open(candidate_path)?;
+        if query_source.measure() != candidate_source.measure() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "query index uses {}; candidate index uses {}",
+                    query_source.measure(), candidate_source.measure(),
+                ),
+            ));
         }
-        if query_block_rows.checked_mul(candidate_block_rows)
-            .is_none_or(|size| size > isize::MAX as usize / std::mem::size_of::<f64>())
-        {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "score tile size overflows"));
-        }
-        let queries = SimilarityIndexReader::open(query_path, query_block_rows)?;
-        let source = File::open(candidate_path)?;
-        let candidates = SnapshotReader::new(source.try_clone()?)?;
-        if queries.dimensions() != candidates.dimensions() || queries.measure() != candidates.measure() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                "query and candidate indexes must have matching dimensions and similarity measures"));
+        if query_source.dimensions() != candidate_source.dimensions() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "query index has {} coordinates; candidate index has {}",
+                    query_source.dimensions(), candidate_source.dimensions(),
+                ),
+            ));
         }
         Ok(Self {
-            candidate_rows: candidates.len(),
-            queries,
-            source: Some(source),
+            query_rows: query_source.len(),
+            candidate_rows: candidate_source.len(),
+            dimensions: query_source.dimensions(),
+            measure: query_source.measure(),
+            query_source: Some(query_source),
+            candidate_source: Some(candidate_source),
+            queries: Some(queries),
             candidates: Some(candidates),
             query: None,
+            query_block_rows,
             candidate_block_rows,
-            row_offset: 0,
-            column_offset: 0,
-            seed,
-            candidate_hash: None,
-            validated: false,
+            seed: seed.unwrap_or_else(rand::random),
+            next_query_offset: 0,
+            query_offset: 0,
+            candidate_offset: 0,
+            state: State::Open,
         })
     }
 
-    pub fn query_rows(&self) -> usize { self.queries.total_rows() }
+    /// Declared input row counts; these do not certify payload validity.
+    pub fn query_rows(&self) -> usize { self.query_rows }
+
     pub fn candidate_rows(&self) -> usize { self.candidate_rows }
-    pub fn dimensions(&self) -> usize { self.queries.dimensions() }
-    pub fn measure(&self) -> SimilarityMeasure { self.queries.measure() }
-    pub fn query_block_rows(&self) -> usize { self.queries.chunk_rows() }
+
+    pub fn dimensions(&self) -> usize { self.dimensions }
+
+    pub fn measure(&self) -> SimilarityMeasure { self.measure }
+
+    pub fn query_block_rows(&self) -> usize { self.query_block_rows }
+
     pub fn candidate_block_rows(&self) -> usize { self.candidate_block_rows }
-    pub fn is_closed(&self) -> bool { self.source.is_none() }
-    pub fn is_validated(&self) -> bool { self.validated }
 
-    /// Release both files without reading further.
-    pub fn close(&mut self) {
-        self.query = None;
-        self.queries.close();
-        self.candidates = None;
-        self.source = None;
-    }
+    /// The fixed root seed, including the one chosen when open received None.
+    pub fn seed(&self) -> u64 { self.seed }
 
-    /// Validate both inputs with bounded memory, skipping all remaining scores.
+    pub fn is_closed(&self) -> bool { self.state != State::Open }
+
+    /// Whether both inputs validated. Early finish may omit remaining scores.
+    pub fn is_validated(&self) -> bool { self.state == State::Validated }
+
+    /// Validate unfinished scans while skipping every omitted score tile.
+    ///
+    /// Both inputs are validated even if either has zero rows. Raw/Hoeffding
+    /// zero-width records use the shared decoder's bounded fast skip. Success
+    /// closes the sources and can be repeated. An early-closed or previously
+    /// failed iterator cannot subsequently claim validation.
     pub fn finish(&mut self) -> io::Result<()> {
-        if self.validated { return Ok(()); }
-        if self.is_closed() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                "score file iterator is closed without complete validation"));
+        match self.state {
+            State::Validated => return Ok(()),
+            State::Closed | State::Failed => return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "score file iterator is closed without complete validation",
+            )),
+            State::Open => {}
         }
         self.query = None;
         let result = (|| {
-            self.queries.finish()?;
-            if let Some(scan) = &mut self.candidates {
-                scan.skip_empty_raw_rows();
-                while scan.remaining_rows() != 0 {
-                    drop(scan.read_chunk(self.candidate_block_rows)?);
-                }
-                self.validate_candidate_pass()?;
+            if let Some(snapshot) = self.queries.take() {
+                self.query_source.as_mut().expect("open query source")
+                    .drain_pass(snapshot, self.query_block_rows)?;
             }
+            if let Some(snapshot) = self.candidates.take() {
+                self.candidate_source.as_mut().expect("open candidate source")
+                    .drain_pass(snapshot, self.candidate_block_rows)?;
+            }
+            self.complete();
             Ok(())
         })();
-        self.close();
-        self.validated = result.is_ok();
+        if result.is_err() { self.fail(); }
         result
     }
 
-    fn validate_candidate_pass(&mut self) -> io::Result<()> {
-        let scan = self.candidates.take().expect("candidate scan exists");
-        let hash = scan.decoder.hash;
-        scan.finish()?;
-        if self.candidate_hash.is_some_and(|previous| previous != hash) {
-            return Err(invalid("candidate index changed between score tile passes"));
-        }
-        self.candidate_hash = Some(hash);
-        Ok(())
+    /// Release both sources without reading further. Closing is idempotent.
+    /// An already successful validation is preserved; early closure stays
+    /// unvalidated permanently.
+    pub fn close(&mut self) {
+        self.release();
+        if self.state == State::Open { self.state = State::Closed; }
     }
 
-    fn restart_candidates(&mut self) -> io::Result<()> {
-        let source = self.source.as_mut().expect("open candidate file");
-        // Cloned File handles share their position. There is only one active
-        // candidate reader, and it was consumed before we rewind its handle.
-        source.rewind()?;
-        let scan = SnapshotReader::new(source.try_clone()?)?;
-        if scan.len() != self.candidate_rows || scan.dimensions() != self.dimensions()
-            || scan.measure() != self.measure()
-        {
-            return Err(invalid("candidate index schema changed between score tile passes"));
-        }
-        self.candidates = Some(scan);
-        self.column_offset = 0;
-        Ok(())
+    fn release(&mut self) {
+        self.query = None;
+        self.queries = None;
+        self.candidates = None;
+        self.query_source = None;
+        self.candidate_source = None;
+    }
+
+    fn fail(&mut self) {
+        self.release();
+        self.state = State::Failed;
+    }
+
+    fn complete(&mut self) {
+        debug_assert!(self.query_source.as_ref().is_some_and(PinnedSnapshot::is_validated));
+        debug_assert!(self.candidate_source.as_ref().is_some_and(PinnedSnapshot::is_validated));
+        self.release();
+        self.state = State::Validated;
     }
 
     fn next_tile(&mut self) -> io::Result<Option<(usize, usize, Array2<f64>)>> {
-        if self.query_rows() == 0 || self.candidate_rows == 0 {
+        if self.query_rows == 0 || self.candidate_rows == 0 {
             self.finish()?;
             return Ok(None);
         }
         if self.query.is_none() {
-            let (offset, query) = self.queries.next().expect("query rows remain")?;
-            self.row_offset = offset;
-            self.query = Some(query);
-            if self.candidates.is_none() { self.restart_candidates()?; }
-        }
-        let scan = self.candidates.as_mut().expect("active candidate scan");
-        let block = scan.read_chunk(self.candidate_block_rows)?;
-        let column = self.column_offset;
-        self.column_offset += block.len();
-        let last_column = scan.remaining_rows() == 0;
-        if last_column { self.validate_candidate_pass()?; }
-
-        let scores = block.scores_index_block(
-            self.query.as_ref().expect("active query block"), self.seed, column,
-        );
-        if last_column {
-            self.query = None;
-            if self.queries.is_validated() {
-                self.close();
-                self.validated = true;
+            let reader = self.queries.as_mut().expect("query rows remain unread");
+            let query = reader.read_chunk(self.query_block_rows)?;
+            self.query_offset = self.next_query_offset;
+            self.next_query_offset += query.len();
+            if reader.remaining_rows() == 0 {
+                let snapshot = self.queries.take().expect("query pass just completed");
+                self.query_source.as_mut().expect("open query source").validate_pass(snapshot)?;
             }
+            self.query = Some(prepare_queries(&query, self.seed));
+            drop(query);
+            if self.candidates.is_none() {
+                self.candidates = Some(self.candidate_source.as_ref().expect("open candidate source").reader()?);
+            }
+            self.candidate_offset = 0;
         }
-        Ok(Some((self.row_offset, column, scores)))
+
+        let reader = self.candidates.as_mut().expect("query block has a candidate pass");
+        let candidate = reader.read_chunk(self.candidate_block_rows)?;
+        let candidate_offset = self.candidate_offset;
+        self.candidate_offset += candidate.len();
+        let last_candidate = reader.remaining_rows() == 0;
+        if last_candidate {
+            let snapshot = self.candidates.take().expect("candidate pass just completed");
+            self.candidate_source.as_mut().expect("open candidate source").validate_pass(snapshot)?;
+        }
+
+        let query = self.query.as_ref().expect("query block is prepared");
+        let values = score_tile(query, &candidate, candidate_offset);
+        let query_offset = self.query_offset;
+        if last_candidate {
+            self.query = None;
+            if self.next_query_offset == self.query_rows { self.complete(); }
+        }
+        Ok(Some((query_offset, candidate_offset, values)))
     }
+}
+
+fn score_tile(
+    queries: &[QueryScorer<'static>],
+    candidates: &SimilarityIndex,
+    candidate_offset: usize,
+) -> Array2<f64> {
+    let rows = queries.len();
+    let columns = candidates.len();
+    let mut output = Array2::zeros((rows, columns));
+    if rows == 0 || columns == 0 { return output; }
+    let workers = rayon::current_num_threads().min(rows);
+    let chunk_rows = rows / workers + usize::from(rows % workers != 0);
+    // The saved query batch is reused for every candidate tile. Bounded chunks
+    // also limit per-worker metric scratch when scoring uses nested Rayon work.
+    output.as_slice_mut().expect("new output has standard layout")
+        .par_chunks_mut(chunk_rows * columns)
+        .enumerate()
+        .for_each(|(chunk, values)| {
+            for (offset, row) in values.chunks_mut(columns).enumerate() {
+                let scorer = &queries[chunk * chunk_rows + offset];
+                for (column, value) in row.iter_mut().enumerate() {
+                    *value = candidates.score_with_row_id(scorer, column, candidate_offset + column);
+                }
+            }
+        });
+    output
+}
+
+fn prepare_queries(queries: &SimilarityIndex, seed: u64) -> Vec<QueryScorer<'static>> {
+    let rows = queries.len();
+    if rows == 0 { return Vec::new(); }
+    let workers = rayon::current_num_threads().min(rows);
+    let chunk_rows = rows / workers + usize::from(rows % workers != 0);
+    // One outer task per worker prevents nested rank sorting from suspending
+    // an unbounded number of in-progress preparations. Completed scorers are
+    // bounded by the requested query block, not by the complete query corpus.
+    (0..workers).into_par_iter().map(|worker| {
+        let start = worker * chunk_rows;
+        let end = (start + chunk_rows).min(rows);
+        (start..end).map(|row| {
+            queries.query_scorer(row, Some(seed)).into_owned()
+        }).collect::<Vec<_>>()
+    }).collect::<Vec<_>>().into_iter().flatten().collect()
 }
 
 impl Iterator for ScoreFileTiles {
     type Item = io::Result<(usize, usize, Array2<f64>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.is_closed() { return None; }
+        if self.state != State::Open { return None; }
         match self.next_tile() {
             Ok(tile) => tile.map(Ok),
             Err(error) => {
-                self.close();
+                self.fail();
                 Some(Err(error))
             }
         }
     }
+
+    // Do not turn untrusted row counts into collection allocation hints.
 }
 
 impl FusedIterator for ScoreFileTiles {}
