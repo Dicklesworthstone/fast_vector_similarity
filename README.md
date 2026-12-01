@@ -490,6 +490,36 @@ and rejects zero/oversized chunks or a pair count that cannot fit in `usize`
 before preparing the corpus.
 
 
+#### Exact nearest-neighbor graphs
+
+Use `pairwise_top_k` to find the strongest neighbors of **every row in one
+corpus**. It returns one list of `(neighbor_index, similarity)` tuples per
+input row. An optional `min_score` includes neighbors whose score equals the
+threshold. Self-pairs and undefined scores are omitted. Equal scores favor
+the smaller original row index. Each row selects its own neighbors, so an
+edge can appear in only one direction.
+
+```python
+import fast_vector_similarity as fvs
+
+rows = [[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]]
+neighbors = fvs.pairwise_top_k(rows, k=2, min_score=0.0)
+assert neighbors == [
+    [(1, 1.0), (2, 0.0)],
+    [(0, 1.0), (2, 0.0)],
+    [(0, 0.0), (1, 0.0)],
+    [(2, 0.0)],
+]
+```
+
+For a corpus of `n` rows, the search evaluates at most `n * (n - 1) / 2`
+distinct pairs and retains up to `min(k, n - 1)` matches per row. You can
+request a small graph without allocating the square or condensed score
+matrix. All supported measures use the same pair scores as
+`pairwise_similarity` with the same explicit seed, including randomized
+measures. Rust exposes `pairwise_top_k(&corpus, k, measure, seed, min_score)`
+and returns `Result<Vec<Vec<SimilarityMatch>>, SearchError>`.
+
 ### Reusable cosine index and native array inputs
 
 For repeated queries over the same embeddings, construct a `CosineIndex` once.

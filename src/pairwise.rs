@@ -1,7 +1,8 @@
 //! Symmetric within-corpus similarity and dissimilarity matrices.
 
-use crate::search::QueryScorer;
-use crate::{SimilarityIndex, SimilarityMeasure};
+use crate::search::{retain_best, sorted_matches, QueryScorer, RankedMatch};
+use std::collections::BinaryHeap;
+use crate::{SearchError, SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::Array2;
 use rayon::prelude::*;
 use std::{error::Error, fmt, iter::FusedIterator};
@@ -272,6 +273,89 @@ pub fn pairwise_distances_chunks(
     PairwiseChunks::new(candidates, measure, seed, chunk_size, true)
 }
 
+/// Build a directed k-nearest-neighbor graph from symmetric pairwise scores.
+/// Each row lists up to `k` other rows, best score first, with lower row IDs
+/// winning exact ties. Only finite scores at or above the optional inclusive
+/// threshold qualify. A non-finite threshold is an error even for empty input.
+///
+/// Each unordered pair is evaluated at most once, then considered by both
+/// endpoints. Neighbor membership can differ by direction. With an explicit
+/// seed the result exactly matches ranking rows of [`pairwise_similarity`]
+/// with the diagonal removed, including for randomized measures.
+///
+/// For n rows, ranking uses O(n * min(k, n - 1)) heap space plus the prepared
+/// corpus and metric scratch. There is no dense or condensed score matrix.
+/// Scoring remains quadratic in the number of rows for an unrestricted scan.
+pub fn pairwise_top_k(
+    candidates: &Array2<f64>,
+    k: usize,
+    measure: SimilarityMeasure,
+    seed: Option<u64>,
+    min_score: Option<f64>,
+) -> Result<Vec<Vec<SimilarityMatch>>, SearchError> {
+    let rows = candidates.nrows();
+    SearchOptions { min_score, ..Default::default() }.validate(rows)?;
+    let k = k.min(rows.saturating_sub(1));
+    if k == 0 || candidates.ncols() == 0 {
+        return Ok(vec![Vec::new(); rows]);
+    }
+
+    let index = SimilarityIndex::new(candidates.to_owned(), measure);
+    let seed = seed.unwrap_or_else(rand::random);
+    let mut neighbors = vec![BinaryHeap::new(); rows];
+    let workers = rayon::current_num_threads();
+    for i in 0..rows - 1 {
+        let scorer = pair_scorer(candidates, i, measure, seed);
+        if !scorer.valid_query {
+            continue;
+        }
+        // Split at i so columns can update their own heaps without locks.
+        // Only the lower-ID endpoint needs a merged result across workers.
+        let (prefix, suffix) = neighbors.split_at_mut(i + 1);
+        let source = &mut prefix[i];
+        let scan = |source: &mut BinaryHeap<RankedMatch>,
+                    first: usize,
+                    columns: &mut [BinaryHeap<RankedMatch>]| {
+            for (offset, column) in columns.iter_mut().enumerate() {
+                let j = first + offset;
+                let score = index.score(&scorer, j);
+                if score.is_finite() && min_score.map_or(true, |min| score >= min) {
+                    retain_best(source, RankedMatch(SimilarityMatch { index: j, score }), k);
+                    retain_best(column, RankedMatch(SimilarityMatch { index: i, score }), k);
+                }
+            }
+        };
+        // Keep short suffixes on one worker and bound the number of partial
+        // heaps even when the underlying metric uses nested parallelism.
+        let chunk_size = suffix.len().div_ceil(workers).max(32);
+        if suffix.len() <= chunk_size {
+            scan(source, i + 1, suffix);
+        } else {
+            let partials: Vec<_> = suffix.par_chunks_mut(chunk_size).enumerate()
+                .map(|(chunk, columns)| {
+                    let mut local = BinaryHeap::new();
+                    scan(&mut local, i + 1 + chunk * chunk_size, columns);
+                    local
+                })
+                .collect();
+            for entry in partials.into_iter().flatten() {
+                retain_best(source, entry, k);
+            }
+        }
+    }
+    Ok(neighbors.into_iter().map(sorted_matches).collect())
+}
+
+fn pair_scorer(
+    candidates: &Array2<f64>,
+    i: usize,
+    measure: SimilarityMeasure,
+    seed: u64,
+) -> QueryScorer<'static> {
+    let row_seed = crate::stats::derive_seed(seed, PAIRWISE_STREAM, i as u64);
+    QueryScorer::from_owned(candidates.row(i).to_owned(), measure, Some(row_seed))
+}
+
 // Divide an even factor first, so an otherwise representable pair count does
 // not overflow its intermediate product. This also handles zero/singleton rows.
 fn pair_count(rows: usize) -> Option<usize> {
@@ -350,9 +434,7 @@ fn score_condensed_range(
             let mut j = i + 1 + (start - row_start(i, rows, total));
             let mut written = 0;
             while written < values.len() {
-                let query = candidates.row(i).to_owned();
-                let row_seed = crate::stats::derive_seed(seed, PAIRWISE_STREAM, i as u64);
-                let scorer = QueryScorer::new(&query, measure, Some(row_seed));
+                let scorer = pair_scorer(candidates, i, measure, seed);
                 let count = (rows - j).min(values.len() - written);
                 for (offset, value) in values[written..written + count].iter_mut().enumerate() {
                     *value = pair_value(index.score(&scorer, j + offset), distances);
@@ -402,9 +484,7 @@ fn pairwise_matrix(
                 if first == rows {
                     continue;
                 }
-                let query = candidates.row(i).to_owned();
-                let row_seed = crate::stats::derive_seed(seed, PAIRWISE_STREAM, i as u64);
-                let scorer = QueryScorer::new(&query, measure, Some(row_seed));
+                let scorer = pair_scorer(candidates, i, measure, seed);
                 for (j, value) in row.iter_mut().enumerate().skip(first) {
                     *value = pair_value(index.score(&scorer, j), distances);
                 }

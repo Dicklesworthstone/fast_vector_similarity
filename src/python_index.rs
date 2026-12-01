@@ -222,7 +222,7 @@ fn optional_scores(scores: Vec<f64>) -> Vec<Option<f64>> {
         .collect()
 }
 
-fn matches(matches: Vec<SimilarityMatch>) -> Vec<(usize, f64)> {
+pub(crate) fn matches(matches: Vec<SimilarityMatch>) -> Vec<(usize, f64)> {
     matches
         .into_iter()
         .map(|entry| (entry.index, entry.score))

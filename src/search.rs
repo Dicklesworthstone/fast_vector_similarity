@@ -341,7 +341,7 @@ pub fn batch_similarity(
 // The heap head is the worst retained match: smaller scores and, for equal
 // scores, larger original indices. Only finite scores enter this type.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct RankedMatch(SimilarityMatch);
+pub(crate) struct RankedMatch(pub(crate) SimilarityMatch);
 
 impl Eq for RankedMatch {}
 
@@ -362,12 +362,24 @@ impl Ord for RankedMatch {
     }
 }
 
-fn retain_best(heap: &mut BinaryHeap<RankedMatch>, candidate: RankedMatch, k: usize) {
+pub(crate) fn retain_best(heap: &mut BinaryHeap<RankedMatch>, candidate: RankedMatch, k: usize) {
     if heap.len() < k {
         heap.push(candidate);
     } else if heap.peek().is_some_and(|worst| candidate < *worst) {
         *heap.peek_mut().expect("A full heap is nonempty") = candidate;
     }
+}
+
+pub(crate) fn sorted_matches(heap: BinaryHeap<RankedMatch>) -> Vec<SimilarityMatch> {
+    let mut matches: Vec<_> = heap.into_iter().map(|entry| entry.0).collect();
+    matches.sort_unstable_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .expect("Only finite scores are ranked")
+            .then_with(|| left.index.cmp(&right.index))
+    });
+    matches
 }
 
 /// Return at most `k` finite-scoring corpus rows, ordered by descending score.
@@ -516,15 +528,7 @@ pub(crate) fn select_top_k_filtered(
                 left
             })
     };
-    let mut matches: Vec<_> = heap.into_iter().map(|entry| entry.0).collect();
-    matches.sort_unstable_by(|left, right| {
-        right
-            .score
-            .partial_cmp(&left.score)
-            .expect("Only finite scores are ranked")
-            .then_with(|| left.index.cmp(&right.index))
-    });
-    matches
+    sorted_matches(heap)
 }
 
 #[cfg(test)]

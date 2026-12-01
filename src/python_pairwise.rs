@@ -255,3 +255,32 @@ pub(crate) fn pairwise_distances_chunks(
 ) -> PyResult<PyPairwiseChunks> {
     chunks(py, candidates, similarity_measure, seed, chunk_size, true)
 }
+
+/// Return the strongest finite neighbors of every row as (row_index, score) pairs.
+///
+/// Each distinct pair is scored once. Ranking excludes the row itself, applies
+/// the optional inclusive minimum score, then orders by decreasing score and
+/// increasing neighbor index for ties. Each row independently retains up to k
+/// neighbors, so a selected edge can be one-way. Seeded scores equal those in
+/// pairwise_similarity. Numerical computation releases the GIL.
+#[pyfunction]
+#[pyo3(signature = (candidates, k, similarity_measure = "cosine_similarity", *, seed = None, min_score = None))]
+pub(crate) fn pairwise_top_k(
+    py: Python<'_>,
+    candidates: &PyAny,
+    k: &PyAny,
+    similarity_measure: &str,
+    seed: Option<&PyAny>,
+    min_score: Option<&PyAny>,
+) -> PyResult<Vec<Vec<(usize, f64)>>> {
+    let measure = similarity_measure
+        .parse::<SimilarityMeasure>()
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let k = python_index::nonnegative_size(k, "k")?;
+    let seed = python_stats::seed(seed)?;
+    let min_score = python_index::minimum_score(min_score)?;
+    let candidates = python_index::matrix(py, candidates, "candidates", None)?;
+    py.allow_threads(|| crate::pairwise_top_k(&candidates, k, measure, seed, min_score))
+        .map(|rows| rows.into_iter().map(python_index::matches).collect())
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}

@@ -20,7 +20,7 @@ pub use index::SimilarityIndex;
 pub use pairwise::{
     pairwise_distances, pairwise_distances_chunks, pairwise_distances_condensed,
     pairwise_similarity, pairwise_similarity_chunks, pairwise_similarity_condensed,
-    PairwiseChunks, PairwiseChunksError,
+    pairwise_top_k, PairwiseChunks, PairwiseChunksError,
 };
 pub use streaming::{StreamingSearchError, StreamingTopK, StreamingTopKMany};
 pub use search::{
@@ -667,6 +667,7 @@ fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_class::<python_streaming::PyStreamingTopK>()?;
     m.add_class::<python_streaming::PyStreamingTopKMany>()?;
     m.add_class::<python_pairwise::PyPairwiseChunks>()?;
+    m.add_function(wrap_pyfunction!(python_pairwise::pairwise_top_k, m)?)?;
     m.add_function(wrap_pyfunction!(python_pairwise::pairwise_similarity, m)?)?;
     m.add_function(wrap_pyfunction!(python_pairwise::pairwise_distances, m)?)?;
     m.add_function(wrap_pyfunction!(python_pairwise::pairwise_similarity_condensed, m)?)?;
