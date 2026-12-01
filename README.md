@@ -935,6 +935,67 @@ Read-only metadata includes `total_rows`, `dimensions`, `similarity_measure`,
 `io::Result<Vec<SimilarityEdge>>`; each edge has `row`, `column`, and `score`
 fields with the same conventions.
 
+### Complete threshold joins between saved corpora
+
+`ScoreFileEdges` streams every finite query-to-candidate score at or above a
+chosen inclusive threshold. Use it for record linkage, catalog matching, or
+cross-corpus similarity joins when both inputs and the matching output can
+exceed memory. It retains bounded input blocks, one score tile, and one output
+chunk. There is no per-query `k` limit.
+
+```python
+import fast_vector_similarity as fvs
+
+with fvs.ScoreFileEdges(
+    "queries.fvs", "candidates.fvs", min_score=0.85, seed=42,
+    query_block_rows=64, candidate_block_rows=512, chunk_size=4096,
+) as matches:
+    for chunk in matches:
+        # Each tuple is (original_query_id, original_candidate_id, score).
+        write_staged_matches(chunk)
+# Publish the staged output only after the context exits successfully.
+```
+
+Each nonempty chunk contains at most `chunk_size` tuples; defaults are 128 rows
+for both input block sizes and 4096 matches per chunk. The inputs must share
+their measure and dimensions. Undefined scores are omitted. Equal IDs remain
+eligible because query and candidate row numbers belong to independent
+corpora, including when both paths refer to the same file. Every directed
+qualifying matrix cell is emitted once. `PairwiseFileEdges` instead emits
+canonical unordered pairs within one corpus.
+
+Scores match `candidates.scores_index(queries, seed=seed)` exactly. An omitted
+seed is selected once and exposed for replay. Global candidate IDs preserve
+random streams across input and output chunk sizes; pairwise random streams
+are not substituted. Order is query-block outer, candidate-block inner, then
+row-major inside each tile. Changing block sizes can change output order.
+
+Optional `start_tile` and `stop_tile` select the same half-open rectangular
+tile range as `ScoreFileTiles`. Adjacent ranges partition the complete join
+when snapshots, seed, threshold, and both block sizes are identical. A tile
+may yield many chunks or none, so a chunk boundary is not a tile checkpoint.
+Even empty ranges validate both complete inputs.
+
+Both files stay pinned. Earlier chunks are provisional, and the final chunk
+is withheld until both full inputs validate, including trailing tiles with
+no qualifying scores. Normal context exit and `finish()` validate unread input
+while discarding unreturned matches without scoring additional tiles;
+`close()` and exceptional context exit abandon traversal without validation.
+Errors close the iterator and are returned once. File I/O and numerical work
+release the GIL; retained chunks own their data independently.
+
+With block sizes `q` and `c`, dimensions `d`, and chunk size `e`, storage is
+O((q + c) × d + q × c + e), plus metric working storage and Python objects.
+Chunk allocations grow with discovered matches instead of reserving the
+requested maximum up front. Thresholding reduces the output size; exhaustive
+scoring still visits every pair in the selected tiles.
+
+Read-only properties expose `query_rows`, `candidate_rows`, `dimensions`,
+`similarity_measure`, `query_block_rows`, `candidate_block_rows`, `chunk_size`,
+`min_score`, `seed`, `total_tiles`, `start_tile`, `stop_tile`, `closed`, and
+`validated`. Rust exposes `ScoreFileEdges::open` and `open_range`, yielding
+`io::Result<Vec<SimilarityEdge>>`; each edge has `row`, `column`, and `score`.
+
 ### Streaming full score matrices between saved corpora
 
 `ScoreFileTiles` produces every score between a saved query corpus and a saved

@@ -45,6 +45,13 @@ pub use file_top_k::pairwise_top_k_file;
 mod file_edges;
 pub use file_edges::{PairwiseFileEdges, SimilarityEdge};
 
+#[path = "threshold_edges.rs"]
+mod threshold_edges;
+
+#[path = "score_file_edges.rs"]
+mod score_file_edges;
+pub use score_file_edges::ScoreFileEdges;
+
 const MAGIC: &[u8; 8] = b"FVSIDX\0\0";
 const LEGACY_VERSION: u32 = 1;
 const RANK_VERSION: u32 = 2;
