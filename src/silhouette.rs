@@ -52,39 +52,57 @@ impl Groups {
     }
 }
 
-fn evaluate(
-    path: &Path, labels: &[usize], seed: Option<u64>, block_rows: usize,
-    mut record: impl FnMut(f64),
+struct Partition {
+    groups: Groups,
+    sums: Vec<f64>,
+}
+
+impl Partition {
+    fn start_block(&mut self, rows: usize) -> io::Result<()> {
+        let cells = rows.checked_mul(self.groups.sizes.len())
+            .ok_or_else(|| label_error("cluster accumulators exceed addressable memory"))?;
+        self.sums.clear();
+        self.sums.try_reserve_exact(cells).map_err(super::allocation)?;
+        self.sums.resize(cells, 0.0);
+        Ok(())
+    }
+}
+
+fn evaluate<'a>(
+    path: &Path, labelings: impl IntoIterator<Item = &'a [usize]>, seed: Option<u64>, block_rows: usize,
+    mut record: impl FnMut(usize, f64),
 ) -> io::Result<()> {
     let mut tiles = PairwiseFileTiles::open(path, seed, block_rows, true)?;
-    let groups = Groups::new(labels, tiles.total_rows())?;
-    let cluster_count = groups.sizes.len();
-    let mut sums = Vec::new();
-    // Complete one query block against every candidate block, in ascending
-    // candidate row order. Per-row addition order is independent of tile size.
+    let rows = tiles.total_rows();
+    let mut partitions = labelings.into_iter().map(|labels| {
+        Ok(Partition { groups: Groups::new(labels, rows)?, sums: Vec::new() })
+    }).collect::<io::Result<Vec<_>>>()?;
+    if partitions.is_empty() {
+        return Err(label_error("expected at least one clustering"));
+    }
+    // Each distance is computed once per visited cell, shared by all partitions.
+    // Ascending candidate ID order preserves the scalar reduction in each row.
     while !tiles.is_closed() {
         let Some((row, column, tile)) = tiles.next_row_tile()? else { break };
-        if column == 0 {
-            let cells = tile.nrows().checked_mul(cluster_count)
-                .ok_or_else(|| label_error("cluster accumulators exceed addressable memory"))?;
-            sums.clear();
-            sums.try_reserve_exact(cells).map_err(super::allocation)?;
-            sums.resize(cells, 0.0);
-        }
-        let last_column = column + tile.ncols() == labels.len();
-        for (i, (values, totals)) in tile.rows().into_iter().zip(sums.chunks_exact_mut(cluster_count)).enumerate() {
-            let source = row + i;
-            for (j, &distance) in values.iter().enumerate() {
-                let candidate = column + j;
-                if !distance.is_finite() || distance < 0.0 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
-                        "invalid pairwise distance for rows {source} and {candidate}: {distance}"
-                    )));
-                }
-                totals[groups.row_group[candidate]] += distance;
+        for ((i, j), &distance) in tile.indexed_iter() {
+            if !distance.is_finite() || distance < 0.0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
+                    "invalid pairwise distance for rows {} and {}: {distance}", row + i, column + j
+                )));
             }
-            if last_column {
-                record(groups.coefficient(source, totals));
+        }
+        for (p, partition) in partitions.iter_mut().enumerate() {
+            if column == 0 { partition.start_block(tile.nrows())?; }
+            let groups = &partition.groups;
+            let candidates = &groups.row_group[column..column + tile.ncols()];
+            let totals = partition.sums.chunks_exact_mut(groups.sizes.len());
+            for (i, (values, totals)) in tile.rows().into_iter().zip(totals).enumerate() {
+                for (&distance, &cluster) in values.iter().zip(candidates) {
+                    totals[cluster] += distance;
+                }
+                if column + tile.ncols() == rows {
+                    record(p, groups.coefficient(row + i, totals));
+                }
             }
         }
     }
@@ -99,7 +117,7 @@ pub fn silhouette_samples_file(
     path: impl AsRef<Path>, labels: &[usize], seed: Option<u64>, block_rows: usize,
 ) -> io::Result<Vec<f64>> {
     let mut scores = Vec::new();
-    evaluate(path.as_ref(), labels, seed, block_rows, |score| scores.push(score))?;
+    evaluate(path.as_ref(), [labels], seed, block_rows, |_, score| scores.push(score))?;
     Ok(scores)
 }
 
@@ -109,8 +127,24 @@ pub fn silhouette_score_file(
     path: impl AsRef<Path>, labels: &[usize], seed: Option<u64>, block_rows: usize,
 ) -> io::Result<f64> {
     let mut sum = 0.0;
-    evaluate(path.as_ref(), labels, seed, block_rows, |score| sum += score)?;
+    evaluate(path.as_ref(), [labels], seed, block_rows, |_, score| sum += score)?;
     Ok(sum / labels.len() as f64)
+}
+
+/// Compare several cluster assignments over exactly the same pairwise distances.
+/// One mean silhouette per partition is returned in input order. Each labeling
+/// must contain one entry per snapshot row. Working totals occupy at most
+/// block_rows times the sum of the partitions' cluster counts.
+pub fn silhouette_scores_file<L: AsRef<[usize]>>(
+    path: impl AsRef<Path>, labelings: &[L], seed: Option<u64>, block_rows: usize,
+) -> io::Result<Vec<f64>> {
+    let mut sums = vec![0.0; labelings.len()];
+    evaluate(path.as_ref(), labelings.iter().map(AsRef::as_ref), seed, block_rows,
+        |partition, score| sums[partition] += score)?;
+    for (sum, labels) in sums.iter_mut().zip(labelings) {
+        *sum /= labels.as_ref().len() as f64;
+    }
+    Ok(sums)
 }
 
 #[cfg(test)]

@@ -29,7 +29,7 @@ pub use cosine_index::CosineIndex;
 pub use index::SimilarityIndex;
 pub use index::persistence::{
     PairwiseFileEdges, SimilarityEdge,
-    silhouette_samples_file, silhouette_score_file,
+    silhouette_samples_file, silhouette_score_file, silhouette_scores_file,
     write_pairwise_condensed_npy, write_pairwise_matrix_npy, write_score_matrix_npy,
     pairwise_top_k_file, PairwiseFileTiles, PairwiseFileTopK, ScoreFileTiles, ScoreFileTopK, SimilarityIndexReader, SimilarityIndexWriter,
 };
@@ -703,6 +703,7 @@ fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(python_matrix_npy::write_pairwise_condensed_npy, m)?)?;
     m.add_function(wrap_pyfunction!(python_silhouette::silhouette_samples_file, m)?)?;
     m.add_function(wrap_pyfunction!(python_silhouette::silhouette_score_file, m)?)?;
+    m.add_function(wrap_pyfunction!(python_silhouette::silhouette_scores_file, m)?)?;
     m.add_class::<python_score_file::PyScoreFileTiles>()?;
     m.add_class::<python_score_top_k::PyScoreFileTopK>()?;
     m.add_class::<python_pairwise_file::PyPairwiseFileTiles>()?;

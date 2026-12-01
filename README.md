@@ -1102,6 +1102,18 @@ metric working storage. Every row is compared with every other row. An explicit
 seed reproduces sampled distances across block sizes. Rust exposes the same
 functions and accepts a slice of integer labels.
 
+To compare candidate clusterings, supply their label sequences together. Each
+distance tile contributes to every clustering before it is released. Sampled
+metrics use the same draws for every assignment, and scores are returned in
+input order. Working cluster totals grow with the sum of the cluster counts.
+
+```python
+means = fvs.silhouette_scores_file(
+    "candidates.fvs", [labels_k2, labels_k3, labels_k4], seed=42, block_rows=128,
+)
+best_k = [2, 3, 4][max(range(len(means)), key=means.__getitem__)]
+```
+
 ### Reusable cosine index and native array inputs
 
 For repeated queries over the same embeddings, construct a `CosineIndex` once.

@@ -83,3 +83,21 @@ pub(crate) fn silhouette_score_file(
 ) -> PyResult<f64> {
     evaluate(py, index_path, labels, block_rows, seed, crate::silhouette_score_file)
 }
+
+/// Evaluate multiple cluster assignments against the same pairwise distances.
+/// Pass one sequence of hashable labels per clustering, in snapshot row order.
+/// Returns one mean silhouette per clustering, in the supplied order.
+#[pyfunction]
+#[pyo3(signature = (index_path, labelings, *, block_rows=None, seed=None))]
+pub(crate) fn silhouette_scores_file(
+    py: Python<'_>, index_path: &PyAny, labelings: &PyAny,
+    block_rows: Option<&PyAny>, seed: Option<&PyAny>,
+) -> PyResult<Vec<f64>> {
+    let rows = crate::python_score_file::block_rows(block_rows, "block_rows")?;
+    let seed = python_stats::seed(seed)?;
+    let path = python_index::snapshot_path(py, index_path)?;
+    let partitions = labelings.iter()
+        .map_err(|_| PyValueError::new_err("labelings must contain one label sequence per clustering"))?
+        .map(|item| encode_labels(py, item?)).collect::<PyResult<Vec<_>>>()?;
+    py.allow_threads(|| crate::silhouette_scores_file(path, &partitions, seed, rows)).map_err(score_error)
+}

@@ -24,7 +24,7 @@ pub use score_file::{ScoreFileTiles, ScoreFileTopK};
 
 #[path = "silhouette.rs"]
 mod silhouette;
-pub use silhouette::{silhouette_samples_file, silhouette_score_file};
+pub use silhouette::{silhouette_samples_file, silhouette_score_file, silhouette_scores_file};
 
 #[path = "matrix_npy.rs"]
 mod matrix_npy;
