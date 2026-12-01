@@ -864,6 +864,77 @@ incur no pair scoring. Exhaustion and `finish()` validate the full snapshot,
 including for an empty range. In Rust, pass a range such as `4000..6000`
 or `4000..` as the final argument to `PairwiseFileTopK::open_range`.
 
+#### Streaming complete similarity-threshold graphs
+
+`PairwiseFileEdges` emits **every** unordered pair whose finite similarity
+meets an inclusive threshold. It supports duplicate detection and similarity
+graphs where different rows can have very different neighbor counts. There is
+no per-row top-k limit. Each qualifying pair appears exactly once as
+`(row_id, column_id, score)`, with `row_id < column_id`; self pairs and undefined
+scores are omitted.
+
+```python
+import csv
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import fast_vector_similarity as fvs
+
+destination = Path("similarity_edges.csv")
+with TemporaryDirectory(dir=destination.parent) as temporary:
+    staged = Path(temporary) / "edges.csv"
+    with staged.open("w", newline="", encoding="utf-8") as output:
+        writer = csv.writer(output)
+        writer.writerow(["row", "column", "similarity"])
+        with fvs.PairwiseFileEdges(
+            "embeddings.fvs", min_score=0.9, seed=42,
+            block_rows=128, chunk_size=4096,
+        ) as edges:
+            for chunk in edges:
+                writer.writerows(chunk)
+    os.replace(staged, destination)
+```
+
+The threshold must be a finite real number in the selected metric's score
+scale. All nine metrics and legacy Hoeffding snapshots are supported. With a
+fixed seed, scores exactly match the strict upper triangle of
+`index.pairwise_similarity(seed=seed)`, independently of block and chunk sizes.
+Traversal follows the upper-triangle tile order and then row order inside
+each tile. Changing `block_rows` can change edge order, while preserving the
+same pairs and scores. Output chunks are nonempty and contain at most
+`chunk_size` edges; both size parameters must be positive.
+
+The source, a score tile, and the current edge chunk are bounded in memory.
+For block size `b`, dimension `d`, and chunk size `e`, resident storage is
+O(b × d + b² + e), plus metric working storage and Python object overhead.
+The complete corpus and graph may both exceed memory. The threshold reduces
+the emitted output, while exhaustive pair scoring still takes quadratic work.
+Consume or write each chunk before requesting the next to bound retained
+output as well.
+
+Use `start_tile` and `stop_tile` to process a half-open range of the same tile
+ordinals exposed by `PairwiseFileTiles`. Separate consumers can handle disjoint
+tile ranges with the same immutable source, `block_rows`, threshold, and seed.
+These bounds select tiles, not edge offsets; a tile can produce several chunks
+or no edges. Complete each selected range before publishing its output.
+
+Earlier chunks remain provisional until validation completes. The final
+matching chunk is withheld until the whole snapshot validates, even when
+trailing tiles contain no matches. Empty ranges and graphs still validate
+the source. File identity stays pinned across scans. `finish()` validates
+unread input while skipping remaining edge calculations; `close()` releases
+the source without validation. Normal context exit finishes and exceptional
+exit closes. A decoding or I/O error is raised once and permanently ends
+iteration. File I/O and numerical work release the GIL.
+
+Read-only metadata includes `total_rows`, `dimensions`, `similarity_measure`,
+`block_rows`, `chunk_size`, `min_score`, `seed`, `total_tiles`, `start_tile`,
+`stop_tile`, `closed`, and `validated`. Rust exposes
+`PairwiseFileEdges::open(path, min_score, seed, block_rows, chunk_size)` and
+`open_range` with a final `RangeBounds<u128>` argument. Items are
+`io::Result<Vec<SimilarityEdge>>`; each edge has `row`, `column`, and `score`
+fields with the same conventions.
+
 ### Streaming full score matrices between saved corpora
 
 `ScoreFileTiles` produces every score between a saved query corpus and a saved

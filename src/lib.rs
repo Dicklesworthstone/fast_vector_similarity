@@ -11,6 +11,7 @@ mod python_index_reader;
 mod python_index_writer;
 mod python_matrix_npy;
 mod python_pairwise;
+mod python_pairwise_edges;
 mod python_pairwise_file;
 mod python_score_file;
 mod python_score_top_k;
@@ -27,6 +28,7 @@ pub use cosine::{cosine_similarity, pearson_correlation};
 pub use cosine_index::CosineIndex;
 pub use index::SimilarityIndex;
 pub use index::persistence::{
+    PairwiseFileEdges, SimilarityEdge,
     silhouette_samples_file, silhouette_score_file,
     write_pairwise_condensed_npy, write_pairwise_matrix_npy, write_score_matrix_npy,
     pairwise_top_k_file, PairwiseFileTiles, PairwiseFileTopK, ScoreFileTiles, ScoreFileTopK, SimilarityIndexReader, SimilarityIndexWriter,
@@ -695,6 +697,7 @@ fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_class::<python_streaming::PyStreamingTopK>()?;
     m.add_class::<python_streaming::PyStreamingTopKMany>()?;
     m.add_class::<python_pairwise::PyPairwiseChunks>()?;
+    m.add_class::<python_pairwise_edges::PyPairwiseFileEdges>()?;
     m.add_function(wrap_pyfunction!(python_matrix_npy::write_score_matrix_npy, m)?)?;
     m.add_function(wrap_pyfunction!(python_matrix_npy::write_pairwise_matrix_npy, m)?)?;
     m.add_function(wrap_pyfunction!(python_matrix_npy::write_pairwise_condensed_npy, m)?)?;
