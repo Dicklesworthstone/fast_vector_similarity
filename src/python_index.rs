@@ -588,6 +588,12 @@ pub(crate) struct PySimilarityIndex {
     inner: SimilarityIndex,
 }
 
+impl PySimilarityIndex {
+    pub(crate) fn from_inner(inner: SimilarityIndex) -> Self {
+        Self { inner }
+    }
+}
+
 // Both classes are frozen and own their complete Rust representation. Borrow
 // it directly while the Python argument keeps its owner alive; a shared Rust
 // reference can then cross allow_threads without retaining a GIL-bound guard.

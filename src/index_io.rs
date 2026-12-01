@@ -14,6 +14,10 @@ use std::os::unix::fs::OpenOptionsExt;
 mod writer;
 pub use writer::SimilarityIndexWriter;
 
+#[path = "index_reader.rs"]
+mod reader;
+pub use reader::SimilarityIndexReader;
+
 const MAGIC: &[u8; 8] = b"FVSIDX\0\0";
 const LEGACY_VERSION: u32 = 1;
 const RANK_VERSION: u32 = 2;

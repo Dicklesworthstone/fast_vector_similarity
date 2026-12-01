@@ -914,6 +914,84 @@ The writer takes ownership of raw blocks and borrows prepared indexes only
 during each append. Dropping an unfinished writer abandons its temporary file.
 
 
+### Reading saved indexes in bounded batches
+
+`SimilarityIndexReader(path, chunk_rows=4096)` reads a saved index as successive
+`(row_offset, prepared_index)` batches. It supports every measure and preserves
+the saved row order, dimensions, undefined rows, and cached preparation. The
+offset identifies each batch's rows in the complete file. A returned index owns
+its data and remains usable after the reader closes.
+
+This lets a large saved query corpus search a large candidate file while both
+inputs are processed in bounded batches. The example stages JSON Lines output
+and publishes it only after both input validation and all searches succeed:
+
+```python
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import fast_vector_similarity as fvs
+
+destination = Path("neighbors.jsonl")
+with TemporaryDirectory(dir=destination.parent) as staging:
+    pending = Path(staging) / "neighbors.jsonl"
+    with pending.open("w", encoding="utf-8") as output:
+        with fvs.SimilarityIndexReader("queries.fvs", chunk_rows=128) as reader:
+            for offset, queries in reader:
+                search = fvs.StreamingTopKMany.from_index(queries, 10, seed=42)
+                search.add_file("candidates.fvs", chunk_rows=2048)
+                for local_row, matches in enumerate(search.matches()):
+                    output.write(json.dumps({
+                        "query_index": offset + local_row,
+                        "matches": matches,
+                    }) + "\n")
+    os.replace(pending, destination)
+```
+
+Each query batch scans the candidate file again. Memory is bounded by the
+current query and candidate batches, their prepared query state, and retained
+top-k results; it does not require loading either complete corpus. When querying
+a file against itself, global self exclusions can be formed from
+`range(offset, offset + len(queries))` and supplied to `add_file`.
+
+The reader exposes `total_rows`, `rows_read`, `dimensions`, `similarity_measure`,
+`chunk_rows`, `closed`, and `validated`. `rows_read` counts successfully decoded
+rows, including rows discarded by `finish()`. A checksum failure can leave
+`rows_read == total_rows` while `validated` is false.
+
+The checksum is stored at the end of the snapshot. **Earlier batches remain
+provisional until exhaustion or successful `finish()`.** The last batch is
+returned only after the checksum and exact end of file have been validated.
+`finish()` consumes and validates any unread data with bounded memory; a normal
+context-manager exit calls it automatically, including after an early `break`.
+`close()` releases the input without validating unread data, and exceptional
+context exits close without masking the original exception. A normal context
+exit requires validation, so explicitly closing an unfinished reader inside
+that context raises `ValueError` at exit. An I/O or data
+error closes the reader and subsequent iteration stops. Keep the file unchanged
+during reading; atomic replacement by the index writer leaves an already-open
+reader attached to its original file.
+
+The same reader composes with `SimilarityIndexWriter` for bounded copying,
+repacking, and legacy Hoeffding snapshot upgrades:
+
+```python
+with fvs.SimilarityIndexReader("source.fvs", chunk_rows=512) as reader:
+    with fvs.SimilarityIndexWriter(
+        "copy.fvs", reader.dimensions, reader.similarity_measure,
+    ) as writer:
+        for _, block in reader:
+            writer.add_index(block)
+        reader.finish()  # Validate before the writer publishes its destination.
+```
+
+Rust exposes `SimilarityIndexReader::open(path, chunk_rows)` for files and
+`SimilarityIndexReader::new(reader, chunk_rows)` for any `Read`, including
+nonseekable streams. Its iterator yields `io::Result<(usize, SimilarityIndex)>`.
+It provides the same metadata and lifecycle methods; Rust callers explicitly
+exhaust the iterator or call `finish()` to validate the complete source.
+
 ### Prepared Spearman search
 
 For repeated rank-correlation searches, select `"spearman_rho"` when building the
