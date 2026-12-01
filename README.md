@@ -933,13 +933,51 @@ completion. The native NumPy writers handle staging and publication automaticall
 Errors close and permanently end the iterator.
 
 Read-only properties expose `query_rows`, `candidate_rows`, `dimensions`,
-`similarity_measure`, both block sizes, `seed`, `closed`, and `validated`.
+`similarity_measure`, both block sizes, `seed`, `total_tiles`, `start_tile`,
+`stop_tile`, `tile_offset`, `closed`, and `validated`.
 An omitted seed is chosen once and exposed for replay. File I/O, preparation,
 and scoring release the GIL. Returned tiles own their data, and no collection
 length hint is derived from input headers. Rust exposes
 `ScoreFileTiles::open(query_path, candidate_path, seed, query_block_rows,
 candidate_block_rows)` with the same metadata and lifecycle contracts and
 items of type `io::Result<(usize, usize, Array2<f64>)>`.
+
+#### Resuming and partitioning rectangular score jobs
+
+`start_tile` and `stop_tile` select a half-open range of rectangular tile
+ordinals. The default range covers the complete matrix. If there are `C`
+candidate blocks, ordinal `t` selects query block `t // C` and candidate block
+`t % C`, in the same order as an uninterrupted scan. The block sizes determine
+this grid, so retain both sizes along with the immutable query/candidate
+snapshots and `seed` when resuming or assigning partitions.
+
+```python
+# resume_tile is the next ordinal after the last durably staged output tile.
+with fvs.ScoreFileTiles(
+    "queries.fvs", "candidates.fvs", seed=saved_seed,
+    query_block_rows=64, candidate_block_rows=512,
+    start_tile=resume_tile, stop_tile=partition_stop,
+) as tiles:
+    for query, candidate, values in tiles:
+        write_staged_tile(query, candidate, values)
+        save_progress(tiles.seed, tiles.tile_offset)
+```
+
+Independent adjacent ranges produce exactly the same tiles and scores as the
+complete traversal, including random measures and partial blocks at either
+matrix edge. Omit `stop_tile` to continue to `total_tiles`. Positions are exact
+integers, including grids larger than the platform's addressable memory.
+`tile_offset` advances only when a tile is successfully returned; `finish()`
+validates unread input without claiming that omitted tiles were computed.
+
+Range scans skip preceding score calculations while still decoding skipped
+input in bounded batches. They save numerical work, not the I/O required to
+validate both complete snapshots. Every range, including an empty range,
+validates both files. The selected final tile is withheld until this succeeds;
+earlier tiles remain provisional. Continue to stage output until successful
+completion, and keep both input files unchanged across all partitions.
+In Rust, use `ScoreFileTiles::open_range(query_path, candidate_path, seed,
+query_block_rows, candidate_block_rows, start..stop)` or `start..`.
 
 #### Exporting condensed distances from a saved index
 

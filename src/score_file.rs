@@ -8,6 +8,7 @@ use ndarray::Array2;
 use rayon::prelude::*;
 use std::io;
 use std::iter::FusedIterator;
+use std::ops::{Bound, RangeBounds};
 use std::path::Path;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -45,10 +46,17 @@ fn validate_tile_size(query_rows: usize, candidate_rows: usize) -> io::Result<()
     Ok(())
 }
 
+fn invalid_range() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "expected 0 <= start_tile <= stop_tile <= total_tiles",
+    )
+}
+
 /// Stream a query-by-candidate score matrix from two saved prepared indexes.
 ///
 /// Items are `(query_offset, candidate_offset, values)`, in query-block outer
-/// and candidate-block inner order. Every matrix cell is emitted exactly once.
+/// and candidate-block inner order. A full scan emits every matrix cell once.
 /// Each output has at most `query_block_rows` rows and `candidate_block_rows`
 /// columns. There is no mirroring or special diagonal treatment, including
 /// when both paths name the same snapshot.
@@ -82,6 +90,13 @@ fn validate_tile_size(query_rows: usize, candidate_rows: usize) -> io::Result<()
 /// `finish` validates unfinished input without computing omitted scores.
 /// `close` and Drop release the sources without reading further or claiming
 /// validation. Returned tiles own their data and outlive the iterator.
+///
+/// [`Self::open_range`] selects a half-open range of tile ordinals in the same
+/// rectangular block order. Skipped prefixes are decoded without scoring and
+/// the selected final tile is withheld until both complete snapshots validate.
+/// Ordinals use u128 so even a valid payload-free snapshot's full rectangular
+/// grid can be addressed exactly. Resume with the same input contents, block
+/// sizes, seed, and [`Self::tile_offset`]; omitted seeds are exposed for replay.
 pub struct ScoreFileTiles {
     query_source: Option<PinnedSnapshot>,
     candidate_source: Option<PinnedSnapshot>,
@@ -94,6 +109,11 @@ pub struct ScoreFileTiles {
     measure: SimilarityMeasure,
     query_block_rows: usize,
     candidate_block_rows: usize,
+    candidate_blocks: usize,
+    total_tiles: u128,
+    start_tile: u128,
+    stop_tile: u128,
+    tile_offset: u128,
     seed: u64,
     next_query_offset: usize,
     query_offset: usize,
@@ -114,8 +134,47 @@ impl ScoreFileTiles {
         query_block_rows: usize,
         candidate_block_rows: usize,
     ) -> io::Result<Self> {
+        Self::open_range(
+            query_path, candidate_path, seed, query_block_rows, candidate_block_rows, ..,
+        )
+    }
+
+    /// Compute only the selected rectangular tile ordinals.
+    ///
+    /// Bounds follow ordinary Rust ranges; an unbounded end means total_tiles.
+    /// Skipped query and candidate prefixes are validated in bounded chunks
+    /// without computing their scores. Every selected range, including an
+    /// empty range, still validates both complete snapshots. Invalid bounds
+    /// return InvalidInput and never start pair computation.
+    pub fn open_range(
+        query_path: impl AsRef<Path>,
+        candidate_path: impl AsRef<Path>,
+        seed: Option<u64>,
+        query_block_rows: usize,
+        candidate_block_rows: usize,
+        range: impl RangeBounds<u128>,
+    ) -> io::Result<Self> {
         validate_tile_size(query_block_rows, candidate_block_rows)?;
-        Self::open_sources(query_path, candidate_path, seed, query_block_rows, candidate_block_rows)
+        let start = match range.start_bound() {
+            Bound::Unbounded => 0,
+            Bound::Included(&value) => value,
+            Bound::Excluded(&value) => value.checked_add(1).ok_or_else(invalid_range)?,
+        };
+        let stop = match range.end_bound() {
+            Bound::Unbounded => None,
+            Bound::Excluded(&value) => Some(value),
+            Bound::Included(&value) => Some(value.checked_add(1).ok_or_else(invalid_range)?),
+        };
+        if stop.is_some_and(|stop| start > stop) { return Err(invalid_range()); }
+        let mut scan = Self::open_sources(
+            query_path, candidate_path, seed, query_block_rows, candidate_block_rows,
+        )?;
+        let stop = stop.unwrap_or(scan.total_tiles);
+        if start > stop || stop > scan.total_tiles { return Err(invalid_range()); }
+        scan.start_tile = start;
+        scan.stop_tile = stop;
+        scan.tile_offset = start;
+        Ok(scan)
     }
 
     fn open_sources(
@@ -146,6 +205,13 @@ impl ScoreFileTiles {
                 ),
             ));
         }
+        let query_blocks = query_source.len() / query_block_rows
+            + usize::from(query_source.len() % query_block_rows != 0);
+        let candidate_blocks = candidate_source.len() / candidate_block_rows
+            + usize::from(candidate_source.len() % candidate_block_rows != 0);
+        // Both axes are at most u64 in the snapshot format, so the complete
+        // product fits u128 without floating-point grid-position arithmetic.
+        let total_tiles = query_blocks as u128 * candidate_blocks as u128;
         Ok(Self {
             query_rows: query_source.len(),
             candidate_rows: candidate_source.len(),
@@ -158,6 +224,11 @@ impl ScoreFileTiles {
             query: None,
             query_block_rows,
             candidate_block_rows,
+            candidate_blocks,
+            total_tiles,
+            start_tile: 0,
+            stop_tile: total_tiles,
+            tile_offset: 0,
             seed: seed.unwrap_or_else(rand::random),
             next_query_offset: 0,
             query_offset: 0,
@@ -178,6 +249,20 @@ impl ScoreFileTiles {
     pub fn query_block_rows(&self) -> usize { self.query_block_rows }
 
     pub fn candidate_block_rows(&self) -> usize { self.candidate_block_rows }
+
+    /// Number of tiles in the complete rectangular grid, independent of range.
+    /// This unvalidated header metadata is never a collection allocation hint.
+    pub fn total_tiles(&self) -> u128 { self.total_tiles }
+
+    /// First selected tile ordinal, inclusive.
+    pub fn start_tile(&self) -> u128 { self.start_tile }
+
+    /// End of the selected tile range, exclusive.
+    pub fn stop_tile(&self) -> u128 { self.stop_tile }
+
+    /// Next tile ordinal; only successfully returned tiles advance it.
+    /// Explicit finish validates input without claiming uncomputed progress.
+    pub fn tile_offset(&self) -> u128 { self.tile_offset }
 
     /// The fixed root seed, including the one chosen when open received None.
     pub fn seed(&self) -> u64 { self.seed }
@@ -279,25 +364,48 @@ impl ScoreFileTiles {
     }
 
     fn next_tile(&mut self) -> io::Result<Option<(usize, usize, Array2<f64>)>> {
-        if self.query_rows == 0 || self.candidate_rows == 0 {
+        if self.tile_offset == self.stop_tile {
             self.finish()?;
             return Ok(None);
         }
         if self.query.is_none() {
+            // A nonempty range implies a nonzero candidate block count. Each
+            // quotient/remainder fits its axis even when the ordinal does not
+            // fit usize. Only actual coordinates are narrowed afterwards.
+            let query_block = (self.tile_offset / self.candidate_blocks as u128) as usize;
+            let candidate_block = (self.tile_offset % self.candidate_blocks as u128) as usize;
+            let query_offset = query_block * self.query_block_rows;
+            let candidate_offset = candidate_block * self.candidate_block_rows;
+            PinnedSnapshot::skip_rows(
+                self.queries.as_mut().expect("query rows remain unread"),
+                query_offset - self.next_query_offset, self.query_block_rows,
+            )?;
+            self.next_query_offset = query_offset;
             let query = self.read_query_block(self.query_block_rows)?;
             self.query = Some(prepare_query_batch(&query, |_| Some(self.seed)));
+            drop(query);
             self.start_candidate_pass()?;
+            PinnedSnapshot::skip_rows(
+                self.candidates.as_mut().expect("query block has a candidate pass"),
+                candidate_offset, self.candidate_block_rows,
+            )?;
+            self.candidate_offset = candidate_offset;
         }
 
         let candidate_offset = self.candidate_offset;
         let candidate = self.read_candidate_block()?;
         let query = self.query.as_ref().expect("query block is prepared");
         let values = score_tile(query, &candidate, candidate_offset);
+        drop(candidate);
         let query_offset = self.query_offset;
-        if self.candidates.is_none() {
+        if self.tile_offset + 1 == self.stop_tile {
+            // Do not release the selected final result before unread tails
+            // validate, including when the range ends inside a query block.
+            self.finish()?;
+        } else if self.candidates.is_none() {
             self.query = None;
-            if self.next_query_offset == self.query_rows { self.complete(); }
         }
+        self.tile_offset += 1;
         Ok(Some((query_offset, candidate_offset, values)))
     }
 }

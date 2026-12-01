@@ -5,6 +5,14 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::io;
 
+struct TileOffset(u128);
+
+impl<'py> FromPyObject<'py> for TileOffset {
+    fn extract(value: &'py PyAny) -> PyResult<Self> {
+        python_index::nonnegative_u128(value, "start_tile").map(Self)
+    }
+}
+
 pub(crate) fn score_error(error: io::Error) -> PyErr {
     if error.kind() == io::ErrorKind::InvalidInput {
         PyValueError::new_err(error.to_string())
@@ -40,6 +48,10 @@ pub(crate) fn block_rows(value: Option<&PyAny>, name: &str) -> PyResult<usize> {
 /// abandonment does not validate. Normal context exit finishes, exceptional
 /// exit closes. Stage external output until successful complete validation.
 /// File I/O, preparation, and scoring release the GIL.
+/// start_tile and stop_tile select a half-open range in query-block outer,
+/// candidate-block inner order. Skipped prefixes are decoded without scoring;
+/// both complete inputs validate before the selected final tile is returned.
+/// Save seed and tile_offset with the block sizes and input contents to resume.
 #[pyclass(name = "ScoreFileTiles", module = "fast_vector_similarity")]
 pub(crate) struct PyScoreFileTiles {
     inner: ScoreFileTiles,
@@ -48,7 +60,8 @@ pub(crate) struct PyScoreFileTiles {
 #[pymethods]
 impl PyScoreFileTiles {
     #[new]
-    #[pyo3(signature = (query_path, candidate_path, *, seed=None, query_block_rows=None, candidate_block_rows=None))]
+    #[pyo3(signature = (query_path, candidate_path, *, seed=None, query_block_rows=None, candidate_block_rows=None, start_tile=TileOffset(0), stop_tile=None))]
+    #[pyo3(text_signature = "(query_path, candidate_path, *, seed=None, query_block_rows=None, candidate_block_rows=None, start_tile=0, stop_tile=None)")]
     fn new(
         py: Python<'_>,
         query_path: &PyAny,
@@ -56,6 +69,8 @@ impl PyScoreFileTiles {
         seed: Option<&PyAny>,
         query_block_rows: Option<&PyAny>,
         candidate_block_rows: Option<&PyAny>,
+        start_tile: TileOffset,
+        stop_tile: Option<&PyAny>,
     ) -> PyResult<Self> {
         let query_rows = block_rows(query_block_rows, "query_block_rows")?;
         let candidate_rows = block_rows(candidate_block_rows, "candidate_block_rows")?;
@@ -65,11 +80,21 @@ impl PyScoreFileTiles {
             return Err(PyValueError::new_err("block sizes exceed addressable score tile size"));
         }
         let seed = python_stats::seed(seed)?;
+        let stop_tile = stop_tile.filter(|value| !value.is_none())
+            .map(|value| python_index::nonnegative_u128(value, "stop_tile")).transpose()?;
+        if stop_tile.is_some_and(|stop| start_tile.0 > stop) {
+            return Err(PyValueError::new_err("start_tile must not exceed stop_tile"));
+        }
         let query_path = python_index::snapshot_path(py, query_path)?;
         let candidate_path = python_index::snapshot_path(py, candidate_path)?;
-        let inner = py.allow_threads(|| ScoreFileTiles::open(
-            query_path, candidate_path, seed, query_rows, candidate_rows,
-        )).map_err(score_error)?;
+        let inner = py.allow_threads(|| match stop_tile {
+            Some(stop) => ScoreFileTiles::open_range(
+                query_path, candidate_path, seed, query_rows, candidate_rows, start_tile.0..stop,
+            ),
+            None => ScoreFileTiles::open_range(
+                query_path, candidate_path, seed, query_rows, candidate_rows, start_tile.0..,
+            ),
+        }).map_err(score_error)?;
         Ok(Self { inner })
     }
 
@@ -132,6 +157,18 @@ impl PyScoreFileTiles {
 
     #[getter]
     fn candidate_block_rows(&self) -> usize { self.inner.candidate_block_rows() }
+
+    #[getter]
+    fn total_tiles(&self) -> u128 { self.inner.total_tiles() }
+
+    #[getter]
+    fn start_tile(&self) -> u128 { self.inner.start_tile() }
+
+    #[getter]
+    fn stop_tile(&self) -> u128 { self.inner.stop_tile() }
+
+    #[getter]
+    fn tile_offset(&self) -> u128 { self.inner.tile_offset() }
 
     #[getter]
     fn seed(&self) -> u64 { self.inner.seed() }
