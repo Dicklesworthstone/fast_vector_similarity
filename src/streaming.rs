@@ -620,6 +620,7 @@ impl StreamingTopKMany {
             (CandidateBlock::Raw(candidates), SimilarityMeasure::CosineSimilarity
             | SimilarityMeasure::PearsonCorrelation
             | SimilarityMeasure::SpearmanRho
+            | SimilarityMeasure::HoeffdingD
             | SimilarityMeasure::NormalizedMutualInformation
             | SimilarityMeasure::JensenShannonDependencyMeasure) => {
                 // Copy only logical coordinates. A sliced owned array may

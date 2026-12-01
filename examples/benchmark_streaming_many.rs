@@ -5,9 +5,9 @@
 //!     --queries 16 --rows 1024 --dimensions 512 --block-rows 256
 //!     --repeats 5 --threads 4
 //!
-//! Checks all eight metrics against independently sorted full scores on a small
-//! fixture. The timed cosine and Spearman corpora also receive complete-score
-//! parity checks. Timing covers new query accumulators, candidate preparation,
+//! Checks all nine metrics against independently sorted full scores on a small
+//! fixture. The timed cosine, Spearman, and Hoeffding corpora also receive
+//! complete-score parity checks. Timing covers new query accumulators, candidate preparation,
 //! scoring, top-k merging, and result destruction. Block generation, Python
 //! conversion, and external I/O are excluded from both paths. Results are
 //! measurements for these workloads, not performance thresholds.
@@ -192,7 +192,7 @@ fn check_all_measures() {
             &expected,
         );
     }
-    println!("All eight metrics passed bit-for-bit full-score parity on a 3 x 17 x 37 fixture.");
+    println!("All nine metrics passed bit-for-bit full-score parity on a 3 x 17 x 37 fixture.");
 }
 
 fn median(mut samples: Vec<f64>) -> f64 {
@@ -250,6 +250,7 @@ fn run(options: &Options) {
     for measure in [
         SimilarityMeasure::CosineSimilarity,
         SimilarityMeasure::SpearmanRho,
+        SimilarityMeasure::HoeffdingD,
     ] {
         for &count in &query_counts {
             let queries = queries.slice(s![..count, ..]).to_owned();
