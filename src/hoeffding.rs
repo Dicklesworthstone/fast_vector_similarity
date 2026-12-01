@@ -132,7 +132,7 @@ fn score_from_rank_views(r: ArrayView1<'_, f64>, s: ArrayView1<'_, f64>) -> f64 
         return f64::NAN;
     }
     let q = joint_rank_views(r, s, |_, _, _, _| {});
-    hoeffding_from_joint_ranks(r, s, &q)
+    hoeffding_from_joint_ranks(r, s, q)
 }
 
 /// Compute both rank statistics with one dominance sweep. For a group of
@@ -157,7 +157,7 @@ pub(crate) fn hoeffding_and_kendall(r: &Array1<f64>, s: &Array1<f64>) -> (f64, f
     let hoeffding = if r.len() < 5 {
         f64::NAN
     } else {
-        hoeffding_from_joint_ranks(r.view(), s.view(), &q)
+        hoeffding_from_joint_ranks(r.view(), s.view(), q)
     };
     (hoeffding, kendall)
 }
@@ -165,28 +165,22 @@ pub(crate) fn hoeffding_and_kendall(r: &Array1<f64>, s: &Array1<f64>) -> (f64, f
 fn hoeffding_from_joint_ranks(
     r: ArrayView1<'_, f64>,
     s: ArrayView1<'_, f64>,
-    q: &Array1<f64>,
+    mut q: Array1<f64>,
 ) -> f64 {
     let n = r.len() as f64;
-    let r_minus = &r - 1.0;
-    let s_minus = &s - 1.0;
-    let q_minus = q - 1.0;
-    let d1 = q_minus.mapv(|v| v * (v - 1.0)).sum();
-    let r_component = r_minus.mapv(|v| v * (v - 1.0));
-    let s_component = s_minus.mapv(|v| v * (v - 1.0));
-    let d2 = r_component
-        .iter()
-        .zip(s_component.iter())
-        .map(|(&x, &y)| x * y)
-        .sum::<f64>();
-    let r_minus2 = &r - 2.0;
-    let s_minus2 = &s - 2.0;
-    let d3 = r_minus2
-        .iter()
-        .zip(s_minus2.iter())
-        .zip(q_minus.iter())
-        .map(|((&a, &b), &c)| a * b * c)
-        .sum::<f64>();
+    // Match the f64 Iterator::sum identity, including its sign for zero terms.
+    let mut d2 = -0.0;
+    let mut d3 = -0.0;
+    for ((&r, &s), q) in r.iter().zip(s.iter()).zip(q.iter_mut()) {
+        let r_minus = r - 1.0;
+        let s_minus = s - 1.0;
+        let q_minus = *q - 1.0;
+        d2 += (r_minus * (r_minus - 1.0)) * (s_minus * (s_minus - 1.0));
+        d3 += ((r - 2.0) * (s - 2.0)) * q_minus;
+        *q = q_minus * (q_minus - 1.0);
+    }
+    // Reuse the joint ranks for D1 and preserve ndarray's summation order.
+    let d1 = q.sum();
     let denom = n * (n - 1.0) * (n - 2.0) * (n - 3.0) * (n - 4.0);
     let numerator = 30.0 * ((n - 2.0) * (n - 3.0) * d1 + d2 - 2.0 * (n - 2.0) * d3);
     numerator / denom
@@ -352,6 +346,39 @@ mod tests {
                 quarter_units as f64 / 4.0
             })
             .collect()
+    }
+
+    #[test]
+    fn in_place_moments_match_the_separate_array_reductions_for_strided_ranks() {
+        for len in [5_usize, 32, 16_385] {
+            let r = Array1::from(crate::average_rank_from_iter(
+                (0..len).map(|i| ((i * i + i * 13) % 30011) as f64),
+            ));
+            let s = Array1::from(crate::average_rank_from_iter(
+                (0..len).map(|i| ((i * i * 3 + i * 7) % 20023) as f64),
+            ));
+            let q = joint_ranks(&r, &s);
+            // Reconstruct the former reduction order on contiguous arrays.
+            // The large fixture exercises rounding in the fifth-degree moments.
+            let n = len as f64;
+            let d1 = q.mapv(|v| (v - 1.0) * (v - 2.0)).sum();
+            let r2 = r.mapv(|v| (v - 1.0) * (v - 2.0));
+            let s2 = s.mapv(|v| (v - 1.0) * (v - 2.0));
+            let d2 = r2.iter().zip(&s2).map(|(&a, &b)| a * b).sum::<f64>();
+            let d3 = r.iter().zip(&s).zip(&q)
+                .map(|((&a, &b), &c)| (a - 2.0) * (b - 2.0) * (c - 1.0))
+                .sum::<f64>();
+            let expected = 30.0 * ((n - 2.0) * (n - 3.0) * d1 + d2 - 2.0 * (n - 2.0) * d3)
+                / (n * (n - 1.0) * (n - 2.0) * (n - 3.0) * (n - 4.0));
+            let padded = Array1::from_iter(r.iter().flat_map(|&v| [v, f64::NAN]));
+            let reversed = Array1::from_iter(s.iter().rev().copied());
+            for (r, s) in [(r.view(), s.view()), (padded.slice(s![..;2]), reversed.slice(s![..;-1]))] {
+                assert_eq!(
+                    super::hoeffding_from_joint_ranks(r, s, q.clone()).to_bits(),
+                    expected.to_bits(),
+                );
+            }
+        }
     }
 
     #[test]
