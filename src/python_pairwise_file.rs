@@ -1,6 +1,6 @@
 //! Native Python pairwise traversal of corpora larger than memory.
 
-use crate::{python_index, python_pairwise, python_stats, PairwiseFileTiles};
+use crate::{python_index, python_pairwise, python_stats, PairwiseFileTiles, PairwiseFileTopK};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::io;
@@ -163,6 +163,110 @@ impl PyPairwiseFileTiles {
 
     #[getter]
     fn distances(&self) -> bool { self.inner.is_distances() }
+
+    #[getter]
+    fn closed(&self) -> bool { self.inner.is_closed() }
+
+    #[getter]
+    fn validated(&self) -> bool { self.inner.is_validated() }
+}
+
+/// Iterate over batches of exact nearest neighbors from a saved prepared index.
+///
+/// Each item is (first_row, neighbor_lists), with global row IDs in each
+/// (neighbor_id, similarity) tuple. Each row searches the full corpus.
+/// Equal scores favor smaller IDs. Self and undefined scores are skipped.
+/// min_score is inclusive. An explicit seed reproduces pairwise_top_k.
+///
+/// Keep the source unchanged and stage output until validation succeeds.
+/// A normal context exit validates unread input. An exceptional exit closes.
+/// Numerical work and file I/O release the GIL.
+#[pyclass(name = "PairwiseFileTopK", module = "fast_vector_similarity")]
+pub(crate) struct PyPairwiseFileTopK {
+    inner: PairwiseFileTopK,
+}
+
+#[pymethods]
+impl PyPairwiseFileTopK {
+    #[new]
+    #[pyo3(signature = (path, k, *, block_rows=TileRows(128), seed=None, min_score=None))]
+    #[pyo3(text_signature = "(path, k, *, block_rows=128, seed=None, min_score=None)")]
+    fn new(
+        py: Python<'_>,
+        path: &PyAny,
+        k: &PyAny,
+        block_rows: TileRows,
+        seed: Option<&PyAny>,
+        min_score: Option<&PyAny>,
+    ) -> PyResult<Self> {
+        let k = python_index::nonnegative_size(k, "k")?;
+        let seed = python_stats::seed(seed)?;
+        let min_score = python_index::minimum_score(min_score)?;
+        let path = python_index::snapshot_path(py, path)?;
+        let inner = py.allow_threads(|| PairwiseFileTopK::open(path, k, seed, block_rows.0, min_score))
+            .map_err(tile_error)?;
+        Ok(Self { inner })
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> { slf }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<(usize, Vec<Vec<(usize, f64)>>)>> {
+        py.allow_threads(|| self.inner.next().transpose())
+            .map(|batch| batch.map(|(offset, rows)| {
+                (offset, rows.into_iter().map(python_index::matches).collect())
+            }))
+            .map_err(tile_error)
+    }
+
+    /// Verify unread input and release the file, skipping remaining graph rows.
+    fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
+        py.allow_threads(|| self.inner.finish()).map_err(tile_error)
+    }
+
+    /// Release the file immediately.
+    fn close(&mut self, py: Python<'_>) {
+        py.allow_threads(|| self.inner.close());
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        if slf.inner.is_closed() {
+            return Err(PyValueError::new_err("pairwise file iterator is closed"));
+        }
+        Ok(slf)
+    }
+
+    fn __exit__(
+        &mut self,
+        py: Python<'_>,
+        exc_type: &PyAny,
+        _exc_value: &PyAny,
+        _traceback: &PyAny,
+    ) -> PyResult<bool> {
+        if exc_type.is_none() {
+            self.finish(py)?;
+        } else {
+            self.close(py);
+        }
+        Ok(false)
+    }
+
+    #[getter]
+    fn total_rows(&self) -> usize { self.inner.total_rows() }
+
+    #[getter]
+    fn dimensions(&self) -> usize { self.inner.dimensions() }
+
+    #[getter]
+    fn similarity_measure(&self) -> &'static str { self.inner.measure().as_str() }
+
+    #[getter]
+    fn block_rows(&self) -> usize { self.inner.block_rows() }
+
+    #[getter]
+    fn k(&self) -> usize { self.inner.k() }
+
+    #[getter]
+    fn min_score(&self) -> Option<f64> { self.inner.min_score() }
 
     #[getter]
     fn closed(&self) -> bool { self.inner.is_closed() }

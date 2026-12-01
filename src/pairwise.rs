@@ -658,7 +658,17 @@ fn fill_pairwise_matrix(
     output: &mut Array2<f64>,
 ) {
     let seed = seed.unwrap_or_else(rand::random);
-    fill_prepared_pairwise_tile(index, index, 0, 0, seed, distances, output);
+    let mode = if distances { TileScores::Distances } else { TileScores::Similarities };
+    fill_prepared_pairwise_tile(index, index, 0, 0, seed, mode, output);
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum TileScores {
+    Similarities,
+    Distances,
+    // Diagonals are excluded when ranking neighbors, even for measures with
+    // expensive self-statistics. Their initialized zeros are never consumed.
+    Neighbors,
 }
 
 // Evaluate two bounded blocks of one saved corpus in the upper-triangle block
@@ -671,11 +681,11 @@ pub(crate) fn prepared_pairwise_tile(
     row_offset: usize,
     column_offset: usize,
     seed: u64,
-    distances: bool,
+    mode: TileScores,
 ) -> Array2<f64> {
     let mut output = Array2::zeros((queries.len(), candidates.len()));
     fill_prepared_pairwise_tile(
-        queries, candidates, row_offset, column_offset, seed, distances, &mut output,
+        queries, candidates, row_offset, column_offset, seed, mode, &mut output,
     );
     output
 }
@@ -686,9 +696,11 @@ fn fill_prepared_pairwise_tile(
     row_offset: usize,
     column_offset: usize,
     seed: u64,
-    distances: bool,
+    mode: TileScores,
     output: &mut Array2<f64>,
 ) {
+    let distances = mode == TileScores::Distances;
+    let skip_self = mode != TileScores::Similarities;
     let rows = queries.len();
     let columns = candidates.len();
     let diagonal = row_offset == column_offset;
@@ -700,7 +712,7 @@ fn fill_prepared_pairwise_tile(
     debug_assert!(row_offset.checked_add(rows).is_some());
     debug_assert!(column_offset.checked_add(columns).is_some());
     debug_assert!(diagonal || row_offset + rows <= column_offset);
-    if rows == 0 || columns == 0 || (diagonal && rows == 1 && distances) {
+    if rows == 0 || columns == 0 || (diagonal && rows == 1 && skip_self) {
         return;
     }
     let values = output
@@ -716,7 +728,7 @@ fn fill_prepared_pairwise_tile(
         .for_each(|(chunk, values)| {
             for (offset, row) in values.chunks_mut(columns).enumerate() {
                 let i = chunk * chunk_rows + offset;
-                let first = if diagonal { i + usize::from(distances) } else { 0 };
+                let first = if diagonal { i + usize::from(skip_self) } else { 0 };
                 if first == columns {
                     continue;
                 }

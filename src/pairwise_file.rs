@@ -1,8 +1,12 @@
 //! Bounded pairwise tiles over one pinned prepared-index snapshot.
 
 use super::SnapshotReader;
-use crate::{SimilarityIndex, SimilarityMeasure};
+use crate::pairwise::{prepared_pairwise_tile, TileScores};
+use super::file_top_k::merge_tile_rows;
+use crate::search::sorted_matches;
+use crate::{SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::Array2;
+use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::iter::FusedIterator;
@@ -99,7 +103,7 @@ pub struct PairwiseFileTiles {
     dimensions: usize,
     measure: SimilarityMeasure,
     block_rows: usize,
-    distances: bool,
+    mode: TileScores,
     seed: u64,
     next_query_offset: usize,
     row_offset: usize,
@@ -120,6 +124,16 @@ impl PairwiseFileTiles {
         block_rows: usize,
         distances: bool,
     ) -> io::Result<Self> {
+        let mode = if distances { TileScores::Distances } else { TileScores::Similarities };
+        Self::open_mode(path, seed, block_rows, mode)
+    }
+
+    fn open_mode(
+        path: impl AsRef<Path>,
+        seed: Option<u64>,
+        block_rows: usize,
+        mode: TileScores,
+    ) -> io::Result<Self> {
         validate_block_rows(block_rows)?;
         let source = Arc::new(Mutex::new(File::open(path)?));
         let queries = SnapshotReader::new(FileCursor::new(&source))?;
@@ -132,7 +146,7 @@ impl PairwiseFileTiles {
             candidates: None,
             query: None,
             block_rows,
-            distances,
+            mode,
             seed: seed.unwrap_or_else(rand::random),
             next_query_offset: 0,
             row_offset: 0,
@@ -151,7 +165,7 @@ impl PairwiseFileTiles {
 
     pub fn block_rows(&self) -> usize { self.block_rows }
 
-    pub fn is_distances(&self) -> bool { self.distances }
+    pub fn is_distances(&self) -> bool { self.mode == TileScores::Distances }
 
     pub fn is_closed(&self) -> bool { self.state != State::Open }
 
@@ -246,30 +260,35 @@ impl PairwiseFileTiles {
         self.validate_pass(snapshot)
     }
 
-    fn next_tile(&mut self) -> io::Result<Option<(usize, usize, Array2<f64>)>> {
-        if self.total_rows == 0 {
-            let snapshot = self.queries.take().expect("empty source has its initial scan");
-            self.validate_pass(snapshot)?;
-            self.complete();
-            return Ok(None);
-        }
-
-        if self.query.is_none() {
-            let queries = self.queries.as_mut().expect("source rows remain unread");
+    // Advance the pinned source-row scan. Its final block is withheld until
+    // the source checksum agrees with any previously validated candidate pass.
+    fn read_query_block(&mut self) -> io::Result<()> {
+        let queries = self.queries.as_mut().expect("source scan is active");
+        if queries.remaining_rows() != 0 {
             let query = queries.read_chunk(self.block_rows)?;
             self.row_offset = self.next_query_offset;
             self.next_query_offset += query.len();
-            if queries.remaining_rows() == 0 {
-                let snapshot = self.queries.take().expect("source scan just completed");
-                self.validate_pass(snapshot)?;
-            }
             self.query = Some(query);
+        }
+        if queries.remaining_rows() == 0 {
+            let snapshot = self.queries.take().expect("source scan just completed");
+            self.validate_pass(snapshot)?;
+            if self.total_rows == 0 { self.complete(); }
+        }
+        Ok(())
+    }
+
+    fn next_tile(&mut self) -> io::Result<Option<(usize, usize, Array2<f64>)>> {
+        if self.query.is_none() {
+            self.read_query_block()?;
+            if self.is_closed() { return Ok(None); }
+        }
+        if self.candidates.is_none() {
             self.candidates = Some(self.new_pass()?);
             self.column_offset = 0;
         }
-
         let candidates = self.candidates.as_mut().expect("source block has a candidate scan");
-        while self.column_offset < self.row_offset {
+        while self.mode != TileScores::Neighbors && self.column_offset < self.row_offset {
             let skipped = candidates.read_chunk(self.block_rows)?;
             self.column_offset += skipped.len();
         }
@@ -287,12 +306,18 @@ impl PairwiseFileTiles {
             // The candidate record was decoded and validated as part of its
             // pass, but the diagonal must use one identical source block.
             drop(candidate);
-            crate::pairwise::prepared_pairwise_tile(
-                query, query, self.row_offset, column_offset, self.seed, self.distances,
+            prepared_pairwise_tile(
+                query, query, self.row_offset, column_offset, self.seed, self.mode,
             )
+        } else if column_offset < self.row_offset {
+            // Pairwise statistics (including seeded ones) always use the
+            // smaller global ID as query. Transpose the owned tile in place.
+            prepared_pairwise_tile(
+                &candidate, query, column_offset, self.row_offset, self.seed, self.mode,
+            ).reversed_axes()
         } else {
-            crate::pairwise::prepared_pairwise_tile(
-                query, &candidate, self.row_offset, column_offset, self.seed, self.distances,
+            prepared_pairwise_tile(
+                query, &candidate, self.row_offset, column_offset, self.seed, self.mode,
             )
         };
         let row_offset = self.row_offset;
@@ -323,3 +348,90 @@ impl Iterator for PairwiseFileTiles {
 }
 
 impl FusedIterator for PairwiseFileTiles {}
+
+/// Stream complete rows of the exact nearest-neighbor graph for a saved index.
+///
+/// Each batch contains the global first-row offset and up to `block_rows`
+/// neighbor lists in original row order. Ordering, ties, finite-score filtering,
+/// self exclusion, and seeded scores match [`SimilarityIndex::pairwise_top_k`].
+/// A candidate pass covers every block and validates before the batch is
+/// emitted. Keep the snapshot unchanged and stage output until exhaustion or
+/// successful [`Self::finish`], as for [`PairwiseFileTiles`].
+///
+/// Bounds resident storage to two prepared blocks, one score tile and at most
+/// `block_rows * min(k, rows - 1)` matches, plus per-worker metric workspaces.
+/// Pairs crossing blocks may be scored twice to release completed graph rows.
+pub struct PairwiseFileTopK {
+    scan: PairwiseFileTiles,
+    k: usize,
+    min_score: Option<f64>,
+}
+
+impl PairwiseFileTopK {
+    /// Open a pinned snapshot for graph construction. A finite minimum score
+    /// is inclusive. A zero k still returns one empty list per input row.
+    pub fn open(
+        path: impl AsRef<Path>,
+        k: usize,
+        seed: Option<u64>,
+        block_rows: usize,
+        min_score: Option<f64>,
+    ) -> io::Result<Self> {
+        SearchOptions { min_score, ..Default::default() }.validate(0)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        let scan = PairwiseFileTiles::open_mode(path, seed, block_rows, TileScores::Neighbors)?;
+        Ok(Self { scan, k, min_score })
+    }
+
+    pub fn total_rows(&self) -> usize { self.scan.total_rows() }
+    pub fn dimensions(&self) -> usize { self.scan.dimensions() }
+    pub fn measure(&self) -> SimilarityMeasure { self.scan.measure() }
+    pub fn block_rows(&self) -> usize { self.scan.block_rows() }
+    pub fn k(&self) -> usize { self.k }
+    pub fn min_score(&self) -> Option<f64> { self.min_score }
+    pub fn is_closed(&self) -> bool { self.scan.is_closed() }
+    pub fn is_validated(&self) -> bool { self.scan.is_validated() }
+
+    /// Validate all unread input and skip unrequested graph rows.
+    pub fn finish(&mut self) -> io::Result<()> { self.scan.finish() }
+
+    /// Release the source without further input validation.
+    pub fn close(&mut self) { self.scan.close(); }
+
+    fn next_batch(&mut self) -> io::Result<Option<(usize, Vec<Vec<SimilarityMatch>>)>> {
+        let scan = &mut self.scan;
+        scan.read_query_block()?;
+        let Some(query) = &scan.query else { return Ok(None); };
+        let offset = scan.row_offset;
+        let rows = query.len();
+        let k = self.k.min(scan.total_rows.saturating_sub(1));
+        if k == 0 || scan.dimensions == 0 {
+            scan.query = None;
+            if scan.next_query_offset == scan.total_rows { scan.complete(); }
+            return Ok(Some((offset, vec![Vec::new(); rows])));
+        }
+        let mut heaps = vec![BinaryHeap::new(); rows];
+        while scan.query.is_some() {
+            let (_, column, tile) = scan.next_tile()?.expect("active query has a tile");
+            merge_tile_rows(&mut heaps, tile.view(), offset, column, k, self.min_score)?;
+        }
+        Ok(Some((offset, heaps.into_iter().map(sorted_matches).collect())))
+    }
+}
+
+impl Iterator for PairwiseFileTopK {
+    type Item = io::Result<(usize, Vec<Vec<SimilarityMatch>>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.is_closed() { return None; }
+        match self.next_batch() {
+            Ok(batch) => batch.map(Ok),
+            Err(error) => {
+                self.scan.fail();
+                Some(Err(error))
+            }
+        }
+    }
+}
+
+impl FusedIterator for PairwiseFileTopK {}

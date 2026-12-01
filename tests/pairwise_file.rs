@@ -1,4 +1,4 @@
-use fast_vector_similarity::{PairwiseFileTiles, SimilarityIndex, SimilarityMeasure};
+use fast_vector_similarity::{PairwiseFileTiles, PairwiseFileTopK, SimilarityIndex, SimilarityMeasure};
 use ndarray::{array, Array2};
 use std::fs;
 use std::io;
@@ -311,4 +311,80 @@ fn finish_checks_query_and_candidate_passes_against_the_same_snapshot() {
     assert!(error.to_string().contains("changed"));
     assert!(tiles.is_closed() && !tiles.is_validated());
     assert!(tiles.next().is_none());
+}
+
+#[test]
+fn streamed_graph_matches_prepared_graph_across_every_measure_and_block_boundary() {
+    let directory = TestDir::new();
+    let path = directory.path("graph.fvs");
+    for measure in SimilarityMeasure::ALL {
+        // Actually cross the subsampling limit for the randomized distance metric.
+        let dimensions = if measure == SimilarityMeasure::ApproximateDistanceCorrelation {
+            1_031
+        } else {
+            24
+        };
+        let mut rows = fixture(7, dimensions);
+        let duplicate = rows.row(2).to_owned();
+        rows.row_mut(5).assign(&duplicate);
+        rows[[3, 4]] = f64::NAN;
+        let index = SimilarityIndex::new(rows, measure);
+        index.save(&path).unwrap();
+        for (block_rows, k, cutoff) in [(1, 2, Some(0.0)), (3, usize::MAX, None), (9, 1, None)] {
+            let expected = index.pairwise_top_k(k, Some(37), cutoff).unwrap();
+            let mut graph = PairwiseFileTopK::open(&path, k, Some(37), block_rows, cutoff).unwrap();
+            let mut next = 0;
+            while let Some(batch) = graph.next() {
+                let (offset, matches) = batch.unwrap();
+                assert_eq!(offset, next);
+                next += block_rows.min(index.len() - offset);
+                assert_eq!(matches, expected[offset..next], "{measure:?} at row {offset}");
+                assert_eq!(graph.is_validated(), next == index.len());
+            }
+            assert_eq!(next, index.len());
+            assert!(graph.is_closed() && graph.is_validated());
+            graph.finish().unwrap();
+        }
+    }
+}
+
+#[test]
+fn graph_validates_even_for_empty_results_and_rejects_invalid_arguments() {
+    let directory = TestDir::new();
+    let path = directory.path("graph.fvs");
+    for (k, block_rows, min_score) in [(1, 0, None), (0, 3, Some(f64::NAN))] {
+        assert_eq!(PairwiseFileTopK::open(&path, k, None, block_rows, min_score)
+            .err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    }
+    for (n, dimensions, k) in [(7, 0, 5), (8, 3, 0), (0, 5, 10), (1, 3, 5)] {
+        let snapshot = legacy_hoeffding(&fixture(n, dimensions));
+        fs::write(&path, &snapshot).unwrap();
+        let mut graph = PairwiseFileTopK::open(&path, k, None, 3, None).unwrap();
+        assert_eq!(graph.size_hint(), (0, None));
+        let empty_row_count = graph.by_ref().map(|batch| {
+            let (_, matches) = batch.unwrap();
+            assert!(matches.iter().all(Vec::is_empty));
+            matches.len()
+        }).sum::<usize>();
+        assert_eq!(empty_row_count, n);
+        assert!(graph.is_validated());
+        fs::write(&path, &snapshot[..snapshot.len() - 1]).unwrap();
+        let mut graph = PairwiseFileTopK::open(&path, k, None, 3, None).unwrap();
+        assert_eq!(graph.find_map(Result::err).unwrap().kind(), io::ErrorKind::UnexpectedEof);
+        assert!(graph.is_closed() && !graph.is_validated());
+        assert!(graph.next().is_none());
+    }
+}
+
+#[test]
+fn graph_withholds_results_from_a_corrupt_candidate_scan() {
+    let directory = TestDir::new();
+    let path = directory.path("graph.fvs");
+    let mut snapshot = bytes(&SimilarityIndex::new(fixture(6, 8), SimilarityMeasure::KendallTau));
+    *snapshot.last_mut().unwrap() ^= 1;
+    fs::write(&path, &snapshot).unwrap();
+    let mut graph = PairwiseFileTopK::open(&path, 2, None, 2, None).unwrap();
+    assert_eq!(graph.next().unwrap().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert!(graph.is_closed() && !graph.is_validated());
+    assert!(graph.next().is_none());
 }

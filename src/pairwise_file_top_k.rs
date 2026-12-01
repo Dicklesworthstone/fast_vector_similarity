@@ -98,7 +98,7 @@ pub fn pairwise_top_k_file(
     Ok(output)
 }
 
-fn merge_tile_rows(
+pub(super) fn merge_tile_rows(
     neighbors: &mut [BinaryHeap<RankedMatch>],
     values: ArrayView2<'_, f64>,
     row_offset: usize,

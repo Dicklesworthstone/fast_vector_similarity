@@ -741,6 +741,49 @@ report `InvalidInput`, malformed snapshots retain their I/O error categories,
 and output allocation failures report `OutOfMemory`. The existing in-memory
 and saved-file APIs share score preparation, pair seeds, and ranking rules.
 
+#### Streaming graph rows when the neighbor lists exceed memory
+
+Use `PairwiseFileTopK` to write the strongest neighbors for each row of a
+saved index. Each batch contains a starting row ID and complete neighbor lists
+for up to `block_rows` consecutive rows. Neighbor IDs refer to the entire
+corpus. With an explicit seed, the lists match `index.pairwise_top_k` for
+every supported measure, regardless of block size. Self-pairs and undefined
+scores are omitted. Equal scores favor the smaller row ID, and `min_score`
+includes the threshold itself.
+
+This example writes one JSON line per row and publishes the graph after the
+snapshot passes validation.
+
+```python
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import fast_vector_similarity as fvs
+
+destination = Path("neighbors.jsonl")
+with TemporaryDirectory(dir=destination.parent) as tmp:
+    staged = Path(tmp) / "neighbors.jsonl"
+    with staged.open("w", encoding="utf-8") as output:
+        with fvs.PairwiseFileTopK(
+            "embeddings.fvs", k=10, block_rows=128, seed=42,
+        ) as graph:
+            for offset, neighbors in graph:
+                for row_id, matches in enumerate(neighbors, start=offset):
+                    print(json.dumps([row_id, matches]), file=output)
+    os.replace(staged, destination)
+```
+
+For block size `b`, row width `d`, and corpus size `n`, working storage
+is O(b × d + b² + b × min(k, n − 1)), plus per-worker metric workspace.
+Each query block scans the file, so cross-block pairs can be evaluated twice.
+Total scoring work remains quadratic in the row count. A zero `k` returns
+empty lists while still validating the input. Snapshot pinning, `finish()`,
+`close()`, and context-manager behavior follow `PairwiseFileTiles`.
+
+Rust exposes `PairwiseFileTopK::open(path, k, seed, block_rows, min_score)`.
+Its iterator yields `io::Result<(usize, Vec<Vec<SimilarityMatch>>)>`.
+
 ### Reusable cosine index and native array inputs
 
 For repeated queries over the same embeddings, construct a `CosineIndex` once.

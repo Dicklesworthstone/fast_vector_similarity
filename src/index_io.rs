@@ -20,7 +20,7 @@ pub use reader::SimilarityIndexReader;
 
 #[path = "pairwise_file.rs"]
 mod file_tiles;
-pub use file_tiles::PairwiseFileTiles;
+pub use file_tiles::{PairwiseFileTiles, PairwiseFileTopK};
 
 #[path = "pairwise_file_top_k.rs"]
 mod file_top_k;
