@@ -1764,6 +1764,16 @@ filters, dimensions, and coordinates leave every query's results and progress
 unchanged. Python validates the complete supplied block and converts it once,
 including rows that will be filtered out.
 
+For multiple queries using cosine, Pearson, Spearman, Hoeffding, NMI, or JSD,
+a sparse `candidate_indices` selection also limits candidate preparation to the
+selected rows. The common `exclude_index` is removed before preparation. With
+`M` selected rows of `D` coordinates, this preparation uses `O(M * D)` storage
+plus `O(M)` original row IDs; it does not prepare the other rows of the block.
+Scores, seeded random streams, exclusions, and tie ordering still use the
+original global IDs. The Python conversion and finite-value validation described
+above still cover the entire input block. Already-prepared shards passed to
+`add_index` are borrowed directly.
+
 Rust exposes
 `add_block_filtered(&block, SearchOptions { ... }, Some(&self_ids))`, where
 `self_ids` is a slice of `Option<usize>` global row IDs in query order. The
