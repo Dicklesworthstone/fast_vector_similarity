@@ -298,7 +298,7 @@ impl PyStreamingTopKMany {
     /// other blocks are ignored. All exclusions combine before top-k selection.
     /// Filters affect only this append. Repeat global self IDs and min_score
     /// on every block to apply them throughout the stream.
-    #[pyo3(signature = (candidates, *, candidate_indices=None, exclude_index=None, exclude_indices=None, min_score=None))]
+    #[pyo3(signature = (candidates, *, candidate_indices=None, exclude_index=None, exclude_indices=None, min_score=None, candidate_indices_by_query=None))]
     fn add_block(
         &mut self,
         py: Python<'_>,
@@ -307,6 +307,7 @@ impl PyStreamingTopKMany {
         exclude_index: Option<&PyAny>,
         exclude_indices: Option<&PyAny>,
         min_score: Option<&PyAny>,
+        candidate_indices_by_query: Option<&PyAny>,
     ) -> PyResult<()> {
         let candidates = python_index::matrix(
             py,
@@ -314,18 +315,15 @@ impl PyStreamingTopKMany {
             "candidates",
             Some(self.inner.dimensions()),
         )?;
-        let selection = python_index::candidate_filter(candidate_indices, candidates.nrows())?;
-        let options = SearchOptions {
-            selection: selection.as_ref().map(python_index::CandidateFilter::selection),
-            exclude_index: python_index::optional_index(exclude_index, "exclude_index")?,
-            min_score: python_index::minimum_score(min_score)?,
-        };
-        let exclusions = python_index::excluded_indices(exclude_indices)?;
-        py.allow_threads(|| {
-            self.inner
-                .add_block_filtered(&candidates, options, exclusions.as_deref())
-        })
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+        python_index::with_batch_options(
+            py, candidates.nrows(), self.inner.len(), candidate_indices, candidate_indices_by_query,
+            exclude_index, exclude_indices, min_score, |filters, excluded| match filters {
+                python_index::BatchOptions::Shared(options) =>
+                    self.inner.add_block_filtered(&candidates, options, excluded),
+                python_index::BatchOptions::PerQuery(options) =>
+                    self.inner.add_block_with_options(&candidates, options, excluded),
+            },
+        )?.map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
     /// Search one prepared SimilarityIndex or CosineIndex for every query.
@@ -336,7 +334,7 @@ impl PyStreamingTopKMany {
     /// exclude_indices holds one global self ID or None per query. Filters
     /// apply before selection and only to this append. Validation precedes any
     /// mutation even with k=0, an empty index, or an empty query batch.
-    #[pyo3(signature = (index, *, candidate_indices=None, exclude_index=None, exclude_indices=None, min_score=None))]
+    #[pyo3(signature = (index, *, candidate_indices=None, exclude_index=None, exclude_indices=None, min_score=None, candidate_indices_by_query=None))]
     fn add_index(
         &mut self,
         py: Python<'_>,
@@ -345,20 +343,18 @@ impl PyStreamingTopKMany {
         exclude_index: Option<&PyAny>,
         exclude_indices: Option<&PyAny>,
         min_score: Option<&PyAny>,
+        candidate_indices_by_query: Option<&PyAny>,
     ) -> PyResult<()> {
         let index = python_index::prepared_index(index)?;
-        let selection = python_index::candidate_filter(candidate_indices, index.len())?;
-        let options = SearchOptions {
-            selection: selection.as_ref().map(python_index::CandidateFilter::selection),
-            exclude_index: python_index::optional_index(exclude_index, "exclude_index")?,
-            min_score: python_index::minimum_score(min_score)?,
-        };
-        let exclusions = python_index::excluded_indices(exclude_indices)?;
-        py.allow_threads(|| {
-            self.inner
-                .add_index_filtered(index, options, exclusions.as_deref())
-        })
-        .map_err(|error| PyValueError::new_err(error.to_string()))
+        python_index::with_batch_options(
+            py, index.len(), self.inner.len(), candidate_indices, candidate_indices_by_query,
+            exclude_index, exclude_indices, min_score, |filters, excluded| match filters {
+                python_index::BatchOptions::Shared(options) =>
+                    self.inner.add_index_filtered(index, options, excluded),
+                python_index::BatchOptions::PerQuery(options) =>
+                    self.inner.add_index_with_options(index, options, excluded),
+            },
+        )?.map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
 
@@ -371,7 +367,7 @@ impl PyStreamingTopKMany {
     /// filters are validated even for k=0 or an empty query batch. An I/O,
     /// checksum, or validation failure leaves every query and rows_seen
     /// unchanged. Reading and numerical work release the GIL.
-    #[pyo3(signature = (path, *, chunk_rows=None, candidate_indices=None, exclude_index=None, exclude_indices=None, min_score=None))]
+    #[pyo3(signature = (path, *, chunk_rows=None, candidate_indices=None, exclude_index=None, exclude_indices=None, min_score=None, candidate_indices_by_query=None))]
     fn add_file(
         &mut self,
         py: Python<'_>,
@@ -381,25 +377,22 @@ impl PyStreamingTopKMany {
         exclude_index: Option<&PyAny>,
         exclude_indices: Option<&PyAny>,
         min_score: Option<&PyAny>,
+        candidate_indices_by_query: Option<&PyAny>,
     ) -> PyResult<()> {
         let chunk_rows = snapshot_chunk_rows(chunk_rows)?;
         let path = python_index::snapshot_path(py, path)?;
         let snapshot = py
             .allow_threads(|| SnapshotReader::new(File::open(path)?))
             .map_err(python_index::snapshot_error)?;
-        let selection = python_index::candidate_filter(candidate_indices, snapshot.len())?;
-        let options = SearchOptions {
-            selection: selection.as_ref().map(python_index::CandidateFilter::selection),
-            exclude_index: python_index::optional_index(exclude_index, "exclude_index")?,
-            min_score: python_index::minimum_score(min_score)?,
-        };
-        let exclusions = python_index::excluded_indices(exclude_indices)?;
-        py.allow_threads(|| {
-            self.inner.add_snapshot_filtered(
-                snapshot, chunk_rows, options, exclusions.as_deref(),
-            )
-        })
-        .map_err(streaming_snapshot_error)
+        python_index::with_batch_options(
+            py, snapshot.len(), self.inner.len(), candidate_indices, candidate_indices_by_query,
+            exclude_index, exclude_indices, min_score, |filters, excluded| match filters {
+                python_index::BatchOptions::Shared(options) =>
+                    self.inner.add_snapshot_filtered(snapshot, chunk_rows, options, excluded),
+                python_index::BatchOptions::PerQuery(options) =>
+                    self.inner.add_snapshot_with_options(snapshot, chunk_rows, options, excluded),
+            },
+        )?.map_err(streaming_snapshot_error)
     }
 
     /// Return one best-first (original_row_id, score) list per query.

@@ -307,3 +307,80 @@ fn every_filter_is_validated_transactionally_even_when_no_scores_are_needed() {
         }
     }
 }
+
+#[test]
+fn mixed_shortlists_keep_original_seeded_ids_across_raw_prepared_and_saved_appends() {
+    use fast_vector_similarity::SimilarityIndex;
+
+    let rows = Array2::from_shape_fn((11, 1013), |(row, col)| {
+        ((col * col + (row + 3) * col + 7 * row) % 41) as f64 - 20.0
+    });
+    let queries = rows.slice(s![..;3, ..;-1]).to_owned();
+    let exclusions = [Some(4), Some(8), None, Some(usize::MAX)];
+    let mins = [-1., 0.1, 0.0, -1.];
+    for measure in SimilarityMeasure::ALL {
+        let scores: Vec<_> = queries.rows().into_iter().map(|query| {
+            batch_similarity(&query.to_owned(), &rows, measure, Some(413))
+        }).collect();
+        for chunk in [1, 4] {
+            let mut stream = StreamingTopKMany::new(queries.clone(), 5, measure, Some(413));
+            let mut eligible = vec![vec![false; rows.nrows()]; queries.nrows()];
+            for (step, (start, end)) in [(0, 3), (3, 6), (6, 11)].into_iter().enumerate() {
+                let block = rows.slice(s![start..end, ..]).to_owned();
+                let size = end - start;
+                let sparse = CandidateSelection::new(size, [size - 1, 0, size - 1]).unwrap();
+                let empty = CandidateSelection::new(size, []).unwrap();
+                let alternate = CandidateSelection::new(size, (1..size).step_by(2)).unwrap();
+                let selections = [Some(&sparse), None, Some(&empty), Some(&alternate)];
+                let options: Vec<_> = selections.iter().enumerate().map(|(q, &selection)| {
+                    for local in 0..size {
+                        eligible[q][start + local] = local != 1 && selection.map_or(true, |s| {
+                            s.indices().binary_search(&local).is_ok()
+                        });
+                    }
+                    SearchOptions { selection, exclude_index: Some(1), min_score: Some(mins[q]) }
+                }).collect();
+                match step {
+                    0 => stream.add_block_with_options(&block, &options, Some(&exclusions)).unwrap(),
+                    1 => stream.add_index_with_options(&SimilarityIndex::new(block, measure), &options, Some(&exclusions)).unwrap(),
+                    _ => {
+                        let mut bytes = Vec::new();
+                        SimilarityIndex::new(block, measure).write_to(&mut bytes).unwrap();
+                        stream.add_reader_with_options(bytes.as_slice(), chunk, &options, Some(&exclusions)).unwrap();
+                    }
+                }
+                assert_eq!(stream.rows_seen(), end);
+                for q in 0..queries.nrows() {
+                    assert_eq!(stream.matches()[q], reference(
+                        &scores[q][..end], &eligible[q][..end], exclusions[q], mins[q], 5
+                    ), "{measure:?}, step {step}, query {q}, chunk {chunk}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_shortlists_and_late_corruption_preserve_all_stream_results() {
+    use fast_vector_similarity::SimilarityIndex;
+    let rows = array![[1., 0.], [0., 1.], [-1., 0.]];
+    let measure = SimilarityMeasure::CosineSimilarity;
+    let index = SimilarityIndex::new(rows.clone(), measure);
+    let mut corrupted = Vec::new();
+    index.write_to(&mut corrupted).unwrap();
+    *corrupted.last_mut().unwrap() ^= 1;
+    let small = CandidateSelection::new(2, []).unwrap();
+    let bad = SearchOptions { selection: Some(&small), ..Default::default() };
+    for k in [0, 2] {
+        let mut stream = StreamingTopKMany::new(rows.clone(), k, measure, None);
+        stream.add_index(&index).unwrap();
+        let before = stream.matches().to_vec();
+        let valid = [SearchOptions::default(); 3];
+        assert!(stream.add_block_with_options(&rows, &valid[..2], None).is_err());
+        assert!(stream.add_index_with_options(&index, &[valid[0], valid[1], bad], None).is_err());
+        assert!(stream.add_block_with_options(&rows, &valid, Some(&[None; 2])).is_err());
+        assert!(stream.add_reader_with_options(corrupted.as_slice(), 1, &valid, None).is_err());
+        assert_eq!(stream.rows_seen(), 3);
+        assert_eq!(stream.matches(), before);
+    }
+}

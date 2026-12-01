@@ -1,7 +1,7 @@
 //! Exact top-k retrieval over successive raw or prepared candidate blocks.
 
 use crate::index::persistence::SnapshotReader;
-use crate::search::{select_top_k_filtered, QueryScorer};
+use crate::search::{select_top_k_filtered, select_top_k_range, QueryScorer};
 use crate::{CandidateSelection, SearchError, SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
@@ -562,6 +562,67 @@ impl StreamingTopKMany {
         self.add_block_inner(CandidateBlock::Prepared(index), options, exclude_indices)
     }
 
+    /// Rank each query against its own block-local candidate selection. The
+    /// optional additional exclusions are global IDs in the full stream.
+    pub fn add_block_with_options(
+        &mut self,
+        candidates: &Array2<f64>,
+        options: &[SearchOptions<'_>],
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> Result<(), StreamingSearchError> {
+        self.add_filtered_rows(CandidateBlock::Raw(candidates), options, exclude_indices)
+    }
+
+    /// Append a prepared shard using distinct shard-local filters for each query.
+    pub fn add_index_with_options(
+        &mut self,
+        index: &SimilarityIndex,
+        options: &[SearchOptions<'_>],
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> Result<(), StreamingSearchError> {
+        self.add_filtered_rows(CandidateBlock::Prepared(index), options, exclude_indices)
+    }
+
+    fn validate_query_options(
+        &self,
+        rows: usize,
+        options: &[SearchOptions<'_>],
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> Result<(), StreamingSearchError> {
+        if options.len() != self.len() {
+            return Err(StreamingSearchError::InvalidFilter(SearchError::QueryOptionsCountMismatch {
+                expected: self.len(), actual: options.len(),
+            }));
+        }
+        for option in options {
+            option.validate(rows).map_err(StreamingSearchError::InvalidFilter)?;
+        }
+        if let Some(excluded) = exclude_indices {
+            if excluded.len() != self.len() {
+                return Err(StreamingSearchError::InvalidFilter(SearchError::ExclusionCountMismatch {
+                    expected: self.len(), actual: excluded.len(),
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    fn add_filtered_rows(
+        &mut self,
+        block: CandidateBlock<'_>,
+        options: &[SearchOptions<'_>],
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> Result<(), StreamingSearchError> {
+        block.validate_schema(self.dimensions, self.measure)?;
+        self.validate_query_options(block.rows(), options, exclude_indices)?;
+        let next = validate_row_count(block.rows(), self.rows_seen)?;
+        rank_shortlist_chunk(
+            &mut self.best, &self.scorers, self.k, block, self.rows_seen, 0, options, exclude_indices,
+        );
+        self.rows_seen = next;
+        Ok(())
+    }
+
     fn add_block_inner(
         &mut self,
         block: CandidateBlock<'_>,
@@ -787,6 +848,55 @@ impl StreamingTopKMany {
         self.add_reader_filtered(File::open(path)?, chunk_rows, options, exclude_indices)
     }
 
+    /// Append one complete snapshot with a separate selection and threshold per
+    /// query. Selections and option exclusions address the whole snapshot.
+    /// Additional exclusions address the global stream. Results are committed
+    /// only after validation of the checksum and exact end of stream.
+    pub fn add_reader_with_options(
+        &mut self,
+        reader: impl Read,
+        chunk_rows: usize,
+        options: &[SearchOptions<'_>],
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> io::Result<()> {
+        self.add_snapshot_with_options(SnapshotReader::new(reader)?, chunk_rows, options, exclude_indices)
+    }
+
+    /// Open and append one saved index using independent whole-file selections.
+    pub fn add_file_with_options(
+        &mut self,
+        path: impl AsRef<Path>,
+        chunk_rows: usize,
+        options: &[SearchOptions<'_>],
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> io::Result<()> {
+        self.add_reader_with_options(File::open(path)?, chunk_rows, options, exclude_indices)
+    }
+
+    pub(crate) fn add_snapshot_with_options<R: Read>(
+        &mut self,
+        snapshot: SnapshotReader<R>,
+        chunk_rows: usize,
+        options: &[SearchOptions<'_>],
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> io::Result<()> {
+        let base = self.rows_seen;
+        let next = validate_snapshot(
+            &snapshot, chunk_rows, self.dimensions, self.measure, base, SearchOptions::default(),
+        )?;
+        self.validate_query_options(snapshot.len(), options, exclude_indices).map_err(snapshot_input)?;
+        let mut staged = self.best.clone();
+        visit_snapshot(snapshot, chunk_rows, base, SearchOptions::default(), |chunk, offset, _| {
+            rank_shortlist_chunk(
+                &mut staged, &self.scorers, self.k, CandidateBlock::Prepared(chunk),
+                base, offset - base, options, exclude_indices,
+            );
+        })?;
+        self.best = staged;
+        self.rows_seen = next;
+        Ok(())
+    }
+
     pub(crate) fn add_snapshot_filtered<R: Read>(
         &mut self,
         snapshot: SnapshotReader<R>,
@@ -970,6 +1080,43 @@ fn visit_snapshot<R: Read>(
         chunk_start = chunk_end;
     }
     snapshot.finish()
+}
+
+// Each scorer sees only its selected positions within this chunk. File scans
+// share decoded candidates, keep the original IDs for seeds and ties, and use
+// query-parallel bounded heaps rather than allocating a score matrix.
+fn rank_shortlist_chunk(
+    best: &mut [Vec<SimilarityMatch>],
+    scorers: &[QueryScorer<'_>],
+    k: usize,
+    block: CandidateBlock<'_>,
+    base: usize,
+    chunk_start: usize,
+    options: &[SearchOptions<'_>],
+    exclude_indices: Option<&[Option<usize>]>,
+) {
+    if k == 0 || block.rows() == 0 {
+        return;
+    }
+    let range = chunk_start..chunk_start + block.rows();
+    let single = best.len() == 1;
+    best.par_iter_mut().enumerate().for_each(|(query, previous)| {
+        let scorer = &scorers[query];
+        if !scorer.valid_query {
+            return;
+        }
+        let excluded = exclude_indices.and_then(|ids| ids[query])
+            .and_then(|id| id.checked_sub(base));
+        let mut current = select_top_k_range(range.clone(), k, single, options[query], excluded, |row| {
+            block.score(scorer, row - chunk_start, base + row)
+        });
+        if !current.is_empty() {
+            for entry in &mut current {
+                entry.index += base;
+            }
+            *previous = merge_best(previous, &current, k);
+        }
+    });
 }
 
 fn snapshot_matches(

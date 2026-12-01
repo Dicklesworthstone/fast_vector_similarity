@@ -1734,9 +1734,28 @@ selection, so ineligible high scores cannot displace eligible neighbors.
 | Option | Row numbering and behavior |
 | --- | --- |
 | `candidate_indices` | Positions within the current block, or a `CandidateSelection` created for that block's row count. `None` admits every row; `[]` admits none. Duplicate indices are removed. |
+| `candidate_indices_by_query` | One shortlist per query. Each entry accepts row IDs, a `CandidateSelection`, or `None` to search all rows. An empty entry selects no candidates. |
 | `exclude_index` | One position within the current block to omit for every query. |
 | `exclude_indices` | One **global corpus row ID** or `None` per query. IDs outside the current block are ignored, so the same self IDs can be passed on every append. |
 | `min_score` | A shared finite, inclusive lower score bound for this block. |
+
+Pass `candidate_indices_by_query` to `add_block`, `add_index`, or `add_file`
+when each query has its own candidates, for example after approximate retrieval.
+Choose one of `candidate_indices_by_query` and `candidate_indices` per append.
+For a saved file, shortlist IDs address the entire file independently of
+`chunk_rows`. All queries share the decoded chunks. A failed file validation
+discards the append and its provisional matches.
+
+```python
+search.add_file(
+    "shard.fvs", chunk_rows=1024,
+    candidate_indices_by_query=[[17, 1029], [2, 8, 1029]],
+)
+```
+
+Rust exposes `add_block_with_options`, `add_index_with_options`,
+`add_reader_with_options`, and `add_file_with_options` with one
+`SearchOptions` per query.
 
 The common options use the same block-local convention as `StreamingTopK`.
 Per-query self IDs refer to the concatenation of all supplied blocks, matching

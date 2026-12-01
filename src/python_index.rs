@@ -364,6 +364,71 @@ enum BatchQueries<'a> {
     Prepared(&'a SimilarityIndex),
 }
 
+pub(crate) enum BatchOptions<'a> {
+    Shared(SearchOptions<'a>),
+    PerQuery(&'a [SearchOptions<'a>]),
+}
+
+// Keep Python selection owners alive across the GIL-free search. Both in-memory
+// and streaming queries use the same strict shape, ID and threshold conversion.
+pub(crate) fn with_batch_options<T: Send>(
+    py: Python<'_>,
+    corpus_len: usize,
+    expected: usize,
+    candidate_indices: Option<&PyAny>,
+    candidate_indices_by_query: Option<&PyAny>,
+    exclude_index: Option<&PyAny>,
+    exclude_indices: Option<&PyAny>,
+    min_score: Option<&PyAny>,
+    apply: impl FnOnce(BatchOptions<'_>, Option<&[Option<usize>]>) -> T + Send,
+) -> PyResult<T> {
+    let exclude_index = optional_index(exclude_index, "exclude_index")?;
+    let exclusions = excluded_indices(exclude_indices)?;
+    let excluded = exclusions.as_deref();
+    let min_score = minimum_score(min_score)?;
+    if let Some(rows) = candidate_indices_by_query.filter(|rows| !rows.is_none()) {
+        if candidate_indices.is_some_and(|value| !value.is_none()) {
+            return Err(PyValueError::new_err(
+                "supply either candidate_indices or candidate_indices_by_query",
+            ));
+        }
+        SearchOptions { selection: None, exclude_index, min_score }.validate(corpus_len)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        if let Some(shape) = input_shape(rows, "candidate_indices_by_query")? {
+            if !(1..=2).contains(&shape.len()) {
+                return Err(PyValueError::new_err(
+                    "candidate_indices_by_query must contain one shortlist per query",
+                ));
+            }
+        }
+        let items: Vec<&PyAny> = rows.extract().map_err(|_| PyValueError::new_err(
+            "candidate_indices_by_query must be a sequence with one shortlist per query",
+        ))?;
+        if items.len() != expected {
+            return Err(PyValueError::new_err(format!(
+                "candidate_indices_by_query has {} entries; expected {expected}", items.len()
+            )));
+        }
+        let filters = items.into_iter()
+            .map(|item| candidate_filter(Some(item), corpus_len))
+            .collect::<PyResult<Vec<_>>>()?;
+        let options: Vec<_> = filters.iter().map(|filter| SearchOptions {
+            selection: filter.as_ref().map(CandidateFilter::selection),
+            exclude_index,
+            min_score,
+        }).collect();
+        Ok(py.allow_threads(|| apply(BatchOptions::PerQuery(&options), excluded)))
+    } else {
+        let filter = candidate_filter(candidate_indices, corpus_len)?;
+        let options = SearchOptions {
+            selection: filter.as_ref().map(CandidateFilter::selection),
+            exclude_index,
+            min_score,
+        };
+        Ok(py.allow_threads(|| apply(BatchOptions::Shared(options), excluded)))
+    }
+}
+
 fn batch_top_k(
     py: Python<'_>,
     index: &SimilarityIndex,
@@ -376,61 +441,23 @@ fn batch_top_k(
     exclude_indices: Option<&PyAny>,
     min_score: Option<&PyAny>,
 ) -> PyResult<Vec<Vec<(usize, f64)>>> {
-    let exclude_index = optional_index(exclude_index, "exclude_index")?;
-    let exclusions = excluded_indices(exclude_indices)?;
-    let excluded = exclusions.as_deref();
-    let min_score = minimum_score(min_score)?;
-    let result = if let Some(rows) = candidate_indices_by_query.filter(|rows| !rows.is_none()) {
-        if candidate_indices.is_some_and(|value| !value.is_none()) {
-            return Err(PyValueError::new_err(
-                "supply either candidate_indices or candidate_indices_by_query",
-            ));
-        }
-        SearchOptions { selection: None, exclude_index, min_score }.validate(index.len())
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        if let Some(shape) = input_shape(rows, "candidate_indices_by_query")? {
-            if !(1..=2).contains(&shape.len()) {
-                return Err(PyValueError::new_err(
-                    "candidate_indices_by_query must contain one shortlist per query",
-                ));
-            }
-        }
-        let items: Vec<&PyAny> = rows.extract().map_err(|_| PyValueError::new_err(
-            "candidate_indices_by_query must be a sequence with one shortlist per query",
-        ))?;
-        let expected = match queries {
-            BatchQueries::Raw(values) => values.nrows(),
-            BatchQueries::Prepared(values) => values.len(),
-        };
-        if items.len() != expected {
-            return Err(PyValueError::new_err(format!(
-                "candidate_indices_by_query has {} entries; expected {expected}", items.len()
-            )));
-        }
-        let filters = items.into_iter()
-            .map(|item| candidate_filter(Some(item), index.len()))
-            .collect::<PyResult<Vec<_>>>()?;
-        let options: Vec<_> = filters.iter().map(|filter| SearchOptions {
-            selection: filter.as_ref().map(CandidateFilter::selection),
-            exclude_index,
-            min_score,
-        }).collect();
-        py.allow_threads(|| match queries {
-            BatchQueries::Raw(raw) => index.top_k_many_with_options(raw, k, seed, &options, excluded),
-            BatchQueries::Prepared(prepared) => index.top_k_index_with_options(prepared, k, seed, &options, excluded),
-        })
-    } else {
-        let filter = candidate_filter(candidate_indices, index.len())?;
-        let options = SearchOptions {
-            selection: filter.as_ref().map(CandidateFilter::selection),
-            exclude_index,
-            min_score,
-        };
-        py.allow_threads(|| match queries {
-            BatchQueries::Raw(raw) => index.top_k_many_filtered(raw, k, seed, options, excluded),
-            BatchQueries::Prepared(prepared) => index.top_k_index_filtered(prepared, k, seed, options, excluded),
-        })
+    let count = match queries {
+        BatchQueries::Raw(raw) => raw.nrows(),
+        BatchQueries::Prepared(prepared) => prepared.len(),
     };
+    let result = with_batch_options(
+        py, index.len(), count, candidate_indices, candidate_indices_by_query,
+        exclude_index, exclude_indices, min_score, |filters, excluded| match (queries, filters) {
+            (BatchQueries::Raw(raw), BatchOptions::Shared(options)) =>
+                index.top_k_many_filtered(raw, k, seed, options, excluded),
+            (BatchQueries::Prepared(prepared), BatchOptions::Shared(options)) =>
+                index.top_k_index_filtered(prepared, k, seed, options, excluded),
+            (BatchQueries::Raw(raw), BatchOptions::PerQuery(options)) =>
+                index.top_k_many_with_options(raw, k, seed, options, excluded),
+            (BatchQueries::Prepared(prepared), BatchOptions::PerQuery(options)) =>
+                index.top_k_index_with_options(prepared, k, seed, options, excluded),
+        },
+    )?;
     result.map(|rows| rows.into_iter().map(matches).collect())
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }

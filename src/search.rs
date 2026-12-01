@@ -656,7 +656,29 @@ pub(crate) fn select_top_k_filtered(
     query_exclusion: Option<usize>,
     score: impl Fn(usize) -> f64 + Sync,
 ) -> Vec<SimilarityMatch> {
-    let count = options.candidate_count(rows);
+    select_top_k_range(0..rows, k, parallel, options, query_exclusion, score)
+}
+
+// Use snapshot-local IDs even when only one prepared chunk is in memory.
+// Borrow the sorted sub-slice directly instead of copying/re-sorting it per query.
+pub(crate) fn select_top_k_range(
+    range: std::ops::Range<usize>,
+    k: usize,
+    parallel: bool,
+    options: SearchOptions<'_>,
+    query_exclusion: Option<usize>,
+    score: impl Fn(usize) -> f64 + Sync,
+) -> Vec<SimilarityMatch> {
+    let selected = options.selection.map(|selection| {
+        let ids = selection.indices();
+        if range.start == 0 && range.end == selection.corpus_len() {
+            return ids;
+        }
+        let start = ids.partition_point(|&id| id < range.start);
+        let end = ids.partition_point(|&id| id < range.end);
+        &ids[start..end]
+    });
+    let count = selected.map_or(range.len(), <[usize]>::len);
     let k = k.min(count);
     if k == 0 {
         return Vec::new();
@@ -675,9 +697,7 @@ pub(crate) fn select_top_k_filtered(
         let end = start + chunk + usize::from(worker < remainder);
         let mut heap = BinaryHeap::with_capacity(k.min(end - start));
         for position in start..end {
-            let index = options
-                .selection
-                .map_or(position, |selection| selection.indices[position]);
+            let index = selected.map_or_else(|| range.start + position, |ids| ids[position]);
             if options.exclude_index == Some(index) || query_exclusion == Some(index) {
                 continue;
             }
