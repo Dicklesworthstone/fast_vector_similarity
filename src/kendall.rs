@@ -57,21 +57,28 @@ impl PreparedKendall {
         let discordant = crate::count_inversions(&mut sorted_y);
         let ties_y = crate::count_tied_pairs(&sorted_y, |a, b| a == b);
         let untied_y = crate::pair_count(self.order.len()) - ties_y;
-        if untied_y == 0 {
-            return f64::NAN;
-        }
         let comparable = self.untied_pairs - (ties_y - ties_xy);
-        let concordant = comparable - discordant;
-        // Preserve the scalar arithmetic order exactly, including integer
-        // subtraction before float conversion and the two separate divisions.
-        let numerator = if concordant >= discordant {
-            (concordant - discordant) as f64
-        } else {
-            -((discordant - concordant) as f64)
-        };
-        (numerator / (self.untied_pairs as f64).sqrt() / (untied_y as f64).sqrt())
-            .clamp(-1.0, 1.0)
+        tau_from_counts(comparable - discordant, discordant, self.untied_pairs, untied_y)
     }
+}
+
+/// Signed integer subtraction before conversion preserves small differences
+/// between large pair counts and the arithmetic order used by all entry points.
+pub(crate) fn tau_from_counts(
+    concordant: u128,
+    discordant: u128,
+    untied_x: u128,
+    untied_y: u128,
+) -> f64 {
+    if untied_x == 0 || untied_y == 0 {
+        return f64::NAN;
+    }
+    let numerator = if concordant >= discordant {
+        (concordant - discordant) as f64
+    } else {
+        -((discordant - concordant) as f64)
+    };
+    (numerator / (untied_x as f64).sqrt() / (untied_y as f64).sqrt()).clamp(-1.0, 1.0)
 }
 
 #[cfg(test)]

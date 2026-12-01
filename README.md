@@ -39,7 +39,9 @@ Several enhancements have been introduced for optimal efficiency:
 - **Vectorized Operations**: Many functions leverage vectorized operations using the `ndarray` crate to maximize performance in Rust.
 
 All-measure scalar and bootstrap requests share compatible preparation:
-Spearman and Hoeffding reuse one pair of average-rank arrays, while NMI and JSD
+Spearman and Hoeffding reuse one pair of average-rank arrays. The same
+dominance-count sweep computes Hoeffding's joint ranks and Kendall's exact
+concordant, discordant, and tied pair counts. NMI and JSD
 reuse discretized labels and marginal statistics. Single-measure requests keep
 their scalar paths. The shared work preserves metric-specific random streams,
 logical observation order, undefined-value conventions, and bootstrap summaries

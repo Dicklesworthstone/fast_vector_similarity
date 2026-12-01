@@ -225,18 +225,8 @@ pub fn kendall_tau(x: &[f64], y: &[f64]) -> f64 {
     let total_pairs = pair_count(x.len());
     let untied_x = total_pairs - ties_x;
     let untied_y = total_pairs - ties_y;
-    if untied_x == 0 || untied_y == 0 {
-        return f64::NAN;
-    }
     let comparable = untied_x - (ties_y - ties_xy);
-    let concordant = comparable - discordant;
-    // Subtract integer counts before conversion to retain small differences.
-    let numerator = if concordant >= discordant {
-        (concordant - discordant) as f64
-    } else {
-        -((discordant - concordant) as f64)
-    };
-    (numerator / (untied_x as f64).sqrt() / (untied_y as f64).sqrt()).clamp(-1.0, 1.0)
+    kendall::tau_from_counts(comparable - discordant, discordant, untied_x, untied_y)
 }
 
 /// Returns NaN for empty inputs or any NaN or infinite observation.

@@ -173,7 +173,7 @@ fn selected_measures(selection: Option<&str>) -> Vec<SimilarityMeasure> {
     }
 }
 
-/// A pair of compatible measures shares preparation within one task. Keeping
+/// Compatible measures share preparation within one task. Keeping
 /// each group together avoids retaining caches across unrelated metrics and
 /// avoids locks between parallel metric tasks. Single-measure requests continue
 /// to use the scalar kernels without allocating unused prepared data.
@@ -183,20 +183,25 @@ enum ScoreTask {
         slot: usize,
         measure: SimilarityMeasure,
     },
-    Ranked { spearman: usize, hoeffding: usize },
+    Ranked { spearman: usize, hoeffding: usize, kendall: usize },
     Histogram { nmi: usize, jsd: usize },
     FullDistance { exact: usize, sampled: usize },
 }
 
-struct TaskScores {
-    first: (usize, f64),
-    second: Option<(usize, f64)>,
+enum TaskScores {
+    One((usize, f64)),
+    Two([(usize, f64); 2]),
+    Three([(usize, f64); 3]),
 }
 
 impl TaskScores {
     fn write(self, scores: &mut [f64]) {
-        scores[self.first.0] = self.first.1;
-        if let Some((slot, score)) = self.second {
+        let entries: &[(usize, f64)] = match &self {
+            Self::One(entry) => std::slice::from_ref(entry),
+            Self::Two(entries) => entries,
+            Self::Three(entries) => entries,
+        };
+        for &(slot, score) in entries {
             scores[slot] = score;
         }
     }
@@ -208,30 +213,21 @@ impl ScoreTask {
     /// array order; random metrics still use their existing named streams.
     fn evaluate(&self, x: &Array1<f64>, y: &Array1<f64>, seed: u64) -> TaskScores {
         match *self {
-            Self::Single { slot, measure } => TaskScores {
-                first: (slot, score_similarity(x, y, measure, Some(seed))),
-                second: None,
-            },
-            Self::Ranked { spearman, hoeffding } => {
+            Self::Single { slot, measure } => {
+                TaskScores::One((slot, score_similarity(x, y, measure, Some(seed))))
+            }
+            Self::Ranked { spearman, hoeffding, kendall } => {
                 let r = Array1::from(average_rank_from_iter(x.iter().copied()));
                 let s = Array1::from(average_rank_from_iter(y.iter().copied()));
-                TaskScores {
-                    first: (
-                        spearman,
-                        spearman::correlation_from_average_ranks(
-                            r.as_slice().unwrap(),
-                            s.as_slice().unwrap(),
-                        ),
-                    ),
-                    second: Some((hoeffding, hoeffding::score_from_ranks(&r, &s))),
-                }
+                let rho = spearman::correlation_from_average_ranks(
+                    r.as_slice().unwrap(), s.as_slice().unwrap(),
+                );
+                let (d, tau) = hoeffding::hoeffding_and_kendall(&r, &s);
+                TaskScores::Three([(spearman, rho), (hoeffding, d), (kendall, tau)])
             }
             Self::FullDistance { exact, sampled } => {
                 let score = distance_correlation(x, y);
-                TaskScores {
-                    first: (exact, score),
-                    second: Some((sampled, score)),
-                }
+                TaskScores::Two([(exact, score), (sampled, score)])
             }
             Self::Histogram { nmi, jsd } => {
                 let (nmi_score, jsd_score) = match (
@@ -243,10 +239,7 @@ impl ScoreTask {
                     }
                     _ => (f64::NAN, f64::NAN),
                 };
-                TaskScores {
-                    first: (nmi, nmi_score),
-                    second: Some((jsd, jsd_score)),
-                }
+                TaskScores::Two([(nmi, nmi_score), (jsd, jsd_score)])
             }
         }
     }
@@ -255,7 +248,9 @@ impl ScoreTask {
 fn score_tasks(measures: &[SimilarityMeasure], observations: usize) -> Vec<ScoreTask> {
     use SimilarityMeasure::*;
     let position = |measure| measures.iter().position(|&selected| selected == measure);
-    let ranks = position(SpearmanRho).zip(position(HoeffdingD));
+    let ranks = position(SpearmanRho)
+        .zip(position(HoeffdingD))
+        .zip(position(KendallTau));
     let histograms =
         position(NormalizedMutualInformation).zip(position(JensenShannonDependencyMeasure));
     let distances = position(DistanceCorrelation)
@@ -265,10 +260,10 @@ fn score_tasks(measures: &[SimilarityMeasure], observations: usize) -> Vec<Score
         .iter()
         .enumerate()
         .filter_map(|(slot, &measure)| match (measure, ranks, histograms, distances) {
-            (SpearmanRho, Some((spearman, hoeffding)), _, _) => {
-                Some(ScoreTask::Ranked { spearman, hoeffding })
+            (SpearmanRho, Some(((spearman, hoeffding), kendall)), _, _) => {
+                Some(ScoreTask::Ranked { spearman, hoeffding, kendall })
             }
-            (HoeffdingD, Some(_), _, _) => None,
+            (HoeffdingD | KendallTau, Some(_), _, _) => None,
             (JensenShannonDependencyMeasure, _, Some((nmi, jsd)), _) => {
                 Some(ScoreTask::Histogram { nmi, jsd })
             }

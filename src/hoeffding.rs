@@ -119,9 +119,7 @@ pub(crate) fn valid_average_ranks(ranks: ArrayView1<'_, f64>) -> Result<bool, Tr
     }))
 }
 
-/// Evaluate Hoeffding's D from validated average ranks. Keeping this separate
-/// from ranking lets multi-measure statistics share the same ranks with
-/// Spearman correlation. The arithmetic order matches the scalar API.
+/// Evaluate Hoeffding's D from validated average ranks in observation order.
 pub(crate) fn score_from_ranks(r: &Array1<f64>, s: &Array1<f64>) -> f64 {
     score_from_rank_views(r.view(), s.view())
 }
@@ -133,11 +131,46 @@ fn score_from_rank_views(r: ArrayView1<'_, f64>, s: ArrayView1<'_, f64>) -> f64 
     if r.len() < 5 {
         return f64::NAN;
     }
+    let q = joint_rank_views(r, s, |_, _, _, _| {});
+    hoeffding_from_joint_ranks(r, s, &q)
+}
+
+/// Compute both rank statistics with one dominance sweep. For a group of
+/// identical (x, y) pairs the tree already counts all earlier, lower-x
+/// observations whose y is lower, equal or higher. Those are respectively
+/// concordant, tied in y, and discordant for Kendall's tau-b.
+pub(crate) fn hoeffding_and_kendall(r: &Array1<f64>, s: &Array1<f64>) -> (f64, f64) {
+    let total = crate::pair_count(r.len());
+    let mut concordant = 0u128;
+    let mut discordant = 0u128;
+    let mut untied_x = 0u128;
+    let mut ties_y = 0u128;
+    let q = joint_rank_views(r.view(), s.view(), |lower_x, lower, equal, count| {
+        let multiplicity = count as u128;
+        untied_x += lower_x as u128 * multiplicity;
+        // Include ties with lower-x observations and ties within this joint group.
+        ties_y += equal as u128 * multiplicity + crate::pair_count(count);
+        concordant += lower as u128 * multiplicity;
+        discordant += (lower_x - lower - equal) as u128 * multiplicity;
+    });
+    let kendall = crate::kendall::tau_from_counts(concordant, discordant, untied_x, total - ties_y);
+    let hoeffding = if r.len() < 5 {
+        f64::NAN
+    } else {
+        hoeffding_from_joint_ranks(r.view(), s.view(), &q)
+    };
+    (hoeffding, kendall)
+}
+
+fn hoeffding_from_joint_ranks(
+    r: ArrayView1<'_, f64>,
+    s: ArrayView1<'_, f64>,
+    q: &Array1<f64>,
+) -> f64 {
     let n = r.len() as f64;
     let r_minus = &r - 1.0;
     let s_minus = &s - 1.0;
-    let q = joint_rank_views(r, s);
-    let q_minus = &q - 1.0;
+    let q_minus = q - 1.0;
     let d1 = q_minus.mapv(|v| v * (v - 1.0)).sum();
     let r_component = r_minus.mapv(|v| v * (v - 1.0));
     let s_component = s_minus.mapv(|v| v * (v - 1.0));
@@ -197,10 +230,17 @@ impl Fenwick {
 /// its strict order and tie groups, without an additional compression sort.
 #[cfg(test)]
 fn joint_ranks(r: &Array1<f64>, s: &Array1<f64>) -> Array1<f64> {
-    joint_rank_views(r.view(), s.view())
+    joint_rank_views(r.view(), s.view(), |_, _, _, _| {})
 }
 
-fn joint_rank_views(r: ArrayView1<'_, f64>, s: ArrayView1<'_, f64>) -> Array1<f64> {
+// Visit each group with its lower-x count, strictly lower-in-both count,
+// lower-x/equal-y count, and group size. The Hoeffding-only path supplies a
+// no-op visitor, so it pays no cost for Kendall's pair counting.
+fn joint_rank_views(
+    r: ArrayView1<'_, f64>,
+    s: ArrayView1<'_, f64>,
+    mut visit_group: impl FnMut(usize, usize, usize, usize),
+) -> Array1<f64> {
     assert_eq!(r.len(), s.len());
     let n = r.len();
     let mut order: Vec<usize> = (0..n).collect();
@@ -232,6 +272,7 @@ fn joint_rank_views(r: ArrayView1<'_, f64>, s: ArrayView1<'_, f64>) -> Array1<f6
             debug_assert!(y_rank.is_finite() && y_index > 0 && y_index <= n);
             let less_both = previous_x.prefix(y_index - 1);
             let lower_x_equal_y = previous_x.prefix(y_index) - less_both;
+            visit_group(group_start, less_both, lower_x_equal_y, joint_end - joint_start);
             let equal_x_lower_y = joint_start - group_start;
             let equal_both_except_self = joint_end - joint_start - 1;
 
@@ -322,6 +363,10 @@ mod tests {
                 for y_bits in 0..(1_usize << n) {
                     let y: Vec<f64> = (0..n).map(|i| ((y_bits >> i) & 1) as f64).collect();
                     let s = quadratic_average_ranks(&y);
+                    // Compare the dominance-derived tau with the independent
+                    // inversion-counting kernel, including constant marginals.
+                    let (_, tau) = super::hoeffding_and_kendall(&r, &s);
+                    assert_eq!(tau.to_bits(), crate::kendall_tau(&x, &y).to_bits());
                     assert_eq!(
                         joint_ranks(&r, &s),
                         quadratic_joint_ranks(&r, &s),
