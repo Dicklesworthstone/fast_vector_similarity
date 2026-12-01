@@ -7,7 +7,7 @@ use crate::{
     pairwise_similarity_chunks as chunked_similarities,
     pairwise_similarity_condensed as condensed_similarities, PairwiseChunks, PairwiseChunksError,
 };
-use crate::{python_index, python_stats, SimilarityMeasure};
+use crate::{python_index, python_stats, SimilarityIndex, SimilarityMeasure};
 use ndarray::Array2;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -179,7 +179,7 @@ impl PyPairwiseChunks {
 
 // A typed default preserves the public chunk_size=65536 signature while
 // rejecting booleans, floats, complex numbers, and invalid NumPy scalars.
-pub(crate) struct ChunkSize(usize);
+pub(crate) struct ChunkSize(pub(crate) usize);
 
 impl<'py> FromPyObject<'py> for ChunkSize {
     fn extract(value: &'py PyAny) -> PyResult<Self> {
@@ -230,7 +230,7 @@ fn chunks(
 /// for an explicit seed, independently of chunk size and worker count. The
 /// root seed is chosen once when omitted. Diagonal entries are omitted and
 /// undefined scores remain NaN. The input is copied and validated immediately,
-/// then prepared once. Memory holds the original and prepared corpus plus one
+/// then prepared once. Memory holds one prepared corpus representation plus one
 /// chunk and metric scratch space, without a complete quadratic output.
 #[pyfunction]
 #[pyo3(signature = (candidates, similarity_measure = "cosine_similarity", *, seed = None, chunk_size = ChunkSize(65_536)))]
@@ -295,6 +295,70 @@ pub(crate) fn pairwise_top_k(
     let min_score = python_index::minimum_score(min_score)?;
     let candidates = python_index::matrix(py, candidates, "candidates", None)?;
     py.allow_threads(|| crate::pairwise_top_k(&candidates, k, measure, seed, min_score))
+        .map(|rows| rows.into_iter().map(python_index::matches).collect())
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+// Both frozen Python index classes use these adapters. Their immutable Rust
+// storage is borrowed during matrix/graph work and shared by owned iterators.
+pub(crate) fn prepared_matrix(
+    py: Python<'_>,
+    index: &SimilarityIndex,
+    seed: Option<&PyAny>,
+    distances: bool,
+) -> PyResult<PyObject> {
+    let seed = python_stats::seed(seed)?;
+    let values = py.allow_threads(|| {
+        if distances { index.pairwise_distances(seed) } else { index.pairwise_similarity(seed) }
+    });
+    into_python(py, values)
+}
+
+pub(crate) fn prepared_condensed(
+    py: Python<'_>,
+    index: &SimilarityIndex,
+    seed: Option<&PyAny>,
+    distances: bool,
+) -> PyResult<Vec<f64>> {
+    let seed = python_stats::seed(seed)?;
+    Ok(py.allow_threads(|| {
+        if distances {
+            index.pairwise_distances_condensed(seed)
+        } else {
+            index.pairwise_similarity_condensed(seed)
+        }
+    }))
+}
+
+pub(crate) fn prepared_chunks(
+    py: Python<'_>,
+    index: &SimilarityIndex,
+    seed: Option<&PyAny>,
+    chunk_size: ChunkSize,
+    distances: bool,
+) -> PyResult<PyPairwiseChunks> {
+    let seed = python_stats::seed(seed)?;
+    let inner = py.allow_threads(|| {
+        if distances {
+            index.pairwise_distances_chunks(seed, chunk_size.0)
+        } else {
+            index.pairwise_similarity_chunks(seed, chunk_size.0)
+        }
+    }).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(PyPairwiseChunks { inner })
+}
+
+pub(crate) fn prepared_top_k(
+    py: Python<'_>,
+    index: &SimilarityIndex,
+    k: &PyAny,
+    seed: Option<&PyAny>,
+    min_score: Option<&PyAny>,
+) -> PyResult<Vec<Vec<(usize, f64)>>> {
+    let k = python_index::nonnegative_size(k, "k")?;
+    let seed = python_stats::seed(seed)?;
+    let min_score = python_index::minimum_score(min_score)?;
+    py.allow_threads(|| index.pairwise_top_k(k, seed, min_score))
         .map(|rows| rows.into_iter().map(python_index::matches).collect())
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }

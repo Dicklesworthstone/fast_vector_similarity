@@ -27,8 +27,8 @@ const PAIRWISE_STREAM: u64 = 0x7061_6972_7769_7365;
 /// [`SimilarityIndex::scores_many`]; the existing batch/search APIs are unchanged.
 /// Logical row and coordinate order is preserved for every ndarray layout.
 ///
-/// Cosine, Spearman, NMI, and JSD reuse prepared corpus representations. Only
-/// the upper triangle is scored. Storage is O(rows^2) for the output plus
+/// Cached query and candidate representations are reused where available.
+/// Only the upper triangle is scored. Storage is O(rows^2) for the output plus
 /// O(rows * dimensions) for preparation and per-worker metric working storage.
 /// No second quadratic matrix is allocated. The input is never modified.
 pub fn pairwise_similarity(
@@ -156,9 +156,11 @@ impl Error for PairwiseRangeError {}
 /// of chunk size and worker count. An omitted seed is drawn once when the
 /// iterator is created, never separately for successive chunks.
 ///
-/// Construction owns the original coordinates and prepares a separate corpus
-/// once. Iteration allocates only the next result chunk; the iterator never
-/// retains previously returned chunks or allocates the complete pair output.
+/// Construction owns one prepared corpus. Iterators created from an index
+/// share its immutable storage; no original raw corpus is retained alongside
+/// cached coordinates, ranks, or histograms. Iteration allocates only the next
+/// result chunk; the iterator never retains previously returned chunks or
+/// allocates the complete pair output.
 /// Storage is O(rows * dimensions + chunk_size), plus per-worker metric
 /// working storage. Collecting the iterator or retaining all chunks naturally
 /// requires quadratic output storage again. Each unordered pair is evaluated
@@ -166,9 +168,9 @@ impl Error for PairwiseRangeError {}
 /// the remaining pairs. No work is performed after exhaustion.
 ///
 /// Create this iterator with [`pairwise_similarity_chunks`] or
-/// [`pairwise_distances_chunks`].
+/// [`pairwise_distances_chunks`], or use the corresponding methods on an
+/// existing [`SimilarityIndex`] to share its prepared storage.
 pub struct PairwiseChunks {
-    candidates: Array2<f64>,
     index: SimilarityIndex,
     seed: u64,
     distances: bool,
@@ -185,6 +187,22 @@ impl PairwiseChunks {
         chunk_size: usize,
         distances: bool,
     ) -> Result<Self, PairwiseChunksError> {
+        let total = Self::validate_shape(candidates.nrows(), chunk_size)?;
+        let index = SimilarityIndex::new(candidates, measure);
+        Ok(Self::with_index(index, seed, chunk_size, total, distances))
+    }
+
+    fn from_index(
+        index: &SimilarityIndex,
+        seed: Option<u64>,
+        chunk_size: usize,
+        distances: bool,
+    ) -> Result<Self, PairwiseChunksError> {
+        let total = Self::validate_shape(index.len(), chunk_size)?;
+        Ok(Self::with_index(index.clone(), seed, chunk_size, total, distances))
+    }
+
+    fn validate_shape(rows: usize, chunk_size: usize) -> Result<usize, PairwiseChunksError> {
         if chunk_size == 0 {
             return Err(PairwiseChunksError::ZeroChunkSize);
         }
@@ -193,17 +211,24 @@ impl PairwiseChunks {
         }
         // Unlike a complete output buffer, the total needs to fit only in an
         // offset. It may exceed the addressable length of any single f64 Vec.
-        let total = pair_count(candidates.nrows()).ok_or(PairwiseChunksError::PairCountOverflow)?;
-        let index = SimilarityIndex::new(candidates.to_owned(), measure);
-        Ok(Self {
-            candidates,
+        pair_count(rows).ok_or(PairwiseChunksError::PairCountOverflow)
+    }
+
+    fn with_index(
+        index: SimilarityIndex,
+        seed: Option<u64>,
+        chunk_size: usize,
+        total: usize,
+        distances: bool,
+    ) -> Self {
+        Self {
             index,
             seed: seed.unwrap_or_else(rand::random),
             distances,
             chunk_size,
             total,
             offset: 0,
-        })
+        }
     }
 
     /// Number of distinct unordered pairs in the complete result.
@@ -243,7 +268,7 @@ impl PairwiseChunks {
     fn score_range(&self, start: usize, count: usize) -> Vec<f64> {
         let mut values = vec![0.0; count];
         score_condensed_range(
-            &self.candidates, &self.index, self.seed, self.distances, self.total, start, &mut values,
+            &self.index, self.seed, self.distances, self.total, start, &mut values,
         );
         values
     }
@@ -316,6 +341,73 @@ pub fn pairwise_distances_chunks(
     PairwiseChunks::new(candidates, measure, seed, chunk_size, true)
 }
 
+impl SimilarityIndex {
+    /// Compute symmetric pairwise scores directly from this prepared corpus.
+    ///
+    /// Cached query and candidate representations are reused, including after
+    /// loading a snapshot. No original raw corpus or extra prepared copy is
+    /// needed. Scores, self-statistics, and seeded unordered-pair streams match
+    /// [`crate::pairwise_similarity`] on the original rows. Output is quadratic.
+    pub fn pairwise_similarity(&self, seed: Option<u64>) -> Array2<f64> {
+        pairwise_index_matrix(self, seed, false)
+    }
+
+    /// Compute symmetric score-complement distances from prepared rows.
+    /// Diagonals are +0.0; off-diagonal undefined values remain NaN. All metric
+    /// limitations and pair streams match [`crate::pairwise_distances`].
+    pub fn pairwise_distances(&self, seed: Option<u64>) -> Array2<f64> {
+        pairwise_index_matrix(self, seed, true)
+    }
+
+    /// Return distinct-pair similarities in condensed upper-triangle order.
+    /// Reuses saved preparation and omits a square intermediate and diagonals.
+    pub fn pairwise_similarity_condensed(&self, seed: Option<u64>) -> Vec<f64> {
+        pairwise_index_condensed(self, seed, false)
+    }
+
+    /// Return condensed score-complement distances from prepared rows.
+    /// Values follow [`crate::pairwise_distances_condensed`] exactly.
+    pub fn pairwise_distances_condensed(&self, seed: Option<u64>) -> Vec<f64> {
+        pairwise_index_condensed(self, seed, true)
+    }
+
+    /// Traverse condensed similarities while sharing this immutable corpus.
+    /// The iterator remains usable after this index is dropped. Cloning its
+    /// index handle copies no coordinates or histograms. Output and metric
+    /// scratch remain bounded as documented by [`PairwiseChunks`].
+    pub fn pairwise_similarity_chunks(
+        &self,
+        seed: Option<u64>,
+        chunk_size: usize,
+    ) -> Result<PairwiseChunks, PairwiseChunksError> {
+        PairwiseChunks::from_index(self, seed, chunk_size, false)
+    }
+
+    /// Traverse condensed distances while sharing this immutable corpus.
+    /// Seeking, range reads, validation, and lifetime follow the similarity
+    /// iterator; no raw vectors or second prepared corpus are reconstructed.
+    pub fn pairwise_distances_chunks(
+        &self,
+        seed: Option<u64>,
+        chunk_size: usize,
+    ) -> Result<PairwiseChunks, PairwiseChunksError> {
+        PairwiseChunks::from_index(self, seed, chunk_size, true)
+    }
+
+    /// Build an exact neighbor graph from prepared rows without a dense matrix.
+    /// Each unordered pair is scored once and considered at both endpoints.
+    /// Self rows are excluded and finite min_score is inclusive. Tie-breaking,
+    /// undefined rows, seeding, and validation match [`crate::pairwise_top_k`].
+    pub fn pairwise_top_k(
+        &self,
+        k: usize,
+        seed: Option<u64>,
+        min_score: Option<f64>,
+    ) -> Result<Vec<Vec<SimilarityMatch>>, SearchError> {
+        pairwise_index_top_k(self, k, seed, min_score)
+    }
+}
+
 /// Build a directed k-nearest-neighbor graph from symmetric pairwise scores.
 /// Each row lists up to `k` other rows, best score first, with lower row IDs
 /// winning exact ties. Only finite scores at or above the optional inclusive
@@ -344,11 +436,26 @@ pub fn pairwise_top_k(
     }
 
     let index = SimilarityIndex::new(candidates.to_owned(), measure);
+    pairwise_index_top_k(&index, k, seed, min_score)
+}
+
+fn pairwise_index_top_k(
+    index: &SimilarityIndex,
+    k: usize,
+    seed: Option<u64>,
+    min_score: Option<f64>,
+) -> Result<Vec<Vec<SimilarityMatch>>, SearchError> {
+    let rows = index.len();
+    SearchOptions { min_score, ..Default::default() }.validate(rows)?;
+    let k = k.min(rows.saturating_sub(1));
+    if k == 0 || index.dimensions() == 0 {
+        return Ok(vec![Vec::new(); rows]);
+    }
     let seed = seed.unwrap_or_else(rand::random);
     let mut neighbors = vec![BinaryHeap::new(); rows];
     let workers = rayon::current_num_threads();
     for i in 0..rows - 1 {
-        let scorer = pair_scorer(candidates, i, measure, seed);
+        let scorer = pair_scorer(index, i, seed);
         if !scorer.valid_query {
             continue;
         }
@@ -390,13 +497,12 @@ pub fn pairwise_top_k(
 }
 
 fn pair_scorer(
-    candidates: &Array2<f64>,
+    index: &SimilarityIndex,
     i: usize,
-    measure: SimilarityMeasure,
     seed: u64,
-) -> QueryScorer<'static> {
+) -> QueryScorer<'_> {
     let row_seed = crate::stats::derive_seed(seed, PAIRWISE_STREAM, i as u64);
-    QueryScorer::from_owned(candidates.row(i).to_owned(), measure, Some(row_seed))
+    index.query_scorer(i, Some(row_seed))
 }
 
 // Divide an even factor first, so an otherwise representable pair count does
@@ -421,25 +527,39 @@ fn pairwise_condensed(
     seed: Option<u64>,
     distances: bool,
 ) -> Vec<f64> {
-    let rows = candidates.nrows();
-    let total = pair_count(rows)
-        .filter(|&count| count <= isize::MAX as usize / std::mem::size_of::<f64>())
-        .expect("condensed pairwise output size overflows");
-    let mut output = vec![0.0; total];
-    if total == 0 {
+    let mut output = condensed_output(candidates.nrows());
+    if output.is_empty() {
         return output;
     }
     let index = SimilarityIndex::new(candidates.to_owned(), measure);
     let seed = seed.unwrap_or_else(rand::random);
-    score_condensed_range(candidates, &index, seed, distances, total, 0, &mut output);
+    let total = output.len();
+    score_condensed_range(&index, seed, distances, total, 0, &mut output);
     output
+}
+
+fn pairwise_index_condensed(index: &SimilarityIndex, seed: Option<u64>, distances: bool) -> Vec<f64> {
+    let mut output = condensed_output(index.len());
+    if output.is_empty() {
+        return output;
+    }
+    let seed = seed.unwrap_or_else(rand::random);
+    let total = output.len();
+    score_condensed_range(index, seed, distances, total, 0, &mut output);
+    output
+}
+
+fn condensed_output(rows: usize) -> Vec<f64> {
+    let total = pair_count(rows)
+        .filter(|&count| count <= isize::MAX as usize / std::mem::size_of::<f64>())
+        .expect("condensed pairwise output size overflows");
+    vec![0.0; total]
 }
 
 // One evaluator supplies both complete condensed results and bounded chunks.
 // All offsets refer to the complete triangle, so task/chunk boundaries never
 // affect candidate identity, query seeds, or arithmetic order within a score.
 fn score_condensed_range(
-    candidates: &Array2<f64>,
     index: &SimilarityIndex,
     seed: u64,
     distances: bool,
@@ -451,8 +571,7 @@ fn score_condensed_range(
         return;
     }
     debug_assert!(start <= total && output.len() <= total - start);
-    let rows = candidates.nrows();
-    let measure = index.measure();
+    let rows = index.len();
     let workers = rayon::current_num_threads().min(output.len());
     let chunk_pairs = output.len() / workers + usize::from(output.len() % workers != 0);
     output
@@ -477,7 +596,7 @@ fn score_condensed_range(
             let mut j = i + 1 + (start - row_start(i, rows, total));
             let mut written = 0;
             while written < values.len() {
-                let scorer = pair_scorer(candidates, i, measure, seed);
+                let scorer = pair_scorer(index, i, seed);
                 let count = (rows - j).min(values.len() - written);
                 for (offset, value) in values[written..written + count].iter_mut().enumerate() {
                     *value = pair_value(index.score(&scorer, j + offset), distances);
@@ -509,6 +628,27 @@ fn pairwise_matrix(
         return output;
     }
     let index = SimilarityIndex::new(candidates.to_owned(), measure);
+    fill_pairwise_matrix(&index, seed, distances, &mut output);
+    output
+}
+
+fn pairwise_index_matrix(index: &SimilarityIndex, seed: Option<u64>, distances: bool) -> Array2<f64> {
+    let rows = index.len();
+    let mut output = Array2::zeros((rows, rows));
+    if rows == 0 || (rows == 1 && distances) {
+        return output;
+    }
+    fill_pairwise_matrix(index, seed, distances, &mut output);
+    output
+}
+
+fn fill_pairwise_matrix(
+    index: &SimilarityIndex,
+    seed: Option<u64>,
+    distances: bool,
+    output: &mut Array2<f64>,
+) {
+    let rows = index.len();
     let seed = seed.unwrap_or_else(rand::random);
     let values = output
         .as_slice_mut()
@@ -527,7 +667,7 @@ fn pairwise_matrix(
                 if first == rows {
                     continue;
                 }
-                let scorer = pair_scorer(candidates, i, measure, seed);
+                let scorer = pair_scorer(index, i, seed);
                 for (j, value) in row.iter_mut().enumerate().skip(first) {
                     *value = pair_value(index.score(&scorer, j), distances);
                 }
@@ -541,7 +681,6 @@ fn pairwise_matrix(
             row_and_later[j] = earlier[j * rows + i];
         }
     }
-    output
 }
 
 #[cfg(test)]
@@ -558,7 +697,7 @@ mod chunk_range_tests {
         let index =
             crate::SimilarityIndex::new(candidates.clone(), crate::SimilarityMeasure::KendallTau);
         let mut values = [0.0; 3];
-        super::score_condensed_range(&candidates, &index, 1, false, total, total - 3, &mut values);
+        super::score_condensed_range(&index, 1, false, total, total - 3, &mut values);
         assert!(values.into_iter().all(f64::is_nan));
     }
 }

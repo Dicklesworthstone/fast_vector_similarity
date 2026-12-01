@@ -473,8 +473,9 @@ interpretation described above. The iterator exposes read-only `total_pairs`,
 `offset` (the next condensed position), and `chunk_size` properties.
 
 Input is validated and copied when the iterator is created, so later caller
-mutations do not change its results. The original coordinates and a prepared
-corpus are retained in Rust; preparation runs once, and both preparation and
+mutations do not change its results. Rust retains one prepared corpus
+representation; the input copy is moved into preparation without keeping a
+second raw-coordinate matrix. Preparation runs once, and both preparation and
 each `next()` release the GIL. The corpus must still fit in memory. Resident
 storage is O(rows × dimensions + chunk_size), plus metric working storage.
 Previously returned chunks are not retained by the iterator. Stopping early
@@ -542,6 +543,61 @@ matrix. All supported measures use the same pair scores as
 `pairwise_similarity` with the same explicit seed, including randomized
 measures. Rust exposes `pairwise_top_k(&corpus, k, measure, seed, min_score)`
 and returns `Result<Vec<Vec<SimilarityMatch>>, SearchError>`.
+
+#### Pairwise calculations directly from prepared or saved indexes
+
+Both `SimilarityIndex` and `CosineIndex` expose all seven pairwise operations:
+`pairwise_similarity`, `pairwise_distances`,
+`pairwise_similarity_condensed`, `pairwise_distances_condensed`,
+`pairwise_similarity_chunks`, `pairwise_distances_chunks`, and `pairwise_top_k`.
+They use the index's stored measure, row order, and prepared representation.
+An index loaded from a snapshot can build a neighbor graph or clustering input
+without reconstructing the original vectors or preparing a second corpus.
+
+```python
+import fast_vector_similarity as fvs
+
+index = fvs.SimilarityIndex.load("embeddings.fvs")
+
+# Keep only the strongest neighbors; no dense pairwise matrix is allocated.
+neighbors = index.pairwise_top_k(20, seed=42, min_score=0.0)
+
+# For a consumer that accepts a complete condensed distance vector:
+distances = index.pairwise_distances_condensed(seed=42)
+
+# For larger outputs, consume chunks independently or resume at a saved offset.
+pairs = index.pairwise_distances_chunks(seed=42, chunk_size=65_536)
+del index  # The iterator keeps the shared prepared corpus alive.
+for offset, values in pairs:
+    write_distance_chunk(offset, values)  # Your file or database sink.
+```
+
+Square methods return nested lists; condensed methods return flat lists;
+`pairwise_top_k(k, *, seed=None, min_score=None)` returns neighbor lists.
+The other methods accept `seed` as a keyword, and chunk methods additionally
+accept `chunk_size`. With the same explicit seed, results match the corresponding
+raw-corpus pairwise functions, including sampled statistics and tie-breaking.
+The unordered-pair seed streams differ from query-to-corpus search streams;
+`scores_index(index, seed=...)` is therefore not a substitute for seeded pairwise
+calculations. Undefined pairwise values remain `NaN`, including on `CosineIndex`.
+Distance diagonals are exactly zero, and similarity diagonals retain the actual
+self-statistics.
+
+Prepared pairwise computations release the GIL. Each chunk iterator shares the
+index's immutable corpus and owns its own seed and cursor. Creating several
+iterators does not copy the corpus, and they remain usable after the original
+index is released. The existing `seek` and `read_range` operations work unchanged.
+In Rust, `SimilarityIndex::clone()` also shares prepared storage. Its seven
+pairwise methods take the same seed, size, and threshold arguments as the
+corresponding free functions, without the corpus and measure arguments. Rust
+`CosineIndex` users can access these methods through `index.as_ref()`.
+
+The prepared corpus must still fit in memory. Square and complete condensed
+outputs remain quadratic; chunk iterators bound output storage, and top-k
+graphs retain at most `min(k, rows - 1)` neighbors per row. Exhaustive scoring
+still takes quadratic work. Applying a pairwise method separately to blocks
+from `SimilarityIndexReader` computes only pairs within each block; it does
+not include pairs across blocks.
 
 ### Reusable cosine index and native array inputs
 

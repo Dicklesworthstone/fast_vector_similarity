@@ -10,6 +10,7 @@ use crate::spearman::prepare_in_place as prepare_spearman;
 use crate::{SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
+use std::sync::Arc;
 
 #[path = "index_io.rs"]
 pub(crate) mod persistence;
@@ -41,8 +42,11 @@ pub(crate) mod persistence;
 /// A seed has exactly the same meaning as in the one-shot batch API. In the
 /// many-query methods it is reused independently for each query, so regrouping
 /// or reordering queries does not change any query's seeded results.
+/// Cloning an index shares its immutable prepared corpus without copying or
+/// repeating preparation. Owned pairwise iterators use this same shared data.
+#[derive(Clone)]
 pub struct SimilarityIndex {
-    corpus: Corpus,
+    corpus: Arc<Corpus>,
     measure: SimilarityMeasure,
 }
 
@@ -83,7 +87,7 @@ impl SimilarityIndex {
                     .map(crate::hoeffding::prepare_in_place).collect()
             });
             return Self {
-                corpus: Corpus::Ranks { ranks: candidates, valid },
+                corpus: Arc::new(Corpus::Ranks { ranks: candidates, valid }),
                 measure,
             };
         }
@@ -99,7 +103,7 @@ impl SimilarityIndex {
                 .map(PreparedHistogram::new)
                 .collect();
             return Self {
-                corpus: Corpus::Histograms { rows, dimensions },
+                corpus: Arc::new(Corpus::Histograms { rows, dimensions }),
                 measure,
             };
         }
@@ -113,17 +117,17 @@ impl SimilarityIndex {
             candidates.axis_iter_mut(Axis(0)).into_par_iter().map(prepare).collect()
         });
         Self {
-            corpus: Corpus::Coordinates {
+            corpus: Arc::new(Corpus::Coordinates {
                 candidates,
                 prepared_norms,
-            },
+            }),
             measure,
         }
     }
 
     /// The number of corpus rows, including rows with undefined scores.
     pub fn len(&self) -> usize {
-        match &self.corpus {
+        match self.corpus.as_ref() {
             Corpus::Coordinates { candidates, .. } => candidates.nrows(),
             Corpus::Ranks { ranks, .. } => ranks.nrows(),
             Corpus::Histograms { rows, .. } => rows.len(),
@@ -137,7 +141,7 @@ impl SimilarityIndex {
 
     /// The number of coordinates per row, including for an empty corpus.
     pub fn dimensions(&self) -> usize {
-        match &self.corpus {
+        match self.corpus.as_ref() {
             Corpus::Coordinates { candidates, .. } => candidates.ncols(),
             Corpus::Ranks { ranks, .. } => ranks.ncols(),
             Corpus::Histograms { dimensions, .. } => *dimensions,
@@ -172,7 +176,7 @@ impl SimilarityIndex {
     // noncontiguous coordinate rows copy at most one row per active worker.
     // Callers validate the row before obtaining its scorer.
     pub(crate) fn query_scorer(&self, row: usize, seed: Option<u64>) -> QueryScorer<'_> {
-        match &self.corpus {
+        match self.corpus.as_ref() {
             Corpus::Coordinates { candidates, prepared_norms } => match prepared_norms {
                 Some(norms) => QueryScorer::from_prepared_coordinates(
                     candidates.row(row), norms[row], self.measure, seed,
@@ -203,7 +207,7 @@ impl SimilarityIndex {
         index: usize,
         row_id: usize,
     ) -> f64 {
-        match &self.corpus {
+        match self.corpus.as_ref() {
             Corpus::Coordinates {
                 candidates,
                 prepared_norms,

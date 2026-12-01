@@ -4,6 +4,7 @@ use crate::{
     CandidateSelection, CosineIndex, SearchOptions, SimilarityIndex, SimilarityMatch,
     SimilarityMeasure,
 };
+use crate::python_pairwise::{self, ChunkSize, PyPairwiseChunks};
 use ndarray::{Array1, Array2};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
@@ -364,6 +365,59 @@ pub(crate) struct PyCosineIndex {
 
 #[pymethods]
 impl PyCosineIndex {
+
+    /// Compute a symmetric similarity matrix using this prepared corpus.
+    /// Cached preparation and seeded unordered-pair streams are reused.
+    #[pyo3(signature = (*, seed=None))]
+    fn pairwise_similarity(&self, py: Python<'_>, seed: Option<&PyAny>) -> PyResult<PyObject> {
+        python_pairwise::prepared_matrix(py, self.inner.as_ref(), seed, false)
+    }
+
+    /// Compute score-complement distances, with exactly zero on the diagonal.
+    #[pyo3(signature = (*, seed=None))]
+    fn pairwise_distances(&self, py: Python<'_>, seed: Option<&PyAny>) -> PyResult<PyObject> {
+        python_pairwise::prepared_matrix(py, self.inner.as_ref(), seed, true)
+    }
+
+    /// Return upper-triangle similarities without allocating a square matrix.
+    #[pyo3(signature = (*, seed=None))]
+    fn pairwise_similarity_condensed(&self, py: Python<'_>, seed: Option<&PyAny>) -> PyResult<Vec<f64>> {
+        python_pairwise::prepared_condensed(py, self.inner.as_ref(), seed, false)
+    }
+
+    /// Return upper-triangle score-complement distances in condensed order.
+    #[pyo3(signature = (*, seed=None))]
+    fn pairwise_distances_condensed(&self, py: Python<'_>, seed: Option<&PyAny>) -> PyResult<Vec<f64>> {
+        python_pairwise::prepared_condensed(py, self.inner.as_ref(), seed, true)
+    }
+
+    /// Iterate over bounded pair chunks while sharing the prepared corpus.
+    /// The iterator remains usable after this Python index is released.
+    #[pyo3(signature = (*, seed=None, chunk_size=ChunkSize(65_536)))]
+    #[pyo3(text_signature = "($self, *, seed=None, chunk_size=65536)")]
+    fn pairwise_similarity_chunks(
+        &self, py: Python<'_>, seed: Option<&PyAny>, chunk_size: ChunkSize,
+    ) -> PyResult<PyPairwiseChunks> {
+        python_pairwise::prepared_chunks(py, self.inner.as_ref(), seed, chunk_size, false)
+    }
+
+    /// Iterate over condensed distance chunks without copying the corpus.
+    #[pyo3(signature = (*, seed=None, chunk_size=ChunkSize(65_536)))]
+    #[pyo3(text_signature = "($self, *, seed=None, chunk_size=65536)")]
+    fn pairwise_distances_chunks(
+        &self, py: Python<'_>, seed: Option<&PyAny>, chunk_size: ChunkSize,
+    ) -> PyResult<PyPairwiseChunks> {
+        python_pairwise::prepared_chunks(py, self.inner.as_ref(), seed, chunk_size, true)
+    }
+
+    /// Build exact neighbor lists by scoring each unordered pair once.
+    /// Self rows and undefined scores are excluded; min_score is inclusive.
+    #[pyo3(signature = (k, *, seed=None, min_score=None))]
+    fn pairwise_top_k(
+        &self, py: Python<'_>, k: &PyAny, seed: Option<&PyAny>, min_score: Option<&PyAny>,
+    ) -> PyResult<Vec<Vec<(usize, f64)>>> {
+        python_pairwise::prepared_top_k(py, self.inner.as_ref(), k, seed, min_score)
+    }
     #[new]
     #[pyo3(signature = (candidates, *, dimensions=None))]
     fn new(py: Python<'_>, candidates: &PyAny, dimensions: Option<usize>) -> PyResult<Self> {
@@ -613,6 +667,59 @@ pub(crate) fn prepared_index(value: &PyAny) -> PyResult<&SimilarityIndex> {
 
 #[pymethods]
 impl PySimilarityIndex {
+
+    /// Compute a symmetric similarity matrix using this prepared corpus.
+    /// Cached preparation and seeded unordered-pair streams are reused.
+    #[pyo3(signature = (*, seed=None))]
+    fn pairwise_similarity(&self, py: Python<'_>, seed: Option<&PyAny>) -> PyResult<PyObject> {
+        python_pairwise::prepared_matrix(py, &self.inner, seed, false)
+    }
+
+    /// Compute score-complement distances, with exactly zero on the diagonal.
+    #[pyo3(signature = (*, seed=None))]
+    fn pairwise_distances(&self, py: Python<'_>, seed: Option<&PyAny>) -> PyResult<PyObject> {
+        python_pairwise::prepared_matrix(py, &self.inner, seed, true)
+    }
+
+    /// Return upper-triangle similarities without allocating a square matrix.
+    #[pyo3(signature = (*, seed=None))]
+    fn pairwise_similarity_condensed(&self, py: Python<'_>, seed: Option<&PyAny>) -> PyResult<Vec<f64>> {
+        python_pairwise::prepared_condensed(py, &self.inner, seed, false)
+    }
+
+    /// Return upper-triangle score-complement distances in condensed order.
+    #[pyo3(signature = (*, seed=None))]
+    fn pairwise_distances_condensed(&self, py: Python<'_>, seed: Option<&PyAny>) -> PyResult<Vec<f64>> {
+        python_pairwise::prepared_condensed(py, &self.inner, seed, true)
+    }
+
+    /// Iterate over bounded pair chunks while sharing the prepared corpus.
+    /// The iterator remains usable after this Python index is released.
+    #[pyo3(signature = (*, seed=None, chunk_size=ChunkSize(65_536)))]
+    #[pyo3(text_signature = "($self, *, seed=None, chunk_size=65536)")]
+    fn pairwise_similarity_chunks(
+        &self, py: Python<'_>, seed: Option<&PyAny>, chunk_size: ChunkSize,
+    ) -> PyResult<PyPairwiseChunks> {
+        python_pairwise::prepared_chunks(py, &self.inner, seed, chunk_size, false)
+    }
+
+    /// Iterate over condensed distance chunks without copying the corpus.
+    #[pyo3(signature = (*, seed=None, chunk_size=ChunkSize(65_536)))]
+    #[pyo3(text_signature = "($self, *, seed=None, chunk_size=65536)")]
+    fn pairwise_distances_chunks(
+        &self, py: Python<'_>, seed: Option<&PyAny>, chunk_size: ChunkSize,
+    ) -> PyResult<PyPairwiseChunks> {
+        python_pairwise::prepared_chunks(py, &self.inner, seed, chunk_size, true)
+    }
+
+    /// Build exact neighbor lists by scoring each unordered pair once.
+    /// Self rows and undefined scores are excluded; min_score is inclusive.
+    #[pyo3(signature = (k, *, seed=None, min_score=None))]
+    fn pairwise_top_k(
+        &self, py: Python<'_>, k: &PyAny, seed: Option<&PyAny>, min_score: Option<&PyAny>,
+    ) -> PyResult<Vec<Vec<(usize, f64)>>> {
+        python_pairwise::prepared_top_k(py, &self.inner, k, seed, min_score)
+    }
     #[new]
     #[pyo3(signature = (candidates, similarity_measure = "cosine_similarity", *, dimensions = None))]
     fn new(

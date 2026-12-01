@@ -84,7 +84,7 @@ fn index_payload(index: &SimilarityIndex) -> io::Result<u64> {
     let rows = u64::try_from(index.len()).map_err(|_| invalid("too many index rows"))?;
     let dimensions = u64::try_from(index.dimensions())
         .map_err(|_| invalid("too many index dimensions"))?;
-    match &index.corpus {
+    match index.corpus.as_ref() {
         Corpus::Coordinates { .. } => {
             coordinate_payload(rows, dimensions, if representation(index.measure) == 1 { 8 } else { 0 })
         }
@@ -118,7 +118,7 @@ fn write_header<W: Write>(
 }
 
 fn write_records<W: Write>(index: &SimilarityIndex, writer: &mut Encoder<W>) -> io::Result<()> {
-    match &index.corpus {
+    match index.corpus.as_ref() {
         Corpus::Coordinates { candidates, prepared_norms } => {
             // Raw zero-coordinate rows have no records. Do not walk a huge
             // logical zero-sized matrix merely to write an empty payload.
@@ -403,7 +403,7 @@ impl<R: Read> SnapshotReader<R> {
             let Corpus::Coordinates { candidates, .. } = corpus else { unreachable!() };
             return Ok(SimilarityIndex::new(candidates, measure));
         }
-        Ok(SimilarityIndex { corpus, measure })
+        Ok(SimilarityIndex { corpus: std::sync::Arc::new(corpus), measure })
     }
 
     pub(crate) fn finish(self) -> io::Result<()> {
