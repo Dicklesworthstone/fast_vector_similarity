@@ -18,6 +18,10 @@ pub use writer::SimilarityIndexWriter;
 mod reader;
 pub use reader::SimilarityIndexReader;
 
+#[path = "score_file.rs"]
+mod score_file;
+pub use score_file::ScoreFileTiles;
+
 #[path = "pairwise_file.rs"]
 mod file_tiles;
 pub use file_tiles::{PairwiseFileTiles, PairwiseFileTopK};

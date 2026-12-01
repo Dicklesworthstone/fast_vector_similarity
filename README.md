@@ -1036,6 +1036,54 @@ seed argument, matching its existing deterministic API. These return
 `SearchError::IndexMeasureMismatch`. Existing saved-index formats are unchanged.
 
 
+### Scoring two saved indexes in bounded blocks
+
+`ScoreFileTiles(query_path, candidate_path)` computes the rectangular score
+matrix between two saved indexes. The indexes must use the same measure and
+coordinate width. They can have different row counts. Each item contains the
+first query row, the first candidate row, and a nested list of scores for that
+rectangle. Both offsets refer to the original files. With an explicit seed,
+assembling the rectangles reproduces
+`candidates.scores_index(queries, seed=seed)` on `SimilarityIndex`, including
+randomized metrics and `NaN` entries. Passing the same file for both arguments
+still uses query-to-candidate scoring over the full rectangle.
+
+This example writes a row-major matrix of little-endian 64-bit floats. Its
+shape is `(scores.query_rows, scores.candidate_rows)`. The destination appears
+after both snapshots pass validation.
+
+```python
+import os
+from pathlib import Path
+import struct
+from tempfile import TemporaryDirectory
+import fast_vector_similarity as fvs
+
+destination = Path("scores.f64")
+with TemporaryDirectory(dir=destination.parent) as temporary:
+    staged = Path(temporary) / "scores.f64"
+    with staged.open("wb") as output, fvs.ScoreFileTiles(
+        "queries.fvs", "candidates.fvs", seed=42,
+        query_block_rows=64, candidate_block_rows=512,
+    ) as scores:
+        for q, c, block in scores:
+            for i, row in enumerate(block, start=q):
+                output.seek(8 * (i * scores.candidate_rows + c))
+                output.write(struct.pack(f"<{len(row)}d", *row))
+    os.replace(staged, destination)
+```
+
+The iterator scans the candidate file for each query block. The two block
+sizes independently control the resident inputs and their product bounds each
+score tile. An empty axis yields no tiles and still validates both files.
+Keep both snapshots unchanged during iteration. Exhaustion, `finish()`, and a
+normal context exit validate the inputs. `close()` and an exceptional exit
+release the files immediately. File reads and numerical scoring release the GIL.
+
+Rust exposes `ScoreFileTiles::open(query_path, candidate_path, seed,
+query_block_rows, candidate_block_rows)`, yielding
+`io::Result<(usize, usize, Array2<f64>)>`.
+
 ### Saving and restoring prepared indexes
 
 Save a prepared `SimilarityIndex` or `CosineIndex` once and restore it in another

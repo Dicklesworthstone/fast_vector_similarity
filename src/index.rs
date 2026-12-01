@@ -317,7 +317,7 @@ impl SimilarityIndex {
     /// A single query uses corpus parallelism.
     pub fn scores_many(&self, queries: &Array2<f64>, seed: Option<u64>) -> Array2<f64> {
         self.check_dimensions(queries.ncols());
-        self.score_query_rows(queries.nrows(), |row| {
+        self.score_query_rows(queries.nrows(), 0, |row| {
             QueryScorer::from_owned(queries.row(row).to_owned(), self.measure, seed)
         })
     }
@@ -340,12 +340,25 @@ impl SimilarityIndex {
         seed: Option<u64>,
     ) -> Result<Array2<f64>, SearchError> {
         self.validate_query_index(queries)?;
-        Ok(self.score_query_rows(queries.len(), |row| queries.query_scorer(row, seed)))
+        Ok(self.scores_index_block(queries, seed, 0))
+    }
+
+    // Callers validate schema and global candidate bounds before scoring.
+    pub(crate) fn scores_index_block(
+        &self,
+        queries: &Self,
+        seed: Option<u64>,
+        candidate_offset: usize,
+    ) -> Array2<f64> {
+        self.score_query_rows(queries.len(), candidate_offset, |row| {
+            queries.query_scorer(row, seed)
+        })
     }
 
     fn score_query_rows<'q>(
         &self,
         count: usize,
+        candidate_offset: usize,
         make_scorer: impl Fn(usize) -> QueryScorer<'q> + Sync,
     ) -> Array2<f64> {
         if count == 1 {
@@ -354,7 +367,9 @@ impl SimilarityIndex {
             } else {
                 let scorer = make_scorer(0);
                 if scorer.valid_query {
-                    (0..self.len()).into_par_iter().map(|row| self.score(&scorer, row)).collect()
+                    (0..self.len()).into_par_iter()
+                        .map(|row| self.score_with_row_id(&scorer, row, candidate_offset + row))
+                        .collect()
                 } else {
                     vec![f64::NAN; self.len()]
                 }
@@ -376,7 +391,9 @@ impl SimilarityIndex {
             let scorers: Vec<_> = (0..count).into_par_iter().map(&make_scorer).collect();
             plan.fill_scores(
                 output.as_slice_mut().expect("new result has standard layout"),
-                |query, candidate| self.score(&scorers[query], candidate),
+                |query, candidate| self.score_with_row_id(
+                    &scorers[query], candidate, candidate_offset + candidate,
+                ),
             );
             return output;
         }
@@ -397,7 +414,7 @@ impl SimilarityIndex {
                         continue;
                     }
                     for (index, score) in scores.iter_mut().enumerate() {
-                        *score = self.score(&scorer, index);
+                        *score = self.score_with_row_id(&scorer, index, candidate_offset + index);
                     }
                 }
             });

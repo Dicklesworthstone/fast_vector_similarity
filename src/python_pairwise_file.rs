@@ -5,7 +5,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::io;
 
-fn tile_error(error: io::Error) -> PyErr {
+pub(crate) fn tile_error(error: io::Error) -> PyErr {
     if error.kind() == io::ErrorKind::InvalidInput {
         PyValueError::new_err(error.to_string())
     } else {
