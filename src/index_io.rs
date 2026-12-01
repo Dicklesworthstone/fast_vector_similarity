@@ -22,6 +22,10 @@ pub use reader::SimilarityIndexReader;
 mod score_file;
 pub use score_file::{ScoreFileTiles, ScoreFileTopK};
 
+#[path = "density_clusters.rs"]
+mod density_clusters;
+pub use density_clusters::dbscan_file;
+
 #[path = "silhouette.rs"]
 mod silhouette;
 pub use silhouette::{silhouette_samples_file, silhouette_score_file, silhouette_scores_file};

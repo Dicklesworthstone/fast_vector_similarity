@@ -35,6 +35,7 @@ impl Read for FileCursor {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct PinnedSnapshot {
     file: Arc<Mutex<File>>,
     rows: usize,

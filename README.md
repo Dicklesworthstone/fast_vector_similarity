@@ -1135,6 +1135,26 @@ the returned `seed` to replay sampled statistics. As with the in-memory
 condensed calculation, undefined statistics yield NaN. SciPy linkage requires
 finite distances and has its own working-memory requirements.
 
+### Density clustering a saved corpus
+
+`dbscan_file` returns one integer cluster label per saved row. Pass an inclusive
+similarity cutoff and the minimum neighborhood size, which includes the row
+itself. Finite pair scores at or above the cutoff define neighbors. A label
+of `-1` identifies noise. With `min_samples=1`, the labels identify connected
+components of the threshold graph, including isolated rows.
+
+```python
+labels = fvs.dbscan_file("embeddings.fvs", min_score=0.88, min_samples=5,
+                         seed=42, block_rows=128)
+```
+
+Clusters are numbered by their smallest core row ID. A border row adjacent
+to multiple core components joins the lowest-numbered one. The algorithm
+retains O(rows) clustering state and one bounded score tile. It can rescan
+the pinned snapshot to resolve core membership and border assignments without
+storing all matching edges. Reuse a seed for repeatable sampled similarities.
+Rust exposes `dbscan_file` with the same threshold and labeling rules.
+
 ### Evaluating a clustering from a saved index
 
 `silhouette_score_file` gives the mean silhouette for cluster labels in snapshot

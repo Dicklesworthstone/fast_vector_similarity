@@ -21,7 +21,7 @@ enum State {
     Failed,
 }
 
-fn validate_block_rows(block_rows: usize) -> io::Result<()> {
+pub(super) fn validate_block_rows(block_rows: usize) -> io::Result<()> {
     if block_rows == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "block_rows must be positive"));
     }
@@ -199,6 +199,24 @@ impl PairwiseFileTiles {
         };
         if stop.is_some_and(|stop| start > stop) { return Err(invalid_range()); }
         let (source, queries) = PinnedSnapshot::open(path)?;
+        Self::from_source(source, queries, seed, block_rows, mode, start, stop)
+    }
+
+    // Each clustering pass retains the opened file and the verified hash of
+    // the original input. The normal tile reader checks every scan against it.
+    pub(super) fn replay_similarities(
+        source: &PinnedSnapshot, seed: u64, block_rows: usize,
+    ) -> io::Result<Self> {
+        debug_assert!(source.is_validated());
+        Self::from_source(
+            source.clone(), source.reader()?, Some(seed), block_rows, TileScores::Similarities, 0, None,
+        )
+    }
+
+    fn from_source(
+        source: PinnedSnapshot, queries: SnapshotReader<FileCursor>, seed: Option<u64>,
+        block_rows: usize, mode: TileScores, start: u128, stop: Option<u128>,
+    ) -> io::Result<Self> {
         let rows = source.len();
         let blocks = rows / block_rows + usize::from(rows % block_rows != 0);
         let total_tiles = triangular(blocks);
