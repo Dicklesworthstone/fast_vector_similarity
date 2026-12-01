@@ -15,7 +15,8 @@ mod writer;
 pub use writer::SimilarityIndexWriter;
 
 const MAGIC: &[u8; 8] = b"FVSIDX\0\0";
-const VERSION: u32 = 1;
+const LEGACY_VERSION: u32 = 1;
+const RANK_VERSION: u32 = 2;
 const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
 const HISTOGRAM_METADATA: u64 = 21 * 8;
@@ -62,14 +63,15 @@ fn representation(measure: SimilarityMeasure) -> u8 {
         | SimilarityMeasure::PearsonCorrelation => 1,
         SimilarityMeasure::NormalizedMutualInformation
         | SimilarityMeasure::JensenShannonDependencyMeasure => 2,
+        SimilarityMeasure::HoeffdingD => 3,
         _ => 0,
     }
 }
 
-fn coordinate_payload(rows: u64, dimensions: u64, prepared: bool) -> io::Result<u64> {
+fn coordinate_payload(rows: u64, dimensions: u64, metadata_bytes: u64) -> io::Result<u64> {
     if rows == 0 { return Ok(0); }
     dimensions.checked_mul(8)
-        .and_then(|bytes| bytes.checked_add(if prepared { 8 } else { 0 }))
+        .and_then(|bytes| bytes.checked_add(metadata_bytes))
         .and_then(|bytes| bytes.checked_mul(rows))
         .ok_or_else(|| invalid("index payload size overflows"))
 }
@@ -80,8 +82,11 @@ fn index_payload(index: &SimilarityIndex) -> io::Result<u64> {
         .map_err(|_| invalid("too many index dimensions"))?;
     match &index.corpus {
         Corpus::Coordinates { .. } => {
-            coordinate_payload(rows, dimensions, representation(index.measure) == 1)
+            coordinate_payload(rows, dimensions, if representation(index.measure) == 1 { 8 } else { 0 })
         }
+        // Zero-width Hoeffding rows are necessarily undefined; their shape
+        // fully describes them, so no per-row flag or coordinates are needed.
+        Corpus::Ranks { .. } => coordinate_payload(rows, dimensions, u64::from(dimensions != 0)),
         Corpus::Histograms { rows, .. } => rows.iter().try_fold(0u64, |total, row| {
             let length = if row.is_some() {
                 dimensions.checked_add(HISTOGRAM_METADATA + 1)
@@ -100,7 +105,8 @@ fn write_header<W: Write>(
     payload: u64,
 ) -> io::Result<()> {
     writer.bytes(MAGIC)?;
-    writer.bytes(&VERSION.to_le_bytes())?;
+    let version = if measure == SimilarityMeasure::HoeffdingD { RANK_VERSION } else { LEGACY_VERSION };
+    writer.bytes(&version.to_le_bytes())?;
     writer.bytes(&[metric_id(measure), representation(measure), 0, 0])?;
     writer.bytes(&rows.to_le_bytes())?;
     writer.bytes(&dimensions.to_le_bytes())?;
@@ -117,6 +123,13 @@ fn write_records<W: Write>(index: &SimilarityIndex, writer: &mut Encoder<W>) -> 
             }
             for (index, row) in candidates.rows().into_iter().enumerate() {
                 if let Some(norms) = prepared_norms { writer.number(norms[index])?; }
+                for &value in row { writer.number(value)?; }
+            }
+        }
+        Corpus::Ranks { ranks, valid } => {
+            if ranks.ncols() == 0 { return Ok(()); }
+            for (index, row) in ranks.rows().into_iter().enumerate() {
+                writer.bytes(&[u8::from(valid.as_ref().is_some_and(|valid| valid[index]))])?;
                 for &value in row { writer.number(value)?; }
             }
         }
@@ -188,6 +201,8 @@ impl SimilarityIndex {
 
     /// Restore a complete prepared snapshot without normalizing or ranking it
     /// again. Scores, seeded streams, row IDs and empty shapes are preserved.
+    /// Legacy version-1 raw Hoeffding rows are ranked once while loading;
+    /// subsequent saves write the version-2 prepared-rank representation.
     /// Rejects unknown formats, inconsistent data, overflow, truncation,
     /// checksum failures and trailing bytes. Allocation grows only after bytes
     /// are read; a bogus header cannot reserve a nonexistent huge corpus.
@@ -245,12 +260,18 @@ impl<R: Read> SnapshotReader<R> {
             inner: BufReader::new(reader), hash: HASH_OFFSET, remaining: None,
         };
         if &reader.bytes::<8>()? != MAGIC { return Err(invalid("invalid index magic")); }
-        if u32::from_le_bytes(reader.bytes()?) != VERSION {
+        let version = u32::from_le_bytes(reader.bytes()?);
+        if !matches!(version, LEGACY_VERSION | RANK_VERSION) {
             return Err(invalid("unsupported index format version"));
         }
         let flags = reader.bytes::<4>()?;
         let measure = measure(flags[0])?;
-        let storage = representation(measure);
+        let storage = match (version, measure) {
+            (LEGACY_VERSION, SimilarityMeasure::HoeffdingD) => 0,
+            (LEGACY_VERSION, _) => representation(measure),
+            (RANK_VERSION, SimilarityMeasure::HoeffdingD) => 3,
+            _ => return Err(invalid("unsupported measure for index format version")),
+        };
         if flags[1] != storage || flags[2..] != [0, 0] {
             return Err(invalid("invalid index representation or reserved flags"));
         }
@@ -266,8 +287,9 @@ impl<R: Read> SnapshotReader<R> {
         if rows > isize::MAX as usize || dimensions > isize::MAX as usize {
             return Err(invalid("index axis overflows"));
         }
-        if storage < 2 {
-            if payload != coordinate_payload(rows_u64, dimensions_u64, storage == 1)? {
+        if storage != 2 {
+            let metadata_bytes = match storage { 1 => 8, 3 => u64::from(dimensions != 0), _ => 0 };
+            if payload != coordinate_payload(rows_u64, dimensions_u64, metadata_bytes)? {
                 return Err(invalid("index payload length does not match its shape"));
             }
         } else {
@@ -292,11 +314,11 @@ impl<R: Read> SnapshotReader<R> {
 
     pub(crate) fn remaining_rows(&self) -> usize { self.rows - self.rows_read }
 
-    // Raw zero-coordinate rows contain no payload and no per-row metadata.
+    // Raw and Hoeffding zero-coordinate rows contain no payload or metadata.
     // Streaming queries of that dimension are always undefined. Consume their
     // shape at once rather than looping over an arbitrarily large row header.
     pub(crate) fn skip_empty_raw_rows(&mut self) {
-        if self.storage == 0 && self.dimensions == 0 {
+        if matches!(self.storage, 0 | 3) && self.dimensions == 0 {
             self.rows_read = self.rows;
         }
     }
@@ -325,6 +347,33 @@ impl<R: Read> SnapshotReader<R> {
             let candidates = Array2::from_shape_vec((rows, dimensions), values)
                 .map_err(|_| invalid("invalid index matrix shape"))?;
             Corpus::Coordinates { candidates, prepared_norms: norms }
+        } else if storage == 3 {
+            let mut values = Vec::new();
+            let mut valid = (dimensions >= 5).then(Vec::new);
+            for _ in 0..if dimensions == 0 { 0 } else { rows } {
+                let is_valid = match reader.bytes::<1>()?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid("invalid Hoeffding row tag")),
+                };
+                let start = values.len();
+                reader.numbers_into(dimensions, &mut values)?;
+                let row = &values[start..];
+                if is_valid {
+                    if !crate::hoeffding::valid_average_ranks(ndarray::ArrayView1::from(row)).map_err(allocation)? {
+                        return Err(invalid("invalid prepared Hoeffding ranks"));
+                    }
+                } else if dimensions >= 5 && row.iter().all(|value| value.is_finite()) {
+                    return Err(invalid("invalid undefined Hoeffding row"));
+                }
+                if let Some(valid) = &mut valid {
+                    valid.try_reserve(1).map_err(allocation)?;
+                    valid.push(is_valid);
+                }
+            }
+            let ranks = Array2::from_shape_vec((rows, dimensions), values)
+                .map_err(|_| invalid("invalid index matrix shape"))?;
+            Corpus::Ranks { ranks, valid }
         } else {
             let mut prepared = Vec::new();
             for _ in 0..rows {
@@ -346,6 +395,10 @@ impl<R: Read> SnapshotReader<R> {
             Corpus::Histograms { rows: prepared, dimensions }
         };
         self.rows_read += rows;
+        if storage == 0 && measure == SimilarityMeasure::HoeffdingD {
+            let Corpus::Coordinates { candidates, .. } = corpus else { unreachable!() };
+            return Ok(SimilarityIndex::new(candidates, measure));
+        }
         Ok(SimilarityIndex { corpus, measure })
     }
 

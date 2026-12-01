@@ -25,6 +25,8 @@ pub(crate) mod persistence;
 /// For Spearman, construction replaces rows with centered average ranks and
 /// caches their norms. Each subsequent query is ranked once; candidate scoring
 /// is an O(dimensions) dot product with no repeated sorting or row allocation.
+/// Hoeffding replaces rows with average ranks, so searches reuse both marginal
+/// rankings and compute only the pair-dependent joint ranks and statistic.
 /// NMI and JSD replace raw coordinates with compact bin labels and cached
 /// marginal statistics. No original f64 corpus is retained for those measures.
 /// Other measures retain original coordinates. Every path preserves the same
@@ -51,6 +53,13 @@ enum Corpus {
         candidates: Array2<f64>,
         prepared_norms: Option<Vec<f64>>,
     },
+    Ranks {
+        ranks: Array2<f64>,
+        // Fewer than five observations always have undefined Hoeffding D.
+        // Avoid allocating per-row flags for an arbitrarily large zero-width
+        // logical matrix, including when reading legacy raw snapshots.
+        valid: Option<Vec<bool>>,
+    },
     Histograms {
         rows: Vec<Option<PreparedHistogram>>,
         dimensions: usize,
@@ -60,13 +69,24 @@ enum Corpus {
 impl SimilarityIndex {
     /// Take ownership of candidate rows and prepare them for repeated search.
     /// Construction costs O(rows * dimensions) for cosine and Pearson, and
-    /// O(rows * dimensions * log dimensions) for Spearman. Both replace the
-    /// owned coordinates in place and retain one additional norm per row.
+    /// O(rows * dimensions * log dimensions) for Spearman and Hoeffding.
+    /// Prepared coordinates replace the owned matrix in place; cosine,
+    /// Pearson, and Spearman retain a norm, and Hoeffding a validity flag.
     /// NMI and JSD construction costs O(rows * dimensions) plus fixed-size
     /// marginal work. Their persistent coordinate payload is one byte per
     /// observation plus per-row marginal metadata, with no raw f64 matrix.
     /// Other metrics need no preparation or auxiliary corpus copy.
     pub fn new(mut candidates: Array2<f64>, measure: SimilarityMeasure) -> Self {
+        if measure == SimilarityMeasure::HoeffdingD {
+            let valid = (candidates.ncols() >= 5).then(|| {
+                candidates.axis_iter_mut(Axis(0)).into_par_iter()
+                    .map(crate::hoeffding::prepare_in_place).collect()
+            });
+            return Self {
+                corpus: Corpus::Ranks { ranks: candidates, valid },
+                measure,
+            };
+        }
         if matches!(
             measure,
             SimilarityMeasure::NormalizedMutualInformation
@@ -105,6 +125,7 @@ impl SimilarityIndex {
     pub fn len(&self) -> usize {
         match &self.corpus {
             Corpus::Coordinates { candidates, .. } => candidates.nrows(),
+            Corpus::Ranks { ranks, .. } => ranks.nrows(),
             Corpus::Histograms { rows, .. } => rows.len(),
         }
     }
@@ -118,6 +139,7 @@ impl SimilarityIndex {
     pub fn dimensions(&self) -> usize {
         match &self.corpus {
             Corpus::Coordinates { candidates, .. } => candidates.ncols(),
+            Corpus::Ranks { ranks, .. } => ranks.ncols(),
             Corpus::Histograms { dimensions, .. } => *dimensions,
         }
     }
@@ -156,6 +178,11 @@ impl SimilarityIndex {
                 ),
                 None => QueryScorer::from_owned(candidates.row(row).to_owned(), self.measure, seed),
             },
+            Corpus::Ranks { ranks, valid } => {
+                QueryScorer::from_prepared_hoeffding(
+                    ranks.row(row), valid.as_ref().is_some_and(|valid| valid[row]), seed,
+                )
+            }
             Corpus::Histograms { rows, .. } => {
                 QueryScorer::from_prepared_histogram(rows[row].as_ref(), self.measure, seed)
             }
@@ -183,6 +210,9 @@ impl SimilarityIndex {
                 let norm = prepared_norms.as_ref().map(|norms| norms[index]);
                 scorer.score(row_id, candidates.row(index), norm)
             }
+            Corpus::Ranks { ranks, valid } => scorer.score_hoeffding(
+                ranks.row(index), valid.as_ref().is_some_and(|valid| valid[index]),
+            ),
             Corpus::Histograms { rows, .. } => rows[index]
                 .as_ref()
                 .map_or(f64::NAN, |candidate| scorer.score_histogram(row_id, candidate)),

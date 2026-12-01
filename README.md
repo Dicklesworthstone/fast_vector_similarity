@@ -640,6 +640,11 @@ indexes store compact bin labels and marginal statistics instead of the raw
 floating-point corpus. Every path uses the shared metric implementation and the
 same seeded row streams as the JSON batch API.
 
+Hoeffding indexes also cache average ranks, retaining one representation of
+each candidate. A raw query is ranked once per search; a prepared query index
+supplies its ranks directly. Only joint ranking and the statistic remain
+pair-dependent.
+
 ```python
 import numpy as np
 import fast_vector_similarity as fvs
@@ -737,7 +742,7 @@ neighbors = candidates.top_k_index(
 )
 ```
 
-Cosine/Pearson coordinates and norms, centered Spearman ranks, and NMI/JSD
+Cosine/Pearson coordinates and norms, Spearman and Hoeffding ranks, and NMI/JSD
 histogram labels and marginals are borrowed directly from the query index.
 They are not normalized, centered, ranked, or binned again. Raw-only metrics
 and noncontiguous coordinate rows need at most one query-row copy per active
@@ -824,6 +829,12 @@ prepared data, truncated streams, checksum failures, and trailing bytes. It
 validates sizes and grows allocations only after reading actual payload bytes.
 The checksum does not authenticate a file's origin. Invalid snapshots raise
 `ValueError` in Python; filesystem failures retain `OSError` subclasses.
+
+Hoeffding snapshots use version 2 to store average ranks and row validity.
+Existing version-1 raw Hoeffding snapshots remain readable and are ranked once
+during loading or streamed chunk decoding. Saving them writes the prepared
+version-2 representation. Other measures retain their existing version-1
+encoding. Older library versions cannot read the new Hoeffding representation.
 
 `save` writes and syncs a sibling temporary file before atomically replacing the
 destination. Parent directories must already exist; a failed write preserves
@@ -1244,7 +1255,7 @@ Both `StreamingTopK` and `StreamingTopKMany` accept `add_index(index)` to search
 a prepared `SimilarityIndex` or `CosineIndex` as the next candidate block. This
 connects saved indexes with bounded-memory retrieval: prepare and save corpus
 shards once, then load and search one shard at a time for each query batch.
-Cached cosine norms, Spearman ranks, and NMI/JSD histograms are used directly.
+Cached cosine/Pearson norms, Spearman/Hoeffding ranks, and NMI/JSD histograms are used directly.
 Adding an index does not reconstruct or copy its whole corpus, or repeat its
 cached preparation. Metrics that retain raw coordinates still use their usual
 per-comparison working allocations.

@@ -2,6 +2,7 @@
 
 use crate::cosine::PreparedCosine;
 use crate::histogram::PreparedHistogram;
+use crate::hoeffding::PreparedHoeffding;
 use crate::spearman::PreparedSpearman;
 use crate::{score_similarity, SimilarityMeasure};
 use ndarray::{Array1, Array2, ArrayView1};
@@ -199,6 +200,7 @@ enum QueryPreparation<'a> {
     Cosine(PreparedCosine<'a>),
     Pearson(PreparedCosine<'a>),
     Spearman(PreparedSpearman<'a>),
+    Hoeffding(PreparedHoeffding<'a>),
     Histogram(Cow<'a, PreparedHistogram>),
 }
 
@@ -230,6 +232,8 @@ impl<'a> QueryScorer<'a> {
                 .map(QueryPreparation::Pearson),
             SimilarityMeasure::SpearmanRho => PreparedSpearman::new(query.iter().copied())
                 .map(QueryPreparation::Spearman),
+            SimilarityMeasure::HoeffdingD => PreparedHoeffding::new(query.iter().copied())
+                .map(QueryPreparation::Hoeffding),
             SimilarityMeasure::NormalizedMutualInformation
             | SimilarityMeasure::JensenShannonDependencyMeasure =>
                 PreparedHistogram::new(query.view())
@@ -259,6 +263,17 @@ impl<'a> QueryScorer<'a> {
             _ => unreachable!("prepared coordinates require a norm-based metric"),
         }.unwrap_or(QueryPreparation::Invalid);
         Self::with_preparation(preparation, measure, seed)
+    }
+
+    /// Borrow uncentered average ranks from a prepared Hoeffding index.
+    pub(crate) fn from_prepared_hoeffding(
+        ranks: ArrayView1<'a, f64>,
+        valid: bool,
+        seed: Option<u64>,
+    ) -> Self {
+        let preparation = PreparedHoeffding::from_prepared(ranks, valid)
+            .map(QueryPreparation::Hoeffding).unwrap_or(QueryPreparation::Invalid);
+        Self::with_preparation(preparation, SimilarityMeasure::HoeffdingD, seed)
     }
 
     /// Borrow compact histogram labels and marginal statistics without copying
@@ -313,6 +328,7 @@ impl<'a> QueryScorer<'a> {
                 Some(norm) => query.score_prepared(candidate.iter().copied(), norm),
                 None => query.score(candidate.iter().copied()),
             },
+            QueryPreparation::Hoeffding(query) => query.score(candidate),
             QueryPreparation::Histogram(_) => PreparedHistogram::new(candidate)
                 .map_or(f64::NAN, |candidate| self.score_histogram(index, &candidate)),
             QueryPreparation::Raw(query) => score_similarity(
@@ -321,6 +337,14 @@ impl<'a> QueryScorer<'a> {
                 self.measure,
                 self.candidate_seed(index),
             ),
+        }
+    }
+
+    /// Score saved marginal ranks without ranking either operand again.
+    pub(crate) fn score_hoeffding(&self, ranks: ArrayView1<'_, f64>, valid: bool) -> f64 {
+        match &self.preparation {
+            QueryPreparation::Hoeffding(query) => query.score_prepared(ranks, valid),
+            _ => f64::NAN,
         }
     }
 
@@ -362,8 +386,9 @@ impl QueryScorer<'static> {
 /// A seed assigns a distinct deterministic stream to each original row index,
 /// independent of Rayon worker scheduling. The same seed and corpus produce
 /// matching scores in this function and [`top_k_similarity`]. Reordering the
-/// corpus changes the random streams assigned to its rows. Cosine, Spearman,
-/// NMI, and JSD prepare the query once without copying raw candidate coordinates.
+/// corpus changes the random streams assigned to its rows. Cosine, Pearson,
+/// Spearman, Hoeffding, NMI, and JSD prepare the query once without copying raw
+/// candidate coordinates.
 /// Raw candidates still need preparation; reusable indexes cache their norms,
 /// centered ranks, or compact histogram labels and marginals.
 pub fn batch_similarity(
