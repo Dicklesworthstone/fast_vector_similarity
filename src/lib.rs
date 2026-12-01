@@ -281,6 +281,8 @@ pub fn distance_correlation(x: &Array1<f64>, y: &Array1<f64>) -> f64 {
     distance_fast::correlation(&x_values, &y_values)
 }
 
+const DISTANCE_SAMPLE_CAP: usize = 1000;
+
 /// Returns NaN for empty inputs or any NaN or infinite observation, even outside
 /// the randomly selected subset. Uses O(n + m log m) time and O(m) working
 /// storage for m = min(n, 1000) paired observations. The sampled statistic is
@@ -297,11 +299,14 @@ pub fn approximate_distance_correlation_with_rng<R: rand::Rng + ?Sized>(
     rng: &mut R,
 ) -> f64 {
     assert_eq!(x.len(), y.len());
-    if x.is_empty() || y.is_empty() || has_non_finite(x.iter().chain(y.iter())) {
+    // A full reservoir retains the input order and consumes no random draws.
+    if x.len() <= DISTANCE_SAMPLE_CAP {
+        return distance_correlation(x, y);
+    }
+    if has_non_finite(x.iter().chain(y.iter())) {
         return f64::NAN;
     }
-    let subset_size = 1000.min(x.len());
-    let subset_indices: Vec<usize> = (0..x.len()).choose_multiple(rng, subset_size);
+    let subset_indices = (0..x.len()).choose_multiple(rng, DISTANCE_SAMPLE_CAP);
     let mut x_subset = x.select(Axis(0), &subset_indices);
     let mut y_subset = y.select(Axis(0), &subset_indices);
     // Distance correlation is invariant under independent translation and

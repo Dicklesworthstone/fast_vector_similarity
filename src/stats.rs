@@ -185,6 +185,7 @@ enum ScoreTask {
     },
     Ranked { spearman: usize, hoeffding: usize },
     Histogram { nmi: usize, jsd: usize },
+    FullDistance { exact: usize, sampled: usize },
 }
 
 struct TaskScores {
@@ -225,6 +226,13 @@ impl ScoreTask {
                     second: Some((hoeffding, hoeffding::score_from_ranks(&r, &s))),
                 }
             }
+            Self::FullDistance { exact, sampled } => {
+                let score = distance_correlation(x, y);
+                TaskScores {
+                    first: (exact, score),
+                    second: Some((sampled, score)),
+                }
+            }
             Self::Histogram { nmi, jsd } => {
                 let (nmi_score, jsd_score) = match (
                     histogram::PreparedHistogram::new(x.view()),
@@ -244,24 +252,31 @@ impl ScoreTask {
     }
 }
 
-fn score_tasks(measures: &[SimilarityMeasure]) -> Vec<ScoreTask> {
+fn score_tasks(measures: &[SimilarityMeasure], observations: usize) -> Vec<ScoreTask> {
     use SimilarityMeasure::*;
     let position = |measure| measures.iter().position(|&selected| selected == measure);
     let ranks = position(SpearmanRho).zip(position(HoeffdingD));
     let histograms =
         position(NormalizedMutualInformation).zip(position(JensenShannonDependencyMeasure));
+    let distances = position(DistanceCorrelation)
+        .zip(position(ApproximateDistanceCorrelation))
+        .filter(|_| observations <= crate::DISTANCE_SAMPLE_CAP);
     measures
         .iter()
         .enumerate()
-        .filter_map(|(slot, &measure)| match (measure, ranks, histograms) {
-            (SpearmanRho, Some((spearman, hoeffding)), _) => {
+        .filter_map(|(slot, &measure)| match (measure, ranks, histograms, distances) {
+            (SpearmanRho, Some((spearman, hoeffding)), _, _) => {
                 Some(ScoreTask::Ranked { spearman, hoeffding })
             }
-            (HoeffdingD, Some(_), _) => None,
-            (JensenShannonDependencyMeasure, _, Some((nmi, jsd))) => {
+            (HoeffdingD, Some(_), _, _) => None,
+            (JensenShannonDependencyMeasure, _, Some((nmi, jsd)), _) => {
                 Some(ScoreTask::Histogram { nmi, jsd })
             }
-            (NormalizedMutualInformation, _, Some(_)) => None,
+            (NormalizedMutualInformation, _, Some(_), _) => None,
+            (DistanceCorrelation, _, _, Some((exact, sampled))) => {
+                Some(ScoreTask::FullDistance { exact, sampled })
+            }
+            (ApproximateDistanceCorrelation, _, _, Some(_)) => None,
             _ => Some(ScoreTask::Single { slot, measure }),
         })
         .collect()
@@ -279,7 +294,7 @@ pub(crate) fn vector_stats(
     let measures = selected_measures(selection);
     let mut scores = vec![f64::NAN; measures.len()];
     if !invalid {
-        let completed: Vec<_> = score_tasks(&measures)
+        let completed: Vec<_> = score_tasks(&measures, x.len())
             .par_iter()
             .map(|task| task.evaluate(x, y, seed))
             .collect();
@@ -459,7 +474,7 @@ fn bootstrap_stats_impl(
     }
 
     let seed = seed.unwrap_or_else(rand::random);
-    let tasks = score_tasks(&measures);
+    let tasks = score_tasks(&measures, sample_size);
     // A compact numerical matrix replaces a JSON object (and its string keys)
     // for every replicate. Bound the number of outer tasks: metrics can invoke
     // nested Rayon sorting, so one task per replicate could keep many sampled
@@ -573,5 +588,26 @@ mod interval_tests {
         assert_eq!(wide["upper"], 1.0);
         assert_eq!(wide["finite_replicates"], 3);
         assert_eq!(wide["undefined_replicates"], 0);
+    }
+}
+
+#[cfg(test)]
+mod score_plan_tests {
+    use super::{score_tasks, ScoreTask, SimilarityMeasure::*};
+
+    #[test]
+    fn distance_tasks_share_only_when_every_observation_is_used() {
+        let measures = [ApproximateDistanceCorrelation, DistanceCorrelation];
+        for n in [1, 999, 1000] {
+            assert!(matches!(
+                score_tasks(&measures, n).as_slice(),
+                [ScoreTask::FullDistance { sampled: 0, exact: 1 }]
+            ));
+        }
+        assert!(matches!(
+            score_tasks(&measures, 1001).as_slice(),
+            [ScoreTask::Single { measure: ApproximateDistanceCorrelation, .. },
+             ScoreTask::Single { measure: DistanceCorrelation, .. }]
+        ));
     }
 }
