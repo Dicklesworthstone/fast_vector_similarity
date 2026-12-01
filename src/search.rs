@@ -450,12 +450,18 @@ pub(crate) fn prepare_distance_candidates(
     queries: &[QueryScorer<'_>],
     candidates: &SimilarityIndex,
 ) -> Option<Vec<QueryScorer<'static>>> {
-    if candidates.measure() != SimilarityMeasure::DistanceCorrelation
-        || queries.iter().filter(|query| query.prepares_distance_candidate()).take(2).count() < 2
-    {
+    if !shares_distance_marginals(candidates.measure(), queries) {
         return None;
     }
     Some(prepare_query_batch(candidates, |_| None))
+}
+
+pub(crate) fn shares_distance_marginals(
+    measure: SimilarityMeasure,
+    queries: &[QueryScorer<'_>],
+) -> bool {
+    measure == SimilarityMeasure::DistanceCorrelation
+        && queries.iter().filter(|query| query.prepares_distance_candidate()).take(2).count() == 2
 }
 
 impl QueryScorer<'static> {

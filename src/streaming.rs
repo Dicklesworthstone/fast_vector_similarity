@@ -1,11 +1,14 @@
 //! Exact top-k retrieval over successive raw or prepared candidate blocks.
 
 use crate::index::persistence::SnapshotReader;
-use crate::search::{select_top_k_filtered, select_top_k_range, QueryScorer};
+use crate::search::{
+    retain_best, select_top_k_filtered, select_top_k_range, shares_distance_marginals,
+    sorted_matches, QueryScorer, RankedMatch,
+};
 use crate::{CandidateSelection, SearchError, SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
-use std::{error::Error, fmt};
+use std::{collections::BinaryHeap, error::Error, fmt};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -399,10 +402,10 @@ impl StreamingTopK {
 /// multiple queries, cosine/Pearson norms, Spearman/Hoeffding ranks, and NMI/JSD
 /// histograms are prepared once per block and reused across all queries. A
 /// sparse candidate selection prepares only selected rows, preserving their
-/// original global IDs. Other metrics read
-/// raw block rows without retaining or copying the whole block. Prepared index
-/// shards can be passed to [`Self::add_index`] without copying or re-preparing
-/// any candidate data. A single query uses the same borrowed-block scoring as
+/// original global IDs. Dense full-distance searches can reuse each candidate
+/// marginal across nonconstant queries, retaining up to 32 marginals at a time.
+/// Other metrics read raw rows directly. Prepared shards supplied through
+/// [`Self::add_index`] retain their saved representations. A single query uses the same borrowed-block scoring as
 /// [`StreamingTopK`].
 ///
 /// Results are in query order. For deterministic metrics or an explicit seed,
@@ -679,6 +682,14 @@ impl StreamingTopKMany {
             return Ok(());
         }
 
+        if shares_distance_marginals(self.measure, &self.scorers)
+            && dense_distance_scan(&self.best, rows, offset, options, exclude_indices)
+        {
+            rank_distance_block(&mut self.best, &self.scorers, k, block, offset, options.min_score);
+            self.rows_seen = next_rows;
+            return Ok(());
+        }
+
         // Only the metrics with reusable corpus preparation need an owned
         // block. For sparse selections, prepare just the eligible rows and
         // retain their original local IDs. Their sorted order also preserves
@@ -918,8 +929,16 @@ impl StreamingTopKMany {
         }
         let mut best = self.best.clone();
         let score_any = self.k != 0 && self.scorers.iter().any(|scorer| scorer.valid_query);
+        let shared_distance = score_any && shares_distance_marginals(self.measure, &self.scorers);
         visit_snapshot(snapshot, chunk_rows, self.rows_seen, options, |index, offset, options| {
             if !score_any || options.candidate_count(index.len()) == 0 {
+                return;
+            }
+            if shared_distance && dense_distance_scan(&best, index.len(), offset, options, exclude_indices) {
+                rank_distance_block(
+                    &mut best, &self.scorers, self.k, CandidateBlock::Prepared(index),
+                    offset, options.min_score,
+                );
                 return;
             }
             let query_exclusion = |query: usize| {
@@ -1080,6 +1099,68 @@ fn visit_snapshot<R: Read>(
         chunk_start = chunk_end;
     }
     snapshot.finish()
+}
+
+// Keep selected/excluded rows on the existing filtered scan. A full sorted
+// selection is equivalent to no selection. Out-of-block exclusions do not
+// prevent reuse for this block.
+fn dense_distance_scan(
+    best: &[Vec<SimilarityMatch>],
+    rows: usize,
+    offset: usize,
+    options: SearchOptions<'_>,
+    exclude_indices: Option<&[Option<usize>]>,
+) -> bool {
+    // When a small batch can use spare workers to partition a long scan, keep
+    // that parallel ranking plan rather than limiting the sweep to one task per query.
+    options.candidate_count(rows) == rows && options.exclude_index.is_none()
+        && crate::query_batch::SmallQueryPlan::new(best.len(), rows).is_none()
+        // A long sorted history is cheaper to merge with a short new block.
+        && best.iter().all(|matches| matches.len() <= rows)
+        && !exclude_indices.is_some_and(|ids| {
+            ids.iter().flatten().any(|&id| id.checked_sub(offset).is_some_and(|row| row < rows))
+        })
+}
+
+// Every query needs the candidate's same univariate marginal. Bound the
+// cache even when add_index receives an entire in-memory corpus. Each query
+// owns one heap across all sub-blocks, so k does not multiply by their count.
+fn rank_distance_block(
+    best: &mut [Vec<SimilarityMatch>],
+    scorers: &[QueryScorer<'_>],
+    k: usize,
+    block: CandidateBlock<'_>,
+    offset: usize,
+    min_score: Option<f64>,
+) {
+    const MARGINAL_BLOCK_ROWS: usize = 32;
+    // Use the previous results as the heap backing storage. Only one row
+    // needs conversion space at a time.
+    let mut heaps: Vec<BinaryHeap<_>> = best.iter_mut()
+        .map(|matches| std::mem::take(matches).into_iter().map(RankedMatch).collect())
+        .collect();
+    for start in (0..block.rows()).step_by(MARGINAL_BLOCK_ROWS) {
+        let width = (block.rows() - start).min(MARGINAL_BLOCK_ROWS);
+        let marginals: Vec<_> = (start..start + width).into_par_iter().map(|row| match block {
+            CandidateBlock::Prepared(index) => index.query_scorer(row, None).into_owned(),
+            CandidateBlock::Raw(candidates) => QueryScorer::from_owned(
+                candidates.row(row).to_owned(), SimilarityMeasure::DistanceCorrelation, None,
+            ),
+        }).collect();
+        heaps.par_iter_mut().zip(scorers).for_each(|(heap, query)| {
+            if !query.valid_query { return; }
+            for (local, candidate) in marginals.iter().enumerate() {
+                let score = query.score_prepared_distance(candidate);
+                if score.is_finite() && min_score.map_or(true, |minimum| score >= minimum) {
+                    let index = offset + start + local;
+                    retain_best(heap, RankedMatch(SimilarityMatch { index, score }), k);
+                }
+            }
+        });
+    }
+    for (result, heap) in best.iter_mut().zip(heaps) {
+        *result = sorted_matches(heap);
+    }
 }
 
 // Each scorer sees only its selected positions within this chunk. File scans

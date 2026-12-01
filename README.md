@@ -1769,6 +1769,12 @@ temporary storage; split a large query matrix into groups if needed to bound
 query and result storage. Numerical work releases the GIL. Append blocks
 sequentially to each accumulator; independent accumulators can run concurrently.
 
+For dense full-data distance-correlation searches, multiple nonconstant queries
+can share each candidate's normalization and marginal distance sums. The
+streaming ranker prepares up to 32 candidates at a time and feeds their scores
+directly into the per-query top-k heaps. This applies to raw blocks, prepared
+indexes, and saved files, including two-file retrieval with `ScoreFileTopK`.
+
 Small query batches also use spare workers to divide large candidate scans.
 The same bounded scheduling applies to dense and top-k searches on
 `SimilarityIndex`, raw and prepared streaming blocks, and saved-file searches.

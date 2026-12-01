@@ -371,3 +371,47 @@ fn adding_and_reordering_queries_does_not_change_existing_seeded_streams() {
     }
     assert_eq!(many.matches()[1], expected);
 }
+
+#[test]
+fn dense_distance_ranking_matches_scalar_scores_across_marginal_batches() {
+    use fast_vector_similarity::{SearchOptions, SimilarityIndex};
+    let metric = SimilarityMeasure::DistanceCorrelation;
+    let queries = Array2::from_shape_fn((5, 43), |(r, c)| match r {
+        0 => 5.0,
+        1 if c == 0 => f64::NAN,
+        _ => ((c * c + r * c + 9 * r) % 29) as f64 - 8.0,
+    });
+    let mut candidates = Array2::from_shape_fn((75, 43), |(r, c)| {
+        ((c * c + (r + 6) * c + 11 * r) % (17 + r % 9)) as f64 - 7.0
+    }).slice_move(s![..;-1, ..;-1]);
+    candidates.row_mut(17).fill(1.);
+    candidates[(52, 3)] = f64::INFINITY;
+    let duplicate = candidates.row(4).to_owned();
+    candidates.row_mut(40).assign(&duplicate);
+    candidates.row_mut(72).assign(&duplicate);
+
+    let prefix = candidates.slice(s![..3, ..]).to_owned();
+    let suffix = candidates.slice(s![3.., ..]).to_owned();
+    let prepared = SimilarityIndex::new(suffix.clone(), metric);
+    let mut snapshot = Vec::new();
+    prepared.write_to(&mut snapshot).unwrap();
+    let expected: Vec<_> = full_scores(&queries, &candidates, metric, 91)
+        .into_iter().map(|scores| reference(&scores, 70)).collect();
+    let options = SearchOptions { min_score: Some(0.), ..Default::default() };
+    for workers in [1, 4] {
+        let pool = ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+        pool.install(|| {
+            for mode in 0..3 {
+                let mut stream = StreamingTopKMany::new(queries.clone(), 70, metric, Some(91));
+                stream.add_block(&prefix).unwrap();
+                match mode {
+                    0 => stream.add_block_filtered(&suffix, options, None).unwrap(),
+                    1 => stream.add_index_filtered(&prepared, options, None).unwrap(),
+                    _ => stream.add_reader_filtered(&snapshot[..], 49, options, None).unwrap(),
+                }
+                assert_eq!(stream.rows_seen(), candidates.nrows());
+                assert_eq!(stream.matches(), expected, "workers={workers}, mode={mode}");
+            }
+        });
+    }
+}
