@@ -11,8 +11,10 @@ use pyo3::prelude::*;
 /// The query and each supplied block are copied from finite real-number
 /// sequences or float32/float64 buffers. Row IDs continue across blocks,
 /// including rows with undefined scores. A fixed seed makes scores independent
-/// of block boundaries. Numerical work releases the GIL; serialize add_block
-/// calls to one instance. Independent instances can execute concurrently.
+/// of block boundaries. add_index also accepts an immutable prepared index
+/// without copying or preparing its corpus again. Numerical work releases the
+/// GIL; serialize append calls to one instance. Independent instances can
+/// execute concurrently.
 #[pyclass(name = "StreamingTopK", module = "fast_vector_similarity")]
 pub(crate) struct PyStreamingTopK {
     inner: StreamingTopK,
@@ -73,6 +75,34 @@ impl PyStreamingTopK {
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
+    /// Search a prepared SimilarityIndex or CosineIndex as the next block.
+    ///
+    /// The index must use this stream's metric and dimensions. Its cached
+    /// representation is borrowed without copying or reconstructing raw rows.
+    /// Filters use index-local positions; results and seeded streams use global
+    /// row IDs after the preceding blocks. Every index row advances rows_seen.
+    /// A rejected append changes neither progress nor matches. The stream does
+    /// not retain the index, so a loaded shard can be released after this call.
+    #[pyo3(signature = (index, *, candidate_indices=None, exclude_index=None, min_score=None))]
+    fn add_index(
+        &mut self,
+        py: Python<'_>,
+        index: &PyAny,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        min_score: Option<&PyAny>,
+    ) -> PyResult<()> {
+        let index = python_index::prepared_index(index)?;
+        let selection = python_index::candidate_filter(candidate_indices, index.len())?;
+        let options = SearchOptions {
+            selection: selection.as_ref().map(python_index::CandidateFilter::selection),
+            exclude_index: python_index::optional_index(exclude_index, "exclude_index")?,
+            min_score: python_index::minimum_score(min_score)?,
+        };
+        py.allow_threads(|| self.inner.add_index_filtered(index, options))
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
     /// Return a snapshot of (original_row_id, score) pairs, best first.
     /// Equal scores use smaller row IDs; undefined scores are excluded.
     fn matches(&self, py: Python<'_>) -> Vec<(usize, f64)> {
@@ -113,8 +143,9 @@ impl PyStreamingTopK {
 /// searches. Python inputs are copied once per call before numerical work
 /// releases the GIL. Each candidate block is shared across the queries and is
 /// discarded after merging its results; the complete corpus is never retained.
-/// Serialize add_block calls to an instance. Independent instances may run
-/// concurrently.
+/// Prepared indexes can be shared directly through add_index without another
+/// corpus copy. Serialize append calls to an instance. Independent instances
+/// may run concurrently.
 #[pyclass(name = "StreamingTopKMany", module = "fast_vector_similarity")]
 pub(crate) struct PyStreamingTopKMany {
     inner: StreamingTopKMany,
@@ -192,6 +223,39 @@ impl PyStreamingTopKMany {
                 .add_block_filtered(&candidates, options, exclusions.as_deref())
         })
             .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    /// Search one prepared SimilarityIndex or CosineIndex for every query.
+    ///
+    /// The index's metric and dimensions must match. No corpus copy or
+    /// re-preparation is needed, and this call retains no reference afterward.
+    /// candidate_indices and exclude_index use index-local row positions;
+    /// exclude_indices holds one global self ID or None per query. Filters
+    /// apply before selection and only to this append. Validation precedes any
+    /// mutation even with k=0, an empty index, or an empty query batch.
+    #[pyo3(signature = (index, *, candidate_indices=None, exclude_index=None, exclude_indices=None, min_score=None))]
+    fn add_index(
+        &mut self,
+        py: Python<'_>,
+        index: &PyAny,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        exclude_indices: Option<&PyAny>,
+        min_score: Option<&PyAny>,
+    ) -> PyResult<()> {
+        let index = python_index::prepared_index(index)?;
+        let selection = python_index::candidate_filter(candidate_indices, index.len())?;
+        let options = SearchOptions {
+            selection: selection.as_ref().map(python_index::CandidateFilter::selection),
+            exclude_index: python_index::optional_index(exclude_index, "exclude_index")?,
+            min_score: python_index::minimum_score(min_score)?,
+        };
+        let exclusions = python_index::excluded_indices(exclude_indices)?;
+        py.allow_threads(|| {
+            self.inner
+                .add_index_filtered(index, options, exclusions.as_deref())
+        })
+        .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
     /// Return one best-first (original_row_id, score) list per query.

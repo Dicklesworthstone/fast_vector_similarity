@@ -958,6 +958,67 @@ exclusion-count errors use `StreamingSearchError::InvalidFilter` with the
 underlying `SearchError`; memory remains bounded by the query batch, its retained
 matches, and the current block.
 
+### Streaming saved prepared index shards
+
+Both `StreamingTopK` and `StreamingTopKMany` accept `add_index(index)` to search
+a prepared `SimilarityIndex` or `CosineIndex` as the next candidate block. This
+connects saved indexes with bounded-memory retrieval: prepare and save corpus
+shards once, then load and search one shard at a time for each query batch.
+Cached cosine norms, Spearman ranks, and NMI/JSD histograms are used directly.
+Adding an index does not reconstruct or copy its whole corpus, or repeat its
+cached preparation. Metrics that retain raw coordinates still use their usual
+per-comparison working allocations.
+
+```python
+import fast_vector_similarity as fvs
+
+# Prepare shards once. These can be written by a separate indexing process.
+fvs.SimilarityIndex([[1.0, 0.0], [0.0, 0.0]]).save("shard-0.fvs")
+fvs.SimilarityIndex([[2.0, 0.0], [-1.0, 0.0]]).save("shard-1.fvs")
+
+search = fvs.StreamingTopKMany([[1.0, 0.0], [-1.0, 0.0]], 2, seed=42)
+for path in ["shard-0.fvs", "shard-1.fvs"]:
+    shard = fvs.SimilarityIndex.load(path)
+    search.add_index(shard)
+    del shard  # the accumulator retains only its query state and best matches
+
+assert search.rows_seen == 4
+assert search.matches() == [
+    [(0, 1.0), (2, 1.0)],
+    [(3, 1.0), (0, -1.0)],
+]
+```
+
+Raw `add_block` calls and prepared `add_index` calls can be interleaved. Every
+row advances the global corpus position, including filtered-out or undefined
+rows. With deterministic measures or an explicit seed, the results match
+searching the concatenated original corpus, regardless of shard boundaries.
+In particular, randomized metrics use the **global row ID**, so searching
+separate indexes and simply merging their local results is not an equivalent
+way to preserve seeded scores.
+
+`add_index` accepts the same keyword filters as `add_block`: `candidate_indices`
+and `exclude_index` are local to the supplied shard, and `min_score` is inclusive.
+The many-query version also accepts `exclude_indices`, with one global self ID
+or `None` per query. Filters apply only to this append. The shard must have the
+stream's fixed similarity measure and dimensions; mismatches and invalid filters
+leave progress and results unchanged, even for an empty shard, `k=0`, or an
+empty query batch. A `CosineIndex` is accepted only by a cosine stream.
+
+The index remains immutable and can be shared between independent concurrent
+accumulators. Python borrows its owned Rust representation and releases the GIL
+during scoring. One append retains no reference to its shard afterward. Storage
+is the current prepared shard plus the existing query state, bounded selection
+heaps, and metric working memory; the stream never assembles the whole corpus.
+Loading a shard still reads and validates that shard's complete saved payload.
+
+Rust exposes `add_index(&SimilarityIndex)` and
+`add_index_filtered(&SimilarityIndex, SearchOptions { ... })` on `StreamingTopK`.
+The many-query filtered method also takes the optional slice of global self IDs.
+Use `cosine_index.as_ref()` to borrow a `CosineIndex` as a `SimilarityIndex`.
+Metric mismatches return `StreamingSearchError::IndexMeasureMismatch`; dimension,
+filter, and row-count errors keep the existing streaming error types.
+
 ### Filtered retrieval and self-neighbor exclusion
 
 Search an eligible subset of an existing corpus without copying its rows or

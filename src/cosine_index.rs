@@ -24,6 +24,15 @@ pub struct CosineIndex {
     inner: SimilarityIndex,
 }
 
+/// Borrow the shared prepared corpus, for example to search saved cosine
+/// shards with [`crate::StreamingTopK::add_index`]. No coordinates are copied
+/// or normalized again, and the cosine index remains immutable.
+impl AsRef<SimilarityIndex> for CosineIndex {
+    fn as_ref(&self) -> &SimilarityIndex {
+        &self.inner
+    }
+}
+
 impl CosineIndex {
     /// Copy and prepare the matrix's logical rows, including nonstandard
     /// layouts. Storage is O(rows * dimensions), plus one norm per row.

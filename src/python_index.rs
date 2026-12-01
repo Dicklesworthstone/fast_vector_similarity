@@ -6,7 +6,7 @@ use crate::{
 };
 use ndarray::{Array1, Array2};
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyAttributeError, PyValueError};
+use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyComplex, PyFloat, PyLong};
 use std::io;
@@ -541,6 +541,23 @@ fn query_vector(
 #[pyclass(name = "SimilarityIndex", module = "fast_vector_similarity", frozen)]
 pub(crate) struct PySimilarityIndex {
     inner: SimilarityIndex,
+}
+
+// Both classes are frozen and own their complete Rust representation. Borrow
+// it directly while the Python argument keeps its owner alive; a shared Rust
+// reference can then cross allow_threads without retaining a GIL-bound guard.
+// This deliberately does not accept arbitrary array-like objects or rebuild an
+// index from a serialized snapshot.
+pub(crate) fn prepared_index(value: &PyAny) -> PyResult<&SimilarityIndex> {
+    if let Ok(index) = value.downcast::<PyCell<PySimilarityIndex>>() {
+        return Ok(&index.get().inner);
+    }
+    if let Ok(index) = value.downcast::<PyCell<PyCosineIndex>>() {
+        return Ok(index.get().inner.as_ref());
+    }
+    Err(PyTypeError::new_err(
+        "index must be a SimilarityIndex or CosineIndex",
+    ))
 }
 
 #[pymethods]

@@ -1,4 +1,4 @@
-//! Exact top-k retrieval over successive contiguous candidate blocks.
+//! Exact top-k retrieval over successive raw or prepared candidate blocks.
 
 use crate::search::{select_top_k_filtered, QueryScorer};
 use crate::{SearchError, SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
@@ -10,6 +10,10 @@ use std::{error::Error, fmt};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StreamingSearchError {
     BlockDimensionMismatch { expected: usize, actual: usize },
+    IndexMeasureMismatch {
+        expected: SimilarityMeasure,
+        actual: SimilarityMeasure,
+    },
     RowCountOverflow { rows_seen: usize, block_rows: usize },
     InvalidFilter(SearchError),
 }
@@ -20,6 +24,10 @@ impl fmt::Display for StreamingSearchError {
             Self::BlockDimensionMismatch { expected, actual } => write!(
                 formatter,
                 "candidate block has {actual} coordinates per row; expected {expected}"
+            ),
+            Self::IndexMeasureMismatch { expected, actual } => write!(
+                formatter,
+                "candidate index uses {actual}; expected {expected}"
             ),
             Self::RowCountOverflow {
                 rows_seen,
@@ -42,13 +50,64 @@ impl Error for StreamingSearchError {
     }
 }
 
+// Both raw blocks and persisted/prepared shards share validation, selection,
+// global row numbering and merging. An index is never copied or reconstructed.
+#[derive(Clone, Copy)]
+enum CandidateBlock<'a> {
+    Raw(&'a Array2<f64>),
+    Prepared(&'a SimilarityIndex),
+}
+
+impl CandidateBlock<'_> {
+    fn rows(self) -> usize {
+        match self {
+            Self::Raw(candidates) => candidates.nrows(),
+            Self::Prepared(index) => index.len(),
+        }
+    }
+
+    fn validate_schema(
+        self,
+        dimensions: usize,
+        measure: SimilarityMeasure,
+    ) -> Result<(), StreamingSearchError> {
+        let actual = match self {
+            Self::Raw(candidates) => candidates.ncols(),
+            Self::Prepared(index) => index.dimensions(),
+        };
+        if actual != dimensions {
+            return Err(StreamingSearchError::BlockDimensionMismatch {
+                expected: dimensions,
+                actual,
+            });
+        }
+        if let Self::Prepared(index) = self {
+            if index.measure() != measure {
+                return Err(StreamingSearchError::IndexMeasureMismatch {
+                    expected: measure,
+                    actual: index.measure(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn score(self, scorer: &QueryScorer<'_>, index: usize, row_id: usize) -> f64 {
+        match self {
+            Self::Raw(candidates) => scorer.score(row_id, candidates.row(index), None),
+            Self::Prepared(prepared) => prepared.score_with_row_id(scorer, index, row_id),
+        }
+    }
+}
+
 /// Incremental exact top-k search without retaining the candidate corpus.
 ///
 /// Each added block continues the same logical corpus. Row IDs are zero-based
 /// positions in the concatenation of all accepted blocks, including rows whose
 /// scores are undefined. Empty blocks do not advance those IDs. The query is
 /// owned, with cosine or Spearman preparation performed once for the stream.
-/// Blocks are borrowed only for the duration of [`Self::add_block`].
+/// Raw blocks or prepared indexes are borrowed only for the duration of each
+/// [`Self::add_block`] or [`Self::add_index`] call.
 ///
 /// With deterministic measures or an explicit seed, results equal searching the
 /// concatenated corpus in one call, independent of block boundaries and Rayon
@@ -126,22 +185,52 @@ impl StreamingTopK {
         candidates: &Array2<f64>,
         options: SearchOptions<'_>,
     ) -> Result<(), StreamingSearchError> {
-        if candidates.ncols() != self.dimensions {
-            return Err(StreamingSearchError::BlockDimensionMismatch {
-                expected: self.dimensions,
-                actual: candidates.ncols(),
-            });
-        }
+        self.add_block_inner(CandidateBlock::Raw(candidates), options)
+    }
+
+    /// Scan a prepared index as the next contiguous shard of the corpus.
+    ///
+    /// The index must have this stream's measure and query dimension. Cached
+    /// norms, ranks and histograms are used directly, including after loading
+    /// an index snapshot; no raw vectors are needed or reconstructed. The
+    /// index is borrowed only for this call and may be released afterward.
+    ///
+    /// Shard-local row zero receives global ID [`Self::rows_seen`]. Scores and
+    /// ties use the same global IDs as raw blocks, so raw and prepared blocks
+    /// can be freely interleaved without changing seeded results. Empty shards
+    /// consume no IDs. Validation still occurs for k = 0 or undefined queries,
+    /// and a rejected shard leaves the stream unchanged.
+    pub fn add_index(&mut self, index: &SimilarityIndex) -> Result<(), StreamingSearchError> {
+        self.add_index_filtered(index, SearchOptions::default())
+    }
+
+    /// Scan eligible rows from a prepared shard without copying its data.
+    ///
+    /// Filters use shard-local row IDs, exactly as block-local filters in
+    /// [`Self::add_block_filtered`]. The selection must have `index.len()` as
+    /// its corpus length. All rows advance global IDs, even when excluded or
+    /// undefined, and options affect only this shard. Schema, filters and
+    /// cumulative row limits are validated before any mutation or early return.
+    pub fn add_index_filtered(
+        &mut self,
+        index: &SimilarityIndex,
+        options: SearchOptions<'_>,
+    ) -> Result<(), StreamingSearchError> {
+        self.add_block_inner(CandidateBlock::Prepared(index), options)
+    }
+
+    fn add_block_inner(
+        &mut self,
+        block: CandidateBlock<'_>,
+        options: SearchOptions<'_>,
+    ) -> Result<(), StreamingSearchError> {
+        block.validate_schema(self.dimensions, self.measure)?;
+        let rows = block.rows();
         options
-            .validate(candidates.nrows())
+            .validate(rows)
             .map_err(StreamingSearchError::InvalidFilter)?;
-        let next_rows = self.rows_seen.checked_add(candidates.nrows()).ok_or(
-            StreamingSearchError::RowCountOverflow {
-                rows_seen: self.rows_seen,
-                block_rows: candidates.nrows(),
-            },
-        )?;
-        if options.candidate_count(candidates.nrows()) == 0
+        let next_rows = validate_row_count(rows, self.rows_seen)?;
+        if options.candidate_count(rows) == 0
             || self.k == 0
             || !self.scorer.valid_query
         {
@@ -151,9 +240,8 @@ impl StreamingTopK {
 
         let offset = self.rows_seen;
         let mut block_best =
-            select_top_k_filtered(candidates.nrows(), self.k, true, options, None, |index| {
-                self.scorer
-                    .score(offset + index, candidates.row(index), None)
+            select_top_k_filtered(rows, self.k, true, options, None, |index| {
+                block.score(&self.scorer, index, offset + index)
             });
         for entry in &mut block_best {
             entry.index += offset;
@@ -203,8 +291,10 @@ impl StreamingTopK {
 /// query, so a disk-backed or generated corpus need only be read once. For
 /// multiple queries, cosine norms, Spearman ranks, and NMI/JSD histograms are
 /// prepared once per block and reused across all queries. Other metrics read
-/// raw block rows without retaining or copying the whole block. A single query
-/// uses the same borrowed-block scoring as [`StreamingTopK`].
+/// raw block rows without retaining or copying the whole block. Prepared index
+/// shards can be passed to [`Self::add_index`] without copying or re-preparing
+/// any candidate data. A single query uses the same borrowed-block scoring as
+/// [`StreamingTopK`].
 ///
 /// Results are in query order. For deterministic metrics or an explicit seed,
 /// each result exactly matches a separate [`StreamingTopK`] over the same
@@ -299,14 +389,52 @@ impl StreamingTopKMany {
         options: SearchOptions<'_>,
         exclude_indices: Option<&[Option<usize>]>,
     ) -> Result<(), StreamingSearchError> {
-        if candidates.ncols() != self.dimensions {
-            return Err(StreamingSearchError::BlockDimensionMismatch {
-                expected: self.dimensions,
-                actual: candidates.ncols(),
-            });
-        }
+        self.add_block_inner(CandidateBlock::Raw(candidates), options, exclude_indices)
+    }
+
+    /// Scan a prepared index as the next shared shard for every query.
+    ///
+    /// The index must use this stream's fixed measure and dimension. Cached
+    /// candidate preparation is borrowed directly, so a loaded shard can serve
+    /// every query without raw vectors or a second candidate representation.
+    /// No index data is retained after this call.
+    ///
+    /// Raw blocks and prepared shards may be interleaved. All rows receive
+    /// contiguous global IDs in append order; seeded scores, undefined rows
+    /// and ties behave exactly as in [`Self::add_block`]. A rejected shard
+    /// leaves every result and rows_seen unchanged, including with no queries,
+    /// k = 0, or undefined queries.
+    pub fn add_index(&mut self, index: &SimilarityIndex) -> Result<(), StreamingSearchError> {
+        self.add_index_filtered(index, SearchOptions::default(), None)
+    }
+
+    /// Filter and rank a prepared shard for every query without copying it.
+    ///
+    /// Shared selection and exclusion use shard-local IDs; per-query
+    /// `exclude_indices` use global corpus IDs, exactly as in
+    /// [`Self::add_block_filtered`]. IDs outside this shard are ignored. Every
+    /// supplied row advances the global count, and filters apply only to this
+    /// append. Schema, filters, exclusion counts and row limits are validated
+    /// before any mutation, including when no score evaluation is needed.
+    pub fn add_index_filtered(
+        &mut self,
+        index: &SimilarityIndex,
+        options: SearchOptions<'_>,
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> Result<(), StreamingSearchError> {
+        self.add_block_inner(CandidateBlock::Prepared(index), options, exclude_indices)
+    }
+
+    fn add_block_inner(
+        &mut self,
+        block: CandidateBlock<'_>,
+        options: SearchOptions<'_>,
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> Result<(), StreamingSearchError> {
+        block.validate_schema(self.dimensions, self.measure)?;
+        let rows = block.rows();
         options
-            .validate(candidates.nrows())
+            .validate(rows)
             .map_err(StreamingSearchError::InvalidFilter)?;
         if let Some(excluded) = exclude_indices {
             if excluded.len() != self.len() {
@@ -318,8 +446,8 @@ impl StreamingTopKMany {
                 ));
             }
         }
-        let next_rows = validate_block(candidates, self.dimensions, self.rows_seen)?;
-        if options.candidate_count(candidates.nrows()) == 0
+        let next_rows = validate_row_count(rows, self.rows_seen)?;
+        if options.candidate_count(rows) == 0
             || self.k == 0
             || !self.scorers.iter().any(|scorer| scorer.valid_query)
         {
@@ -333,17 +461,17 @@ impl StreamingTopKMany {
             exclude_indices
                 .and_then(|excluded| excluded[query_index])
                 .and_then(|global| global.checked_sub(offset))
-                .filter(|&local| local < candidates.nrows())
+                .filter(|&local| local < rows)
         };
         if self.len() == 1 {
             let scorer = &self.scorers[0];
             let mut block_best = select_top_k_filtered(
-                candidates.nrows(),
+                rows,
                 k,
                 true,
                 options,
                 query_exclusion(0),
-                |index| scorer.score(offset + index, candidates.row(index), None),
+                |index| block.score(scorer, index, offset + index),
             );
             for entry in &mut block_best {
                 entry.index += offset;
@@ -356,11 +484,11 @@ impl StreamingTopKMany {
         // Only the metrics with reusable corpus preparation need an owned
         // block. Raw metrics can borrow rows, avoiding an otherwise redundant
         // matrix copy. No block representation survives this call.
-        let prepared = match self.measure {
-            SimilarityMeasure::CosineSimilarity
+        let prepared = match (block, self.measure) {
+            (CandidateBlock::Raw(candidates), SimilarityMeasure::CosineSimilarity
             | SimilarityMeasure::SpearmanRho
             | SimilarityMeasure::NormalizedMutualInformation
-            | SimilarityMeasure::JensenShannonDependencyMeasure => {
+            | SimilarityMeasure::JensenShannonDependencyMeasure) => {
                 // Copy only logical coordinates. A sliced owned array may
                 // retain a much larger backing allocation than this block.
                 let owned =
@@ -370,6 +498,7 @@ impl StreamingTopKMany {
             }
             _ => None,
         };
+        let block = prepared.as_ref().map_or(block, CandidateBlock::Prepared);
         let workers = rayon::current_num_threads().min(self.len());
         let chunk_rows = self.len() / workers + usize::from(self.len() % workers != 0);
         self.best
@@ -386,17 +515,12 @@ impl StreamingTopKMany {
                     // Corpus scanning is sequential inside each bounded
                     // query chunk; nested worker-sized heaps are unnecessary.
                     let mut block_best = select_top_k_filtered(
-                        candidates.nrows(),
+                        rows,
                         k,
                         false,
                         options,
                         query_exclusion(chunk * chunk_rows + within_chunk),
-                        |index| {
-                            prepared.as_ref().map_or_else(
-                                || scorer.score(offset + index, candidates.row(index), None),
-                                |prepared| prepared.score_with_row_id(scorer, index, offset + index),
-                            )
-                        },
+                        |index| block.score(scorer, index, offset + index),
                     );
                     for entry in &mut block_best {
                         entry.index += offset;
@@ -450,22 +574,12 @@ impl StreamingTopKMany {
     }
 }
 
-fn validate_block(
-    candidates: &Array2<f64>,
-    dimensions: usize,
-    rows_seen: usize,
-) -> Result<usize, StreamingSearchError> {
-    if candidates.ncols() != dimensions {
-        return Err(StreamingSearchError::BlockDimensionMismatch {
-            expected: dimensions,
-            actual: candidates.ncols(),
-        });
-    }
+fn validate_row_count(block_rows: usize, rows_seen: usize) -> Result<usize, StreamingSearchError> {
     rows_seen
-        .checked_add(candidates.nrows())
+        .checked_add(block_rows)
         .ok_or(StreamingSearchError::RowCountOverflow {
             rows_seen,
-            block_rows: candidates.nrows(),
+            block_rows,
         })
 }
 
@@ -497,7 +611,7 @@ fn merge_best(
 #[cfg(test)]
 mod tests {
     use super::{StreamingSearchError, StreamingTopK, StreamingTopKMany};
-    use crate::{SearchOptions, SimilarityMeasure};
+    use crate::{SearchOptions, SimilarityIndex, SimilarityMeasure};
     use ndarray::{array, Array2};
 
     #[test]
@@ -514,6 +628,16 @@ mod tests {
             let previous = stream.matches().to_vec();
             assert_eq!(
                 stream.add_block(&array![[1.0, 2.0]]).unwrap_err(),
+                StreamingSearchError::RowCountOverflow {
+                    rows_seen: usize::MAX,
+                    block_rows: 1,
+                }
+            );
+            assert_eq!(stream.rows_seen(), usize::MAX);
+            assert_eq!(stream.matches(), previous);
+            let index = SimilarityIndex::new(array![[1.0, 2.0]], stream.measure());
+            assert_eq!(
+                stream.add_index(&index).unwrap_err(),
                 StreamingSearchError::RowCountOverflow {
                     rows_seen: usize::MAX,
                     block_rows: 1,
@@ -568,6 +692,16 @@ mod tests {
                 let previous = stream.matches().to_vec();
                 assert_eq!(
                     stream.add_block(&array![[1.0, 2.0]]).unwrap_err(),
+                    StreamingSearchError::RowCountOverflow {
+                        rows_seen: usize::MAX,
+                        block_rows: 1,
+                    }
+                );
+                assert_eq!(stream.rows_seen(), usize::MAX);
+                assert_eq!(stream.matches(), previous);
+                let index = SimilarityIndex::new(array![[1.0, 2.0]], stream.measure());
+                assert_eq!(
+                    stream.add_index(&index).unwrap_err(),
                     StreamingSearchError::RowCountOverflow {
                         rows_seen: usize::MAX,
                         block_rows: 1,
@@ -642,6 +776,37 @@ mod tests {
                 Err(StreamingSearchError::RowCountOverflow { rows_seen: usize::MAX, block_rows: 3 }));
             assert_eq!(filtered.rows_seen(), usize::MAX);
             assert_eq!(filtered.matches(), before);
+        }
+    }
+
+    #[test]
+    fn prepared_shards_keep_the_last_global_ids_and_query_exclusions() {
+        let queries = array![[1.0, 0.0, 2.0, 4.0, 2.0], [3.0, 1.0, 4.0, 2.0, 0.0]];
+        let rows = array![
+            [1.0, 0.0, 2.0, 4.0, 2.0],
+            [3.0, 1.0, 4.0, 2.0, 0.0],
+            [1.0, 0.0, 2.0, 4.0, 2.0],
+        ];
+        let exclusions = [Some(usize::MAX - 2), Some(0)];
+        for measure in SimilarityMeasure::ALL {
+            let index = SimilarityIndex::new(rows.clone(), measure);
+            let mut many = StreamingTopKMany::new(queries.clone(), 3, measure, Some(42));
+            many.rows_seen = usize::MAX - 3;
+            many.add_index_filtered(&index, SearchOptions::default(), Some(&exclusions)).unwrap();
+            assert_eq!(many.rows_seen(), usize::MAX);
+            for (query_index, query) in queries.rows().into_iter().enumerate() {
+                let mut raw = StreamingTopK::new(query.to_owned(), 3, measure, Some(42));
+                raw.rows_seen = usize::MAX - 3;
+                raw.add_block(&rows).unwrap();
+                let mut prepared = StreamingTopK::new(query.to_owned(), 3, measure, Some(42));
+                prepared.rows_seen = usize::MAX - 3;
+                prepared.add_index(&index).unwrap();
+                assert_eq!(prepared.matches(), raw.matches());
+                let expected: Vec<_> = raw.matches().iter().copied()
+                    .filter(|entry| Some(entry.index) != exclusions[query_index]).collect();
+                assert_eq!(many.matches()[query_index], expected);
+                assert!(prepared.matches().iter().all(|entry| entry.index >= usize::MAX - 3));
+            }
         }
     }
 }
