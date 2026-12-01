@@ -436,6 +436,60 @@ overhead. Work is divided by pair count to balance the parallel scan, with a
 bounded number of live query preparations. Rust exposes both functions with
 the same arguments as the square versions and returns `Vec<f64>`.
 
+#### Bounded pairwise chunks for large outputs
+
+`pairwise_similarity_chunks` and `pairwise_distances_chunks` return a
+`PairwiseChunks` iterator. Each iteration yields `(offset, values)`, where
+`values` is a list of at most `chunk_size` floats and `offset` is its position
+in the complete condensed result. The default chunk size is 65,536. Consume or
+write each chunk before requesting the next to avoid retaining the complete
+quadratic output.
+
+```python
+import numpy as np
+import fast_vector_similarity as fvs
+
+# candidates is your matrix of row vectors.
+chunks = fvs.pairwise_distances_chunks(
+    candidates, "cosine_similarity", seed=42, chunk_size=65_536,
+)
+if chunks.total_pairs:  # Empty and singleton corpora yield no pairs.
+    output = np.memmap(
+        "distances.f64", mode="w+", dtype=np.float64,
+        shape=(chunks.total_pairs,),
+    )
+    for offset, values in chunks:
+        output[offset:offset + len(values)] = values
+    output.flush()
+    del output
+```
+
+For an explicit seed, concatenating the chunks gives exactly the corresponding
+`*_condensed` result, independently of chunk size and worker count. An omitted
+seed is chosen once per iterator. Diagonal entries are omitted, undefined
+values remain `NaN`, and distance values retain the score-complement
+interpretation described above. The iterator exposes read-only `total_pairs`,
+`offset` (the next condensed position), and `chunk_size` properties.
+
+Input is validated and copied when the iterator is created, so later caller
+mutations do not change its results. The original coordinates and a prepared
+corpus are retained in Rust; preparation runs once, and both preparation and
+each `next()` release the GIL. The corpus must still fit in memory. Resident
+storage is O(rows × dimensions + chunk_size), plus metric working storage.
+Previously returned chunks are not retained by the iterator. Stopping early
+avoids scoring the remaining pairs. Computing all pairs still takes quadratic
+work in the number of rows, and consumers that collect all chunks or build a
+complete matrix still need quadratic output storage.
+
+Rust exposes the same `pairwise_similarity_chunks` and
+`pairwise_distances_chunks` factories. They take ownership of an
+`Array2<f64>` followed by the measure, optional seed, and chunk size, and
+return `Result<PairwiseChunks, PairwiseChunksError>`. The iterator yields
+`(usize, Vec<f64>)`, implements `ExactSizeIterator` and `FusedIterator`,
+and rejects zero/oversized chunks or a pair count that cannot fit in `usize`
+before preparing the corpus.
+
+
 ### Reusable cosine index and native array inputs
 
 For repeated queries over the same embeddings, construct a `CosineIndex` once.

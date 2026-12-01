@@ -1,9 +1,11 @@
-//! Native Python square matrices using the shared validated array boundary.
+//! Native Python pairwise matrices and bounded iterators.
 
 use crate::{pairwise_distances as distances, pairwise_similarity as similarities};
 use crate::{
+    pairwise_distances_chunks as chunked_distances,
     pairwise_distances_condensed as condensed_distances,
-    pairwise_similarity_condensed as condensed_similarities,
+    pairwise_similarity_chunks as chunked_similarities,
+    pairwise_similarity_condensed as condensed_similarities, PairwiseChunks, PairwiseChunksError,
 };
 use crate::{python_index, python_stats, SimilarityMeasure};
 use ndarray::Array2;
@@ -42,7 +44,10 @@ pub(crate) fn pairwise_similarity(
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
     let seed = python_stats::seed(seed)?;
     let candidates = python_index::matrix(py, candidates, "candidates", None)?;
-    into_python(py, py.allow_threads(|| similarities(&candidates, measure, seed)))
+    into_python(
+        py,
+        py.allow_threads(|| similarities(&candidates, measure, seed)),
+    )
 }
 
 /// Symmetric score-complement dissimilarities for precomputed clustering.
@@ -67,7 +72,10 @@ pub(crate) fn pairwise_distances(
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
     let seed = python_stats::seed(seed)?;
     let candidates = python_index::matrix(py, candidates, "candidates", None)?;
-    into_python(py, py.allow_threads(|| distances(&candidates, measure, seed)))
+    into_python(
+        py,
+        py.allow_threads(|| distances(&candidates, measure, seed)),
+    )
 }
 
 /// Distinct-pair similarities in condensed upper-triangle order.
@@ -112,4 +120,138 @@ pub(crate) fn pairwise_distances_condensed(
     let seed = python_stats::seed(seed)?;
     let candidates = python_index::matrix(py, candidates, "candidates", None)?;
     Ok(py.allow_threads(|| condensed_distances(&candidates, measure, seed)))
+}
+
+/// Bounded condensed pair chunks, created by the pairwise_*_chunks functions.
+///
+/// Iteration yields (offset, values), with a fresh list of at most chunk_size
+/// floats. Offsets are positions in the complete condensed result. The owned
+/// corpus is prepared once, so later changes to the source object have no
+/// effect. Previously returned lists are never retained by this iterator.
+/// Preparation and each next() release the GIL during numerical work.
+#[pyclass(name = "PairwiseChunks", module = "fast_vector_similarity")]
+pub(crate) struct PyPairwiseChunks {
+    inner: PairwiseChunks,
+}
+
+#[pymethods]
+impl PyPairwiseChunks {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> Option<(usize, Vec<f64>)> {
+        py.allow_threads(|| self.inner.next())
+    }
+
+    /// Number of pairs in the complete condensed result.
+    #[getter]
+    fn total_pairs(&self) -> usize {
+        self.inner.total_pairs()
+    }
+
+    /// Position of the next chunk; total_pairs after exhaustion.
+    #[getter]
+    fn offset(&self) -> usize {
+        self.inner.offset()
+    }
+
+    /// Maximum number of values returned per iteration.
+    #[getter]
+    fn chunk_size(&self) -> usize {
+        self.inner.chunk_size()
+    }
+}
+
+// A typed default preserves the public chunk_size=65536 signature while
+// rejecting booleans, floats, complex numbers, and invalid NumPy scalars.
+pub(crate) struct ChunkSize(usize);
+
+impl<'py> FromPyObject<'py> for ChunkSize {
+    fn extract(value: &'py PyAny) -> PyResult<Self> {
+        let size = python_index::nonnegative_size(value, "chunk_size")?;
+        if size == 0 {
+            return Err(PyValueError::new_err(
+                PairwiseChunksError::ZeroChunkSize.to_string(),
+            ));
+        }
+        if size > isize::MAX as usize / std::mem::size_of::<f64>() {
+            return Err(PyValueError::new_err(
+                PairwiseChunksError::ChunkSizeOverflow.to_string(),
+            ));
+        }
+        Ok(Self(size))
+    }
+}
+
+fn chunks(
+    py: Python<'_>,
+    candidates: &PyAny,
+    similarity_measure: &str,
+    seed: Option<&PyAny>,
+    chunk_size: ChunkSize,
+    distances: bool,
+) -> PyResult<PyPairwiseChunks> {
+    let measure = similarity_measure
+        .parse::<SimilarityMeasure>()
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let seed = python_stats::seed(seed)?;
+    let candidates = python_index::matrix(py, candidates, "candidates", None)?;
+    let inner = py
+        .allow_threads(|| {
+            if distances {
+                chunked_distances(candidates, measure, seed, chunk_size.0)
+            } else {
+                chunked_similarities(candidates, measure, seed, chunk_size.0)
+            }
+        })
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(PyPairwiseChunks { inner })
+}
+
+/// Stream similarities as (offset, values) chunks in condensed order.
+///
+/// At most chunk_size values are computed and returned by each next() call;
+/// the default is 65536. Values exactly match pairwise_similarity_condensed
+/// for an explicit seed, independently of chunk size and worker count. The
+/// root seed is chosen once when omitted. Diagonal entries are omitted and
+/// undefined scores remain NaN. The input is copied and validated immediately,
+/// then prepared once. Memory holds the original and prepared corpus plus one
+/// chunk and metric scratch space, without a complete quadratic output.
+#[pyfunction]
+#[pyo3(signature = (candidates, similarity_measure = "cosine_similarity", *, seed = None, chunk_size = ChunkSize(65_536)))]
+#[pyo3(
+    text_signature = "(candidates, similarity_measure='cosine_similarity', *, seed=None, chunk_size=65536)"
+)]
+pub(crate) fn pairwise_similarity_chunks(
+    py: Python<'_>,
+    candidates: &PyAny,
+    similarity_measure: &str,
+    seed: Option<&PyAny>,
+    chunk_size: ChunkSize,
+) -> PyResult<PyPairwiseChunks> {
+    chunks(py, candidates, similarity_measure, seed, chunk_size, false)
+}
+
+/// Stream score-complement dissimilarities as bounded (offset, values) chunks.
+///
+/// Values exactly match pairwise_distances_condensed for an explicit seed.
+/// Each list contains at most chunk_size values in SciPy condensed order,
+/// with no diagonal. Undefined scores remain NaN; score complements need not
+/// satisfy metric axioms. Ownership, validation, seeding, and memory bounds
+/// follow pairwise_similarity_chunks. Each chunk can be consumed or written
+/// to disk before the next is requested.
+#[pyfunction]
+#[pyo3(signature = (candidates, similarity_measure = "cosine_similarity", *, seed = None, chunk_size = ChunkSize(65_536)))]
+#[pyo3(
+    text_signature = "(candidates, similarity_measure='cosine_similarity', *, seed=None, chunk_size=65536)"
+)]
+pub(crate) fn pairwise_distances_chunks(
+    py: Python<'_>,
+    candidates: &PyAny,
+    similarity_measure: &str,
+    seed: Option<&PyAny>,
+    chunk_size: ChunkSize,
+) -> PyResult<PyPairwiseChunks> {
+    chunks(py, candidates, similarity_measure, seed, chunk_size, true)
 }
