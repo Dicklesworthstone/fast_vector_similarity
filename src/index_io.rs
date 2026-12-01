@@ -49,6 +49,10 @@ pub use file_top_k::pairwise_top_k_file;
 mod file_edges;
 pub use file_edges::{PairwiseFileEdges, SimilarityEdge};
 
+#[path = "connected_components.rs"]
+mod components;
+pub use components::connected_components_file;
+
 #[path = "threshold_edges.rs"]
 mod threshold_edges;
 

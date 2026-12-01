@@ -81,6 +81,27 @@ pub fn dbscan_file(
             "min_score must be finite and min_samples must be positive"));
     }
     validate_block_rows(block_rows)?;
+    if min_samples == 1 {
+        // Every row is a core row. The specialized threshold-component scan
+        // keeps sparse state, can finish as soon as all rows are connected,
+        // and validates before returning labels. Preserve DBSCAN's compact
+        // cluster IDs by remapping canonical representatives in row order.
+        let labels = super::connected_components_file(path, min_score, seed, block_rows)?;
+        let mut compact = Vec::new();
+        compact.try_reserve_exact(labels.len()).map_err(super::allocation)?;
+        let mut next = 0;
+        for (row, representative) in labels.into_iter().enumerate() {
+            let label = if representative == row {
+                let label = next;
+                next += 1;
+                label
+            } else {
+                compact[representative]
+            };
+            compact.push(label);
+        }
+        return Ok(compact);
+    }
     let (mut source, reader) = PinnedSnapshot::open(path)?;
     // Validate the schema, all rows, checksum and EOF before allocating by
     // row count. The cloned source in each tile pass carries this hash.

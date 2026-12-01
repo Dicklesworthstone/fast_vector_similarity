@@ -864,6 +864,62 @@ incur no pair scoring. Exhaustion and `finish()` validate the full snapshot,
 including for an empty range. In Rust, pass a range such as `4000..6000`
 or `4000..` as the final argument to `PairwiseFileTopK::open_range`.
 
+#### Grouping duplicates by threshold connectivity
+
+`connected_components_file` turns a saved index into native similarity groups
+without materializing its full score matrix or edge graph. Two distinct rows
+are connected when their finite pairwise similarity meets an inclusive
+threshold. The result contains one integer label per original row; each label
+is the smallest row ID in that connected component.
+
+```python
+import fast_vector_similarity as fvs
+
+labels = fvs.connected_components_file(
+    "embeddings.fvs", min_score=0.9, seed=42, block_rows=128,
+)
+
+# Keep the first original row from each connected group.
+representative_rows = [row for row, label in enumerate(labels) if row == label]
+duplicate_count = len(labels) - len(representative_rows)
+```
+
+Connectivity is transitive, also called single linkage. If A matches B and B
+matches C, all three receive the same label even when A's direct similarity
+to C is below the threshold. For example, labels `[0, 0, 0, 3, 3, 5]` describe
+groups `{0, 1, 2}`, `{3, 4}`, and `{5}`. Labels follow snapshot row order and
+need not be consecutive. Isolated rows, including rows with only undefined
+similarities, label themselves; an empty snapshot returns an empty list.
+
+All nine similarity measures and legacy Hoeffding snapshots are supported.
+The threshold must be finite and uses the selected metric's score scale.
+Pass an explicit seed to reproduce sampled pairwise statistics across runs
+and block sizes. The result matches connected components of
+`index.pairwise_similarity(seed=seed)` after applying the same finite, inclusive
+threshold. `block_rows` defaults to 128 and must be positive.
+
+The native implementation streams bounded edge chunks into a union-find
+structure. With `n` rows, `d` coordinates, and block size `b`, storage is
+O(n + b × d + b²), plus metric scratch space and Python object overhead. The
+returned labels and component state must fit in memory, while the complete
+corpus and graph may exceed it. General-case scoring is still quadratic. Once
+every row belongs to one component, remaining scores cannot change the labels,
+so the implementation skips those calculations and validates the remaining
+input directly.
+
+Labels are returned only after the complete pinned snapshot passes checksum,
+exact EOF, and consistency checks. Corrupt inputs raise an error without
+returning partial groups. Component storage grows from decoded edges, and the
+final label allocation occurs after validation. File I/O, numerical work, and
+component construction release the GIL. The labels can be passed directly to
+the saved-index silhouette functions when the resulting grouping meets their
+cluster-count and finite-distance requirements.
+
+Rust exposes `connected_components_file(path, min_score, seed, block_rows)`
+with an `io::Result<Vec<usize>>` result and the same semantics.
+`dbscan_file(..., min_samples=1)` uses this same component scan, then remaps
+representative IDs to its usual consecutive cluster labels.
+
 #### Streaming complete similarity-threshold graphs
 
 `PairwiseFileEdges` emits **every** unordered pair whose finite similarity
