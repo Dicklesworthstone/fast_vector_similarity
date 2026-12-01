@@ -25,6 +25,14 @@ fn validate_block_sizes(query_rows: usize, candidate_rows: usize) -> io::Result<
             "query_block_rows and candidate_block_rows must be positive",
         ));
     }
+    Ok(())
+}
+
+#[path = "score_file_top_k.rs"]
+mod ranked;
+pub use ranked::ScoreFileTopK;
+
+fn validate_tile_size(query_rows: usize, candidate_rows: usize) -> io::Result<()> {
     if query_rows.checked_mul(candidate_rows)
         .filter(|&values| values <= isize::MAX as usize / std::mem::size_of::<f64>())
         .is_none()
@@ -100,6 +108,17 @@ impl ScoreFileTiles {
     /// compatibility is checked even for empty corpora. No row or tile storage
     /// is preallocated from untrusted snapshot header counts.
     pub fn open(
+        query_path: impl AsRef<Path>,
+        candidate_path: impl AsRef<Path>,
+        seed: Option<u64>,
+        query_block_rows: usize,
+        candidate_block_rows: usize,
+    ) -> io::Result<Self> {
+        validate_tile_size(query_block_rows, candidate_block_rows)?;
+        Self::open_sources(query_path, candidate_path, seed, query_block_rows, candidate_block_rows)
+    }
+
+    fn open_sources(
         query_path: impl AsRef<Path>,
         candidate_path: impl AsRef<Path>,
         seed: Option<u64>,
@@ -228,42 +247,54 @@ impl ScoreFileTiles {
         self.state = State::Validated;
     }
 
+    fn read_query_block(&mut self, rows: usize) -> io::Result<SimilarityIndex> {
+        let reader = self.queries.as_mut().expect("query rows remain unread");
+        let query = reader.read_chunk(rows)?;
+        self.query_offset = self.next_query_offset;
+        self.next_query_offset += query.len();
+        if reader.remaining_rows() == 0 {
+            let snapshot = self.queries.take().expect("query pass just completed");
+            self.query_source.as_mut().expect("open query source").validate_pass(snapshot)?;
+        }
+        Ok(query)
+    }
+
+    fn start_candidate_pass(&mut self) -> io::Result<()> {
+        if self.candidates.is_none() {
+            self.candidates = Some(self.candidate_source.as_ref().expect("open candidate source").reader()?);
+        }
+        self.candidate_offset = 0;
+        Ok(())
+    }
+
+    fn read_candidate_block(&mut self) -> io::Result<SimilarityIndex> {
+        let reader = self.candidates.as_mut().expect("query block has a candidate pass");
+        let candidate = reader.read_chunk(self.candidate_block_rows)?;
+        self.candidate_offset += candidate.len();
+        if reader.remaining_rows() == 0 {
+            let snapshot = self.candidates.take().expect("candidate pass just completed");
+            self.candidate_source.as_mut().expect("open candidate source").validate_pass(snapshot)?;
+        }
+        Ok(candidate)
+    }
+
     fn next_tile(&mut self) -> io::Result<Option<(usize, usize, Array2<f64>)>> {
         if self.query_rows == 0 || self.candidate_rows == 0 {
             self.finish()?;
             return Ok(None);
         }
         if self.query.is_none() {
-            let reader = self.queries.as_mut().expect("query rows remain unread");
-            let query = reader.read_chunk(self.query_block_rows)?;
-            self.query_offset = self.next_query_offset;
-            self.next_query_offset += query.len();
-            if reader.remaining_rows() == 0 {
-                let snapshot = self.queries.take().expect("query pass just completed");
-                self.query_source.as_mut().expect("open query source").validate_pass(snapshot)?;
-            }
+            let query = self.read_query_block(self.query_block_rows)?;
             self.query = Some(prepare_query_batch(&query, |_| Some(self.seed)));
-            drop(query);
-            if self.candidates.is_none() {
-                self.candidates = Some(self.candidate_source.as_ref().expect("open candidate source").reader()?);
-            }
-            self.candidate_offset = 0;
+            self.start_candidate_pass()?;
         }
 
-        let reader = self.candidates.as_mut().expect("query block has a candidate pass");
-        let candidate = reader.read_chunk(self.candidate_block_rows)?;
         let candidate_offset = self.candidate_offset;
-        self.candidate_offset += candidate.len();
-        let last_candidate = reader.remaining_rows() == 0;
-        if last_candidate {
-            let snapshot = self.candidates.take().expect("candidate pass just completed");
-            self.candidate_source.as_mut().expect("open candidate source").validate_pass(snapshot)?;
-        }
-
+        let candidate = self.read_candidate_block()?;
         let query = self.query.as_ref().expect("query block is prepared");
         let values = score_tile(query, &candidate, candidate_offset);
         let query_offset = self.query_offset;
-        if last_candidate {
+        if self.candidates.is_none() {
             self.query = None;
             if self.next_query_offset == self.query_rows { self.complete(); }
         }

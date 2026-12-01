@@ -1343,9 +1343,12 @@ the saved row order, dimensions, undefined rows, and cached preparation. The
 offset identifies each batch's rows in the complete file. A returned index owns
 its data and remains usable after the reader closes.
 
-This lets a large saved query corpus search a large candidate file while both
-inputs are processed in bounded batches. The example stages JSON Lines output
-and publishes it only after both input validation and all searches succeed:
+For exact top-k retrieval across two saved indexes, `ScoreFileTopK` reads
+a batch of queries, scans the candidate file, and emits
+`(first_query_row, match_lists)`. Each list holds up to `k` pairs of global
+candidate ID and similarity. Higher scores rank first, exact ties favor the
+smaller ID, and `min_score` is inclusive. Matching query and candidate IDs
+are eligible, including when the same snapshot supplies both inputs.
 
 ```python
 import json
@@ -1358,11 +1361,12 @@ destination = Path("neighbors.jsonl")
 with TemporaryDirectory(dir=destination.parent) as staging:
     pending = Path(staging) / "neighbors.jsonl"
     with pending.open("w", encoding="utf-8") as output:
-        with fvs.SimilarityIndexReader("queries.fvs", chunk_rows=128) as reader:
-            for offset, queries in reader:
-                search = fvs.StreamingTopKMany.from_index(queries, 10, seed=42)
-                search.add_file("candidates.fvs", chunk_rows=2048)
-                for local_row, matches in enumerate(search.matches()):
+        with fvs.ScoreFileTopK(
+            "queries.fvs", "candidates.fvs", 10, seed=42,
+            query_block_rows=128, candidate_block_rows=2048,
+        ) as neighbors:
+            for offset, rows in neighbors:
+                for local_row, matches in enumerate(rows):
                     output.write(json.dumps({
                         "query_index": offset + local_row,
                         "matches": matches,
@@ -1370,11 +1374,15 @@ with TemporaryDirectory(dir=destination.parent) as staging:
     os.replace(pending, destination)
 ```
 
-Each query batch scans the candidate file again. Memory is bounded by the
-current query and candidate batches, their prepared query state, and retained
-top-k results; it does not require loading either complete corpus. When querying
-a file against itself, global self exclusions can be formed from
-`range(offset, offset + len(queries))` and supplied to `add_file`.
+Both block sizes default to 128. Memory depends on the active query and
+candidate blocks, the per-query top-k results, and the metric's work space.
+The iterator pins both open files and validates the complete snapshots on
+exhaustion or successful `finish()`. The example publishes staged output
+after validation. Set `start_row` and `stop_row` to partition or resume work
+on a half-open range of query IDs. Each selected query searches every
+candidate. Reuse the iterator's `seed` to reproduce randomized scores across
+partitions. Rust exposes the same traversal through `ScoreFileTopK::open`
+and `ScoreFileTopK::open_range`.
 
 The reader exposes `total_rows`, `rows_read`, `dimensions`, `similarity_measure`,
 `chunk_rows`, `closed`, and `validated`. `rows_read` counts successfully decoded

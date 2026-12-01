@@ -1,4 +1,4 @@
-use fast_vector_similarity::{ScoreFileTiles, SimilarityIndex, SimilarityMeasure};
+use fast_vector_similarity::{ScoreFileTiles, ScoreFileTopK, SearchOptions, SimilarityIndex, SimilarityMeasure};
 use ndarray::Array2;
 use std::fs;
 use std::io;
@@ -172,4 +172,135 @@ fn argument_and_early_lifecycle_validation() {
     let mut closed = ScoreFileTiles::open(&query, &candidate, None, 2, 2).unwrap();
     closed.close();
     assert_eq!(closed.finish().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn ranged_top_k_matches_filtered_index_for_all_metrics_and_candidate_shards() {
+    let directory = Directory::new();
+    let qpath = directory.0.join("query");
+    let cpath = directory.0.join("candidate");
+    for metric in SimilarityMeasure::ALL {
+        let d = if metric == SimilarityMeasure::ApproximateDistanceCorrelation { 1041 } else { 23 };
+        let mut q = data(7, d, 2);
+        q[(2, 0)] = f64::NAN;
+        let mut c = data(9, d, 5);
+        let duplicate = c.row(1).to_owned();
+        c.row_mut(7).assign(&duplicate);
+        c[(3, 1)] = f64::INFINITY;
+        let queries = SimilarityIndex::new(q, metric);
+        let candidates = SimilarityIndex::new(c, metric);
+        queries.save(&qpath).unwrap();
+        candidates.save(&cpath).unwrap();
+        for (qr, cr, k, minimum) in [(3, 2, 3, Some(0.0)), (1, 4, usize::MAX, None)] {
+            let mut ranked = ScoreFileTopK::open_range(
+                &qpath, &cpath, k, Some(91), qr, cr, minimum, 1..=5,
+            ).unwrap();
+            assert_eq!((ranked.row_start(), ranked.row_stop()), (1, 6));
+            let options = SearchOptions { min_score: minimum, ..Default::default() };
+            let expected = candidates.top_k_index_filtered(&queries, k, Some(91), options, None).unwrap();
+            let mut first = 1;
+            while let Some(batch) = ranked.next() {
+                let (offset, matches) = batch.unwrap();
+                assert_eq!(offset, first);
+                first += qr.min(6 - offset);
+                assert_eq!(matches, expected[offset..first], "{metric:?}");
+                assert_eq!(ranked.is_validated(), first == 6);
+            }
+            assert_eq!(first, 6);
+            assert!(ranked.is_closed() && ranked.is_validated());
+            ranked.finish().unwrap();
+        }
+    }
+}
+
+#[test]
+fn top_k_retains_self_for_identical_paths_and_orders_threshold_ties_by_global_id() {
+    let dir = Directory::new();
+    let path = dir.0.join("same");
+    let index = SimilarityIndex::new(Array2::from_elem((5, 1), 1.), SimilarityMeasure::CosineSimilarity);
+    index.save(&path).unwrap();
+    let mut ranked = ScoreFileTopK::open_range(&path, &path, 2, None, 3, 1, Some(1.0), 1..).unwrap();
+    let seed = ranked.seed();
+    // Atomic path replacement must not redirect the initial readers or rescans.
+    SimilarityIndex::new(data(2, 6, 3), SimilarityMeasure::KendallTau).save(&path).unwrap();
+    let mut count = 0;
+    for batch in ranked.by_ref() {
+        for matches in batch.unwrap().1 {
+            assert_eq!(matches.iter().map(|entry| (entry.index, entry.score)).collect::<Vec<_>>(),
+                [(0, 1.), (1, 1.)]);
+            count += 1;
+        }
+    }
+    assert_eq!(count, 4);
+    assert!(ranked.is_validated());
+    assert_eq!(ranked.seed(), seed);
+}
+
+#[test]
+fn top_k_empty_rows_and_unscored_ranges_validate_both_files() {
+    let dir = Directory::new();
+    let query = dir.0.join("query");
+    let candidate = dir.0.join("candidate");
+    let m = SimilarityMeasure::KendallTau;
+    for (q, c, d, start, end, k) in [
+        (0, 4, 3, 0, 0, 2), (9, 0, 2, 1, 6, 4), (5, 6, 0, 1, 5, 3),
+        (5, 6, 8, 0, 2, 0), (5, 6, 8, 3, 3, 2),
+    ] {
+        for corrupt in [None, Some(&query), Some(&candidate)] {
+            SimilarityIndex::new(data(q, d, 1), m).save(&query).unwrap();
+            SimilarityIndex::new(data(c, d, 3), m).save(&candidate).unwrap();
+            if let Some(path) = corrupt { corrupt_footer(path); }
+            let mut ranked = ScoreFileTopK::open_range(
+                &query, &candidate, k, None, 2, usize::MAX, None, start..end,
+            ).unwrap();
+            let mut returned = 0;
+            let mut errors = 0;
+            for item in ranked.by_ref() {
+                match item {
+                    Ok((offset, batch)) => {
+                        assert_eq!(offset, start + returned);
+                        assert!(batch.iter().all(Vec::is_empty));
+                        returned += batch.len();
+                    }
+                    Err(err) => {
+                        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                        errors += 1;
+                    }
+                }
+            }
+            assert_eq!(errors, usize::from(corrupt.is_some()));
+            if corrupt.is_none() { assert_eq!(returned, end - start); }
+            assert!(ranked.is_closed());
+            assert_eq!(ranked.is_validated(), corrupt.is_none());
+        }
+    }
+}
+
+#[test]
+fn top_k_validates_arguments_and_withholds_a_batch_if_candidates_change() {
+    let dir = Directory::new();
+    let query = dir.0.join("query");
+    let candidate = dir.0.join("candidate");
+    for (qr, cr, minimum) in [(1, 0, None), (0, 1, None), (2, 1, Some(f64::NAN))] {
+        assert_eq!(ScoreFileTopK::open(&query, &candidate, 0, None, qr, cr, minimum)
+            .err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    }
+    let m = SimilarityMeasure::KendallTau;
+    SimilarityIndex::new(data(4, 8, 1), m).save(&query).unwrap();
+    SimilarityIndex::new(data(5, 8, 3), m).save(&candidate).unwrap();
+    for (start, stop) in [(3, 1), (0, 5), (5, 5)] {
+        assert_eq!(ScoreFileTopK::open_range(&query, &candidate, 1, None, 1, 2, None, start..stop)
+            .err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    }
+    let mut early = ScoreFileTopK::open(&query, &candidate, 2, Some(2), 2, 1, None).unwrap();
+    early.next().unwrap().unwrap();
+    early.finish().unwrap();
+    assert!(early.next().is_none() && early.is_validated());
+    let mut ranked = ScoreFileTopK::open(&query, &candidate, 2, Some(2), 2, 1, None).unwrap();
+    ranked.next().unwrap().unwrap();
+    let mut bytes = Vec::new();
+    SimilarityIndex::new(data(5, 8, 7), m).write_to(&mut bytes).unwrap();
+    fs::write(&candidate, bytes).unwrap();
+    assert_eq!(ranked.next().unwrap().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert!(ranked.next().is_none() && !ranked.is_validated());
 }

@@ -513,19 +513,8 @@ impl PairwiseFileTopK {
         SearchOptions { min_score, ..Default::default() }.validate(0)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         let scan = PairwiseFileTiles::open_mode(path, seed, block_rows, TileScores::Neighbors)?;
-        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "query row range is out of bounds");
-        let start = match rows.start_bound() {
-            Bound::Included(&row) => row,
-            Bound::Excluded(&row) => row.checked_add(1).ok_or_else(invalid)?,
-            Bound::Unbounded => 0,
-        };
-        let end = match rows.end_bound() {
-            Bound::Included(&row) => row.checked_add(1).ok_or_else(invalid)?,
-            Bound::Excluded(&row) => row,
-            Bound::Unbounded => scan.total_rows,
-        };
-        if start > end || end > scan.total_rows { return Err(invalid()); }
-        Ok(Self { scan, k, min_score, rows: start..end })
+        let rows = super::pinned::query_row_range(rows, scan.total_rows)?;
+        Ok(Self { scan, k, min_score, rows })
     }
 
     pub fn total_rows(&self) -> usize { self.scan.total_rows() }

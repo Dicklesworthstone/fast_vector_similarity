@@ -4,6 +4,7 @@ use super::SnapshotReader;
 use crate::SimilarityMeasure;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::{Bound, Range, RangeBounds};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -118,4 +119,21 @@ impl PinnedSnapshot {
         Self::skip_rows(&mut reader, rows, chunk_rows)?;
         self.validate_pass(reader)
     }
+}
+
+/// Normalize a caller-selected query row range against its pinned header.
+pub(super) fn query_row_range(rows: impl RangeBounds<usize>, count: usize) -> io::Result<Range<usize>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "query row range is out of bounds");
+    let start = match rows.start_bound() {
+        Bound::Included(&row) => row,
+        Bound::Excluded(&row) => row.checked_add(1).ok_or_else(invalid)?,
+        Bound::Unbounded => 0,
+    };
+    let end = match rows.end_bound() {
+        Bound::Included(&row) => row.checked_add(1).ok_or_else(invalid)?,
+        Bound::Excluded(&row) => row,
+        Bound::Unbounded => count,
+    };
+    if start > end || end > count { return Err(invalid()); }
+    Ok(start..end)
 }

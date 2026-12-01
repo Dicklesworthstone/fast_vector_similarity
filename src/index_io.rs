@@ -20,7 +20,7 @@ pub use reader::SimilarityIndexReader;
 
 #[path = "score_file.rs"]
 mod score_file;
-pub use score_file::ScoreFileTiles;
+pub use score_file::{ScoreFileTiles, ScoreFileTopK};
 
 #[path = "matrix_npy.rs"]
 mod matrix_npy;
