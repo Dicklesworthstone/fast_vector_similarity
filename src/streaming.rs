@@ -419,8 +419,11 @@ impl StreamingTopK {
 /// multiple queries, cosine/Pearson norms, Spearman/Hoeffding ranks, and NMI/JSD
 /// histograms are prepared once per block and reused across all queries. A
 /// sparse candidate selection prepares only selected rows, preserving their
-/// original global IDs. Dense full-distance searches can reuse each candidate
-/// marginal across nonconstant queries, retaining up to 32 marginals at a time.
+/// original global IDs. Shared-filter distance searches can reuse each eligible
+/// candidate marginal across nonconstant queries, retaining at most 32 marginals
+/// at a time. This covers full distance correlation and sampled vectors within
+/// the 1,000-observation limit. Sparse IDs and exclusions keep their original
+/// row numbering; smaller scans retain existing scheduling and merge paths.
 /// Other metrics read raw rows directly. Prepared shards supplied through
 /// [`Self::add_index`] retain their saved representations. A single query uses the same borrowed-block scoring as
 /// [`StreamingTopK`].
@@ -755,10 +758,10 @@ impl StreamingTopKMany {
         }
 
         if shares_distance_marginals(self.measure, &self.scorers)
-            && dense_distance_scan(&self.best, rows, offset, options, exclude_indices)
+            && shared_distance_scan(&self.best, rows, options)
         {
             rank_distance_block(
-                &mut self.best, &self.scorers, k, block, self.measure, offset, options.min_score,
+                &mut self.best, &self.scorers, k, block, self.measure, offset, options, exclude_indices,
             );
             self.rows_seen = next_rows;
             return Ok(());
@@ -1009,10 +1012,10 @@ impl StreamingTopKMany {
             if !score_any || options.candidate_count(index.len()) == 0 {
                 return;
             }
-            if shared_distance && dense_distance_scan(&best, index.len(), offset, options, exclude_indices) {
+            if shared_distance && shared_distance_scan(&best, index.len(), options) {
                 rank_distance_block(
                     &mut best, &self.scorers, self.k, CandidateBlock::Prepared(index),
-                    self.measure, offset, options.min_score,
+                    self.measure, offset, options, exclude_indices,
                 );
                 return;
             }
@@ -1176,30 +1179,26 @@ fn visit_snapshot<R: Read>(
     snapshot.finish()
 }
 
-// Keep selected/excluded rows on the existing filtered scan. A full sorted
-// selection is equivalent to no selection. Out-of-block exclusions do not
-// prevent reuse for this block.
-fn dense_distance_scan(
+// Decide from eligible work, not the full block's row count. Sparse selections
+// and exclusions retain the same scheduling and long-history safeguards as
+// unrestricted scans.
+fn shared_distance_scan(
     best: &[Vec<SimilarityMatch>],
     rows: usize,
-    offset: usize,
     options: SearchOptions<'_>,
-    exclude_indices: Option<&[Option<usize>]>,
 ) -> bool {
-    // When a small batch can use spare workers to partition a long scan, keep
-    // that parallel ranking plan rather than limiting the sweep to one task per query.
-    options.candidate_count(rows) == rows && options.exclude_index.is_none()
-        && crate::query_batch::SmallQueryPlan::new(best.len(), rows).is_none()
-        // A long sorted history is cheaper to merge with a short new block.
-        && best.iter().all(|matches| matches.len() <= rows)
-        && !exclude_indices.is_some_and(|ids| {
-            ids.iter().flatten().any(|&id| id.checked_sub(offset).is_some_and(|row| row < rows))
-        })
+    let count = options.candidate_count(rows);
+    // Keep spare-worker candidate partitions when a small query batch benefits.
+    count != 0 && crate::query_batch::SmallQueryPlan::new(best.len(), count).is_none()
+        // A long sorted history is cheaper to merge with a short eligible block.
+        && best.iter().all(|matches| matches.len() <= count)
 }
 
 // Every query needs the candidate's same univariate marginal. Bound the
 // cache even when add_index receives an entire in-memory corpus. Each query
 // owns one heap across all sub-blocks, so k does not multiply by their count.
+// Sparse positions map directly to original local IDs: no full selection map
+// or candidate matrix is copied, and a common exclusion is never prepared.
 fn rank_distance_block(
     best: &mut [Vec<SimilarityMatch>],
     scorers: &[QueryScorer<'_>],
@@ -1207,7 +1206,8 @@ fn rank_distance_block(
     block: CandidateBlock<'_>,
     measure: SimilarityMeasure,
     offset: usize,
-    min_score: Option<f64>,
+    options: SearchOptions<'_>,
+    exclude_indices: Option<&[Option<usize>]>,
 ) {
     const MARGINAL_BLOCK_ROWS: usize = 32;
     // Use the previous results as the heap backing storage. Only one row
@@ -1215,20 +1215,30 @@ fn rank_distance_block(
     let mut heaps: Vec<BinaryHeap<_>> = best.iter_mut()
         .map(|matches| std::mem::take(matches).into_iter().map(RankedMatch).collect())
         .collect();
-    for start in (0..block.rows()).step_by(MARGINAL_BLOCK_ROWS) {
-        let width = (block.rows() - start).min(MARGINAL_BLOCK_ROWS);
-        let marginals: Vec<_> = (start..start + width).into_par_iter().map(|row| match block {
-            CandidateBlock::Prepared(index) => index.query_scorer(row, None).into_owned(),
-            CandidateBlock::Raw(candidates) => QueryScorer::from_owned(
-                candidates.row(row).to_owned(), measure, None,
-            ),
+    let count = options.candidate_count(block.rows());
+    for start in (0..count).step_by(MARGINAL_BLOCK_ROWS) {
+        let width = (count - start).min(MARGINAL_BLOCK_ROWS);
+        let marginals: Vec<_> = (start..start + width).into_par_iter().filter_map(|position| {
+            let row = options.selection.map_or(position, |selected| selected.indices()[position]);
+            if options.exclude_index == Some(row) { return None; }
+            let marginal = match block {
+                CandidateBlock::Prepared(index) => index.query_scorer(row, None).into_owned(),
+                CandidateBlock::Raw(candidates) => QueryScorer::from_owned(
+                    candidates.row(row).to_owned(), measure, None,
+                ),
+            };
+            Some((row, marginal))
         }).collect();
-        heaps.par_iter_mut().zip(scorers).for_each(|(heap, query)| {
+        heaps.par_iter_mut().zip(scorers).enumerate().for_each(|(query_row, (heap, query))| {
             if !query.valid_query { return; }
-            for (local, candidate) in marginals.iter().enumerate() {
+            let excluded = exclude_indices.and_then(|indices| indices[query_row]);
+            for (row, candidate) in &marginals {
+                let index = offset + *row;
+                if excluded == Some(index) { continue; }
                 let score = query.score_prepared_distance(candidate);
-                if score.is_finite() && min_score.map_or(true, |minimum| score >= minimum) {
-                    let index = offset + start + local;
+                if score.is_finite()
+                    && options.min_score.map_or(true, |minimum| score >= minimum)
+                {
                     retain_best(heap, RankedMatch(SimilarityMatch { index, score }), k);
                 }
             }
