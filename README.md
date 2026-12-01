@@ -689,6 +689,58 @@ an iterator of `io::Result<(usize, usize, Array2<f64>)>`. Its metadata, `finish`
 `close`, `is_closed`, and `is_validated` follow the same contracts. The iterator
 is fused after exhaustion or error and retains no borrowed caller data.
 
+#### Exact neighbor graphs from corpora larger than memory
+
+`pairwise_top_k_file` builds a complete exact nearest-neighbor graph directly
+from a saved prepared index. It uses the snapshot's stored measure and row
+order, including all nine metrics and legacy Hoeffding snapshots. The corpus
+does not have to fit in RAM, and no complete pairwise matrix is allocated or
+written to disk.
+
+```python
+import fast_vector_similarity as fvs
+
+neighbors = fvs.pairwise_top_k_file(
+    "embeddings.fvs", 20, seed=42, block_rows=128, min_score=0.0,
+)
+for row_id, matches in enumerate(neighbors):
+    # Each match is (original_neighbor_row_id, similarity).
+    store_neighbors(row_id, matches)  # Your graph or database sink.
+```
+
+With the same explicit seed, results exactly match `pairwise_top_k` on the
+original corpus, independently of block size and worker count. Every distinct
+unordered pair is evaluated once and considered at both endpoints. Self-pairs
+and undefined scores are excluded; duplicate vectors in different rows remain
+eligible. The optional finite `min_score` is inclusive. Neighbors are ordered
+by decreasing score, with smaller original row IDs winning exact ties, and
+each row independently retains at most `min(k, rows - 1)` matches.
+
+Input memory is bounded by two prepared blocks and one score tile. For `n`
+rows, `d` coordinates, and block size `b`, resident storage is
+O(b × d + b² + n × (1 + min(k, n - 1))), plus metric working storage and
+Python objects. **The returned graph must fit in memory**, even though its
+source corpus need not. Asking for every neighbor makes the result quadratic.
+The exact scan still takes quadratic scoring work and rescans candidate data
+for each query block. Larger blocks reduce repeated decoding at the cost of
+more temporary memory.
+
+The function pins one open source file throughout the computation. Keep its
+contents unchanged in place; atomic pathname replacement does not switch the
+scan to another snapshot. No graph is returned unless all source scans pass
+checksum, exact-EOF, and consistency validation. A damaged or truncated file
+raises an error without exposing a partial graph. `k=0`, empty indexes,
+singletons, and zero-width rows still validate the full input; they skip
+unnecessary scoring and return the corresponding empty neighbor lists.
+Python accepts strings, bytes, and `os.PathLike` paths and releases the GIL
+during I/O and numerical work.
+
+Rust exposes `pairwise_top_k_file(path, k, seed, block_rows, min_score)` returning
+`std::io::Result<Vec<Vec<SimilarityMatch>>>`. Invalid sizes and thresholds
+report `InvalidInput`, malformed snapshots retain their I/O error categories,
+and output allocation failures report `OutOfMemory`. The existing in-memory
+and saved-file APIs share score preparation, pair seeds, and ranking rules.
+
 ### Reusable cosine index and native array inputs
 
 For repeated queries over the same embeddings, construct a `CosineIndex` once.

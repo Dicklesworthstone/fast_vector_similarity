@@ -22,6 +22,10 @@ pub use reader::SimilarityIndexReader;
 mod file_tiles;
 pub use file_tiles::PairwiseFileTiles;
 
+#[path = "pairwise_file_top_k.rs"]
+mod file_top_k;
+pub use file_top_k::pairwise_top_k_file;
+
 const MAGIC: &[u8; 8] = b"FVSIDX\0\0";
 const LEGACY_VERSION: u32 = 1;
 const RANK_VERSION: u32 = 2;

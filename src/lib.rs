@@ -21,7 +21,9 @@ mod streaming;
 pub use cosine::{cosine_similarity, pearson_correlation};
 pub use cosine_index::CosineIndex;
 pub use index::SimilarityIndex;
-pub use index::persistence::{PairwiseFileTiles, SimilarityIndexReader, SimilarityIndexWriter};
+pub use index::persistence::{
+    pairwise_top_k_file, PairwiseFileTiles, SimilarityIndexReader, SimilarityIndexWriter,
+};
 pub use pairwise::{
     pairwise_distances, pairwise_distances_chunks, pairwise_distances_condensed,
     pairwise_similarity, pairwise_similarity_chunks, pairwise_similarity_condensed,
@@ -680,6 +682,7 @@ fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_class::<python_streaming::PyStreamingTopKMany>()?;
     m.add_class::<python_pairwise::PyPairwiseChunks>()?;
     m.add_class::<python_pairwise_file::PyPairwiseFileTiles>()?;
+    m.add_function(wrap_pyfunction!(python_pairwise_file::pairwise_top_k_file, m)?)?;
     m.add_function(wrap_pyfunction!(python_pairwise::pairwise_top_k, m)?)?;
     m.add_function(wrap_pyfunction!(python_pairwise::pairwise_similarity, m)?)?;
     m.add_function(wrap_pyfunction!(python_pairwise::pairwise_distances, m)?)?;

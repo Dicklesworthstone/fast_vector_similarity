@@ -13,7 +13,7 @@ fn tile_error(error: io::Error) -> PyErr {
     }
 }
 
-struct TileRows(usize);
+pub(crate) struct TileRows(usize);
 
 impl<'py> FromPyObject<'py> for TileRows {
     fn extract(value: &'py PyAny) -> PyResult<Self> {
@@ -26,6 +26,40 @@ impl<'py> FromPyObject<'py> for TileRows {
         }
         Ok(Self(rows))
     }
+}
+
+/// Build an exact nearest-neighbor graph directly from a saved prepared index.
+///
+/// Returns one list of (neighbor_index, similarity) pairs per saved row. Self
+/// pairs and undefined scores are omitted, min_score is an inclusive finite
+/// threshold, and exact ties favor the smaller original row index. The stored
+/// measure is used. Seeded results match pairwise_top_k on the original rows,
+/// independently of block_rows, including randomized measures.
+///
+/// Only two prepared input blocks and one score tile are held at a time; the
+/// returned graph still needs O(rows * (1 + min(k, rows - 1))) memory. Each unordered
+/// pair is scored once, with repeated file scans to bound corpus memory. The
+/// pinned source must remain unchanged. No result is returned until checksums,
+/// exact EOF, and consistency across all scans validate. Even k=0 validates
+/// the complete input, but skips scoring. File I/O and scoring release the GIL.
+#[pyfunction]
+#[pyo3(signature = (path, k, *, seed=None, block_rows=TileRows(128), min_score=None))]
+#[pyo3(text_signature = "(path, k, *, seed=None, block_rows=128, min_score=None)")]
+pub(crate) fn pairwise_top_k_file(
+    py: Python<'_>,
+    path: &PyAny,
+    k: &PyAny,
+    seed: Option<&PyAny>,
+    block_rows: TileRows,
+    min_score: Option<&PyAny>,
+) -> PyResult<Vec<Vec<(usize, f64)>>> {
+    let k = python_index::nonnegative_size(k, "k")?;
+    let seed = python_stats::seed(seed)?;
+    let min_score = python_index::minimum_score(min_score)?;
+    let path = python_index::snapshot_path(py, path)?;
+    py.allow_threads(|| crate::pairwise_top_k_file(path, k, seed, block_rows.0, min_score))
+        .map(|rows| rows.into_iter().map(python_index::matches).collect())
+        .map_err(tile_error)
 }
 
 /// Compute upper-triangle tiles directly from a saved prepared index.
