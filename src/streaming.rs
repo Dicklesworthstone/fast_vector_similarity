@@ -396,8 +396,9 @@ impl StreamingTopK {
 ///
 /// Queries are owned and prepared once. Each accepted block is shared by every
 /// query, so a disk-backed or generated corpus need only be read once. For
-/// multiple queries, cosine norms, Spearman ranks, and NMI/JSD histograms are
-/// prepared once per block and reused across all queries. Other metrics read
+/// multiple queries, cosine/Pearson norms, Spearman/Hoeffding ranks, and NMI/JSD
+/// histograms are prepared once per block and reused across all queries. Other
+/// metrics read
 /// raw block rows without retaining or copying the whole block. Prepared index
 /// shards can be passed to [`Self::add_index`] without copying or re-preparing
 /// any candidate data. A single query uses the same borrowed-block scoring as
@@ -413,11 +414,12 @@ impl StreamingTopK {
 ///
 /// For q queries of d coordinates, persistent storage is O(q * (d + k)),
 /// independent of the total corpus size. No query-by-corpus score matrix is
-/// allocated. A prepared block adds O(block rows * d) temporary storage, with
-/// at most one bounded heap and merge per active query chunk. There are at
-/// most `rayon::current_num_threads()` chunks, giving O(workers * k) selection
-/// and merge storage, plus metric working storage. All block storage is
-/// released before [`Self::add_block`] returns.
+/// allocated. A prepared block adds O(block rows * d) temporary storage. Small
+/// query batches split sufficiently large candidate selections among spare
+/// workers; other batches parallelize query chunks. Both plans bound active
+/// query/partition heaps by `rayon::current_num_threads()`, giving O(workers * k)
+/// selection and merge storage, plus metric working storage. All block storage
+/// is released before [`Self::add_block`] returns.
 pub struct StreamingTopKMany {
     scorers: Vec<QueryScorer<'static>>,
     dimensions: usize,
@@ -633,6 +635,25 @@ impl StreamingTopKMany {
             _ => None,
         };
         let block = prepared.as_ref().map_or(block, CandidateBlock::Prepared);
+        if let Some(plan) = crate::query_batch::SmallQueryPlan::new(
+            self.len(), options.candidate_count(rows),
+        ) {
+            let results = plan.rank(
+                k,
+                options,
+                |query| self.scorers[query].valid_query,
+                query_exclusion,
+                |query, index| block.score(&self.scorers[query], index, offset + index),
+            );
+            for (result, mut block_best) in self.best.iter_mut().zip(results) {
+                for entry in &mut block_best {
+                    entry.index += offset;
+                }
+                *result = merge_best(result, &block_best, k);
+            }
+            self.rows_seen = next_rows;
+            return Ok(());
+        }
         let workers = rayon::current_num_threads().min(self.len());
         let chunk_rows = self.len() / workers + usize::from(self.len() % workers != 0);
         self.best
@@ -758,6 +779,24 @@ impl StreamingTopKMany {
                     index, &self.scorers[0], self.k, options, query_exclusion(0), offset, true,
                 );
                 best[0] = merge_best(&best[0], &matches, self.k);
+                return;
+            }
+            if let Some(plan) = crate::query_batch::SmallQueryPlan::new(
+                self.len(), options.candidate_count(index.len()),
+            ) {
+                let results = plan.rank(
+                    self.k,
+                    options,
+                    |query| self.scorers[query].valid_query,
+                    query_exclusion,
+                    |query, row| index.score_with_row_id(&self.scorers[query], row, offset + row),
+                );
+                for (result, mut matches) in best.iter_mut().zip(results) {
+                    for entry in &mut matches {
+                        entry.index += offset;
+                    }
+                    *result = merge_best(result, &matches, self.k);
+                }
                 return;
             }
             // Bound active query heaps even if a metric uses nested Rayon work.

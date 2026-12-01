@@ -1418,9 +1418,9 @@ continues to search every row.
 
 Use `StreamingTopKMany` to search a fixed matrix of queries over a corpus that
 does not fit in memory. Every block is converted from Python once and shared
-across the query batch. For cosine, Spearman, NMI, and JSD, multiple queries also
-share one prepared representation of that block, avoiding repeated candidate
-scaling, ranking, or binning. Each query retains its own best matches as the
+across the query batch. For cosine, Pearson, Spearman, Hoeffding, NMI, and JSD,
+multiple queries also share one prepared representation of that block, avoiding
+repeated candidate scaling, ranking, or binning. Each query retains its own best matches as the
 scan progresses.
 
 ```python
@@ -1485,6 +1485,15 @@ score matrix is allocated. Choose the candidate block size to control that
 temporary storage; split a large query matrix into groups if needed to bound
 query and result storage. Numerical work releases the GIL. Append blocks
 sequentially to each accumulator; independent accumulators can run concurrently.
+
+Small query batches also use spare workers to divide large candidate scans.
+The same bounded scheduling applies to dense and top-k searches on
+`SimilarityIndex`, raw and prepared streaming blocks, and saved-file searches.
+Each query is prepared once and shared across its candidate partitions; the
+total number of active partitions and partial top-k heaps is bounded by the
+worker count. Sparse selections determine the amount of eligible work, and
+short scans keep their existing query-based scheduling. Seeded scores,
+original row IDs, filters, self exclusions, and tie ordering remain unchanged.
 
 Rust provides `StreamingTopKMany::new(queries, k, measure, seed)` with the same
 `add_block`, `matches`, `into_matches`, `rows_seen`, `dimensions`, `k`, and

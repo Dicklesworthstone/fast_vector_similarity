@@ -2,6 +2,7 @@
 
 use crate::cosine::prepare_in_place as prepare_cosine;
 use crate::histogram::PreparedHistogram;
+use crate::query_batch::SmallQueryPlan;
 use crate::search::{
     select_top_k_filtered, validate_dimensions, validate_many_exclusions, QueryScorer, SearchError,
     SearchOptions,
@@ -309,9 +310,11 @@ impl SimilarityIndex {
     /// are NaN. Both input axes retain logical order.
     /// Dimensions are checked even when either matrix has no rows.
     ///
-    /// The full output requires O(queries * corpus rows) storage. A bounded
-    /// number of query chunks runs in parallel; each active chunk has one owned
-    /// query and metric working storage. A single query uses corpus parallelism.
+    /// The full output requires O(queries * corpus rows) storage. Parallel
+    /// query chunks bound active preparation by the worker count. Small query
+    /// batches also split sufficiently large candidate scans among spare
+    /// workers, sharing each prepared query across its disjoint partitions.
+    /// A single query uses corpus parallelism.
     pub fn scores_many(&self, queries: &Array2<f64>, seed: Option<u64>) -> Array2<f64> {
         self.check_dimensions(queries.ncols());
         self.score_query_rows(queries.nrows(), |row| {
@@ -327,9 +330,10 @@ impl SimilarityIndex {
     /// scores_many: query regrouping or reordering does not change its scores.
     /// Cached norms, ranks, and histogram marginals are reused directly.
     ///
-    /// Output requires O(queries * candidates) storage. At most one query per
-    /// worker chunk is active; no complete query corpus is copied. Both indexes
-    /// remain immutable and may be the same object or shared by other searches.
+    /// Output requires O(queries * candidates) storage. Active prepared queries
+    /// are bounded by worker count, including when small batches partition the
+    /// candidate scan. No complete query corpus is copied. Both indexes remain
+    /// immutable and may be the same object or shared by other searches.
     pub fn scores_index(
         &self,
         queries: &Self,
@@ -363,6 +367,17 @@ impl SimilarityIndex {
         }
         let mut output = Array2::zeros((count, self.len()));
         if count == 0 || self.is_empty() {
+            return output;
+        }
+        if let Some(plan) = SmallQueryPlan::new(count, self.len()) {
+            // Small batches share one preparation per query while borrowing
+            // spare workers for disjoint candidate partitions. The plan caps
+            // query/partition tasks and prepared scorers at the worker count.
+            let scorers: Vec<_> = (0..count).into_par_iter().map(&make_scorer).collect();
+            plan.fill_scores(
+                output.as_slice_mut().expect("new result has standard layout"),
+                |query, candidate| self.score(&scorers[query], candidate),
+            );
             return output;
         }
         let chunk_rows = query_chunk_rows(count);
@@ -511,6 +526,16 @@ impl SimilarityIndex {
                 options,
                 exclude_indices.and_then(|excluded| excluded[0]),
             )];
+        }
+        if let Some(plan) = SmallQueryPlan::new(count, options.candidate_count(self.len())) {
+            let scorers: Vec<_> = (0..count).into_par_iter().map(&make_scorer).collect();
+            return plan.rank(
+                k,
+                options,
+                |query| scorers[query].valid_query,
+                |query| exclude_indices.and_then(|excluded| excluded[query]),
+                |query, candidate| self.score(&scorers[query], candidate),
+            );
         }
         let mut output = vec![Vec::new(); count];
         let chunk_rows = query_chunk_rows(count);

@@ -13,6 +13,7 @@ mod python_pairwise;
 mod python_pairwise_file;
 mod python_stats;
 mod python_streaming;
+mod query_batch;
 mod search;
 mod spearman;
 mod stats;
