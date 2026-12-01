@@ -4,6 +4,7 @@ mod distance_fast;
 mod hoeffding;
 mod histogram;
 mod index;
+mod kendall;
 mod pairwise;
 mod python_index;
 mod python_index_reader;

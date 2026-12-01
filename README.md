@@ -1025,6 +1025,27 @@ timing, and reports construction separately from repeated query latency. It
 accepts corpus size, dimensionality, query count, repetitions, and worker count;
 run it through the repository's DSR quality workflow.
 
+### Reusable Kendall query preparation
+
+Kendall tau-b searches prepare each query's sorted observation order, equal-value
+groups, and exact marginal pair count once. Each candidate is gathered in that
+saved order, with sorting restricted to groups where the query has ties, before
+counting discordant pairs. Untied queries avoid the complete lexicographic pair
+sort for every candidate. Pair counts remain integers until the final score
+calculation, preserving the scalar statistic and its tie correction.
+
+This preparation is shared by batch scoring, single/many-query index methods,
+streaming searches across raw and saved blocks, and active pairwise source rows.
+Kendall indexes continue to retain raw candidate coordinates and use their
+existing snapshot encoding. Candidate inversion counting remains `O(D log D)`;
+the cache removes repeated query work and pair-tuple allocation without changing
+the metric's scoring or undefined-input contracts.
+
+`examples/benchmark_kendall_search.rs` checks exact scalar score bits, then
+compares repeated scalar, batch, and indexed scans for deterministic untied and
+tied inputs with one worker. Run it in release mode through DSR to measure the
+effect on the current runtime; index construction is reported separately.
+
 ### Prepared NMI and JSD search
 
 Indexes for `"normalized_mutual_information"` and

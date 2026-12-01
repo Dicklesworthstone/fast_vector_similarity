@@ -4,6 +4,7 @@ use crate::cosine::PreparedCosine;
 use crate::distance_fast::PreparedDistanceCorrelation;
 use crate::histogram::PreparedHistogram;
 use crate::hoeffding::PreparedHoeffding;
+use crate::kendall::PreparedKendall;
 use crate::spearman::PreparedSpearman;
 use crate::{score_similarity, SimilarityMeasure};
 use ndarray::{Array1, Array2, ArrayView1};
@@ -207,6 +208,7 @@ enum QueryPreparation<'a> {
     Pearson(PreparedCosine<'a>),
     Spearman(PreparedSpearman<'a>),
     Hoeffding(PreparedHoeffding<'a>),
+    Kendall(PreparedKendall),
     DistanceCorrelation(PreparedDistanceCorrelation),
     Histogram(Cow<'a, PreparedHistogram>),
 }
@@ -230,6 +232,7 @@ impl<'a> QueryScorer<'a> {
             QueryPreparation::Pearson(query) => QueryPreparation::Pearson(query.into_owned()),
             QueryPreparation::Spearman(query) => QueryPreparation::Spearman(query.into_owned()),
             QueryPreparation::Hoeffding(query) => QueryPreparation::Hoeffding(query.into_owned()),
+            QueryPreparation::Kendall(query) => QueryPreparation::Kendall(query),
             QueryPreparation::DistanceCorrelation(query) => QueryPreparation::DistanceCorrelation(query),
             QueryPreparation::Histogram(query) => QueryPreparation::Histogram(Cow::Owned(query.into_owned())),
         };
@@ -263,6 +266,8 @@ impl<'a> QueryScorer<'a> {
                 .map(QueryPreparation::Spearman),
             SimilarityMeasure::HoeffdingD => PreparedHoeffding::new(query.iter().copied())
                 .map(QueryPreparation::Hoeffding),
+            SimilarityMeasure::KendallTau => PreparedKendall::new(query.view())
+                .map(QueryPreparation::Kendall),
             SimilarityMeasure::DistanceCorrelation => PreparedDistanceCorrelation::new(query.view())
                 .map(QueryPreparation::DistanceCorrelation),
             SimilarityMeasure::NormalizedMutualInformation
@@ -360,6 +365,7 @@ impl<'a> QueryScorer<'a> {
                 None => query.score(candidate.iter().copied()),
             },
             QueryPreparation::Hoeffding(query) => query.score(candidate),
+            QueryPreparation::Kendall(query) => query.score(candidate),
             QueryPreparation::DistanceCorrelation(query) => query.score(candidate),
             QueryPreparation::Histogram(_) => PreparedHistogram::new(candidate)
                 .map_or(f64::NAN, |candidate| self.score_histogram(index, &candidate)),
@@ -422,6 +428,8 @@ impl QueryScorer<'static> {
 /// Spearman, Hoeffding, NMI, and JSD prepare the query once without copying raw
 /// candidate coordinates. Full-data distance correlation reuses the query's
 /// normalization, sorted order, marginal distance sums, and variance.
+/// Kendall reuses the query's sorted observation order, tie ranges, and exact
+/// marginal pair count; only candidate ordering within query ties is repeated.
 /// Raw candidates still need preparation; reusable indexes cache their norms,
 /// centered ranks, or compact histogram labels and marginals.
 pub fn batch_similarity(
