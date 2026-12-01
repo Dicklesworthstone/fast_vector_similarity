@@ -1634,7 +1634,7 @@ a batch of queries, scans the candidate file, and emits
 `(first_query_row, match_lists)`. Each list holds up to `k` pairs of global
 candidate ID and similarity. Higher scores rank first, exact ties favor the
 smaller ID, and `min_score` is inclusive. Matching query and candidate IDs
-are eligible, including when the same snapshot supplies both inputs.
+are eligible by default, including when the same snapshot supplies both inputs.
 
 ```python
 import json
@@ -1666,9 +1666,50 @@ The iterator pins both open files and validates the complete snapshots on
 exhaustion or successful `finish()`. The example publishes staged output
 after validation. Set `start_row` and `stop_row` to partition or resume work
 on a half-open range of query IDs. Each selected query searches every
-candidate. Reuse the iterator's `seed` to reproduce randomized scores across
+eligible candidate. Reuse the iterator's `seed` to reproduce randomized scores across
 partitions. Rust exposes the same traversal through `ScoreFileTopK::open`
 and `ScoreFileTopK::open_range`.
+
+#### Filtering saved-file top-k searches
+
+`ScoreFileTopK` accepts `candidate_indices`, `exclude_index`, and
+`exclude_self=False` alongside `min_score`. Candidate IDs refer to the entire
+saved candidate corpus, even when `start_row` resumes inside a query block.
+A selection may be an integer sequence, a NumPy integer array, or a reusable
+`CandidateSelection`. It is validated, sorted, deduplicated, and owned by the
+iterator; the caller can release its original filter after construction.
+
+```python
+with fvs.ScoreFileTopK(
+    "queries.fvs", "candidates.fvs", 10, seed=42,
+    candidate_indices=eligible_candidate_ids,
+    exclude_index=blocked_candidate_id, min_score=0.75,
+    exclude_self=True, start_row=resume_query_row,
+    query_block_rows=64, candidate_block_rows=512,
+) as neighbors:
+    for offset, rows in neighbors:
+        write_staged_neighbor_rows(offset, rows)
+```
+
+`exclude_index` removes one candidate for every query. With `exclude_self=True`,
+original query row `i` excludes candidate row `i`, regardless of the two paths;
+use it when those ID spaces identify the same entities. A query ID beyond the
+candidate count excludes nothing. Different rows containing identical vectors
+remain eligible. By default matching IDs are included, preserving existing
+directed retrieval behavior.
+
+All filters combine before ranking. Returned IDs and sampled streams remain
+global across sparse gaps, candidate blocks, and resumed query ranges. The
+owned selection occupies O(m) IDs for m unique selected rows; additional filter
+storage is bounded by the active query and candidate blocks. Unselected data
+still passes schema, checksum, and EOF validation. Empty selections, `k=0`,
+and empty query ranges preserve that validation contract and all argument
+checks. No full score matrix is allocated.
+
+The iterator also exposes read-only `exclude_index` and `exclude_self`.
+Rust adds `ScoreFileTopK::open_filtered` and `open_range_filtered`, accepting
+a `SearchOptions` value and an explicit `exclude_self` boolean. Existing Rust
+constructors retain their signatures and behavior.
 
 The reader exposes `total_rows`, `rows_read`, `dimensions`, `similarity_measure`,
 `chunk_rows`, `closed`, and `validated`. `rows_read` counts successfully decoded

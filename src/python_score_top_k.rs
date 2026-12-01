@@ -1,7 +1,7 @@
 //! Native top-k retrieval between two saved indexes with bounded input batches.
 
 use crate::python_score_file::{block_rows, score_error};
-use crate::{python_index, python_stats, ScoreFileTopK};
+use crate::{python_index, python_stats, ScoreFileTopK, SearchOptions};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -10,9 +10,14 @@ use pyo3::prelude::*;
 /// Yields (first_query_row, match_lists). Each match is a (candidate_id, score)
 /// tuple with the original candidate row ID. Undefined scores are omitted.
 /// min_score is inclusive and ties favor the smaller candidate ID. Equal query
-/// and candidate row IDs are eligible, including when both paths name one file.
+/// and candidate row IDs are eligible by default, including for the same file.
+/// candidate_indices accepts a sequence or CandidateSelection of original
+/// candidate IDs. exclude_index removes one candidate for every query;
+/// exclude_self=True removes candidate ID i for original query row i. Duplicate
+/// vectors at other IDs remain eligible. These filters combine with min_score.
 ///
-/// Query rows in [start_row, stop_row) search the complete candidate snapshot.
+/// Query rows in [start_row, stop_row) use their original IDs for self exclusion.
+/// Filters never bypass validation of the complete candidate snapshot.
 /// An omitted seed is chosen once and exposed as seed so a run can be replayed.
 /// Keep output provisional until both input checksums and exact EOF validate.
 /// finish() and normal context exit validate unread input; close() and exceptional
@@ -25,7 +30,7 @@ pub(crate) struct PyScoreFileTopK {
 #[pymethods]
 impl PyScoreFileTopK {
     #[new]
-    #[pyo3(signature = (query_path, candidate_path, k, *, seed=None, query_block_rows=None, candidate_block_rows=None, min_score=None, start_row=None, stop_row=None))]
+    #[pyo3(signature = (query_path, candidate_path, k, *, seed=None, query_block_rows=None, candidate_block_rows=None, min_score=None, start_row=None, stop_row=None, candidate_indices=None, exclude_index=None, exclude_self=false))]
     fn new(
         py: Python<'_>,
         query_path: &PyAny,
@@ -37,17 +42,21 @@ impl PyScoreFileTopK {
         min_score: Option<&PyAny>,
         start_row: Option<&PyAny>,
         stop_row: Option<&PyAny>,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        exclude_self: bool,
     ) -> PyResult<Self> {
         let k = python_index::nonnegative_size(k, "k")?;
         let seed = python_stats::seed(seed)?;
         let query_rows = block_rows(query_block_rows, "query_block_rows")?;
         let candidate_rows = block_rows(candidate_block_rows, "candidate_block_rows")?;
         let min_score = python_index::minimum_score(min_score)?;
+        let exclude_index = python_index::optional_index(exclude_index, "exclude_index")?;
         let start = python_index::optional_index(start_row, "start_row")?.unwrap_or(0);
         let stop = python_index::optional_index(stop_row, "stop_row")?;
         let query_path = python_index::snapshot_path(py, query_path)?;
         let candidate_path = python_index::snapshot_path(py, candidate_path)?;
-        let inner = py.allow_threads(|| match stop {
+        let mut inner = py.allow_threads(|| match stop {
             Some(stop) => ScoreFileTopK::open_range(
                 query_path, candidate_path, k, seed, query_rows, candidate_rows, min_score, start..stop,
             ),
@@ -55,6 +64,11 @@ impl PyScoreFileTopK {
                 query_path, candidate_path, k, seed, query_rows, candidate_rows, min_score, start..,
             ),
         }).map_err(score_error)?;
+        let selection = python_index::candidate_filter(candidate_indices, inner.candidate_rows())?;
+        let options = SearchOptions {
+            selection: selection.as_ref().map(|filter| filter.selection()), exclude_index, min_score,
+        };
+        py.allow_threads(|| inner.configure_filters(options, exclude_self)).map_err(score_error)?;
         Ok(Self { inner })
     }
 
@@ -126,6 +140,12 @@ impl PyScoreFileTopK {
 
     #[getter]
     fn min_score(&self) -> Option<f64> { self.inner.min_score() }
+
+    #[getter]
+    fn exclude_index(&self) -> Option<usize> { self.inner.exclude_index() }
+
+    #[getter]
+    fn exclude_self(&self) -> bool { self.inner.exclude_self() }
 
     #[getter]
     fn start_row(&self) -> usize { self.inner.row_start() }

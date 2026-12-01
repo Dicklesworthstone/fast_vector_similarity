@@ -1,7 +1,7 @@
 //! Exact directed retrieval from two saved indexes.
 
 use super::{PinnedSnapshot, ScoreFileTiles};
-use crate::{SearchOptions, SimilarityMatch, SimilarityMeasure, StreamingTopKMany};
+use crate::{CandidateSelection, SearchOptions, SimilarityMatch, SimilarityMeasure, StreamingTopKMany};
 use std::io;
 use std::iter::FusedIterator;
 use std::ops::{Range, RangeBounds};
@@ -11,7 +11,9 @@ use std::path::Path;
 /// candidate corpus. Each item is a global query offset and one list per query,
 /// ordered by descending finite score and ascending global candidate ID.
 /// A finite minimum score is inclusive. Matching row IDs, including when both
-/// paths point to the same snapshot, remain eligible.
+/// paths point to the same snapshot, remain eligible by default. Filtered
+/// constructors can restrict candidates by original row ID and exclude each
+/// query's matching candidate ID. Duplicate vectors at other IDs stay eligible.
 ///
 /// With the same seed, results match `candidates.top_k_index(&queries, k, seed)`
 /// after thresholding. Each requested query block scans the candidates once and
@@ -23,6 +25,9 @@ pub struct ScoreFileTopK {
     rows: Range<usize>,
     k: usize,
     min_score: Option<f64>,
+    selection: Option<CandidateSelection>,
+    exclude_index: Option<usize>,
+    exclude_self: bool,
 }
 
 impl ScoreFileTopK {
@@ -35,8 +40,34 @@ impl ScoreFileTopK {
         candidate_block_rows: usize,
         min_score: Option<f64>,
     ) -> io::Result<Self> {
-        Self::open_range(
-            query_path, candidate_path, k, seed, query_block_rows, candidate_block_rows, min_score, ..,
+        Self::open_filtered(
+            query_path, candidate_path, k, seed, query_block_rows, candidate_block_rows,
+            SearchOptions { min_score, ..Default::default() }, false,
+        )
+    }
+
+    /// Apply one candidate selection, exclusion, and threshold to every query.
+    ///
+    /// Options refer to original candidate IDs and are validated against the
+    /// complete candidate snapshot, including for k = 0 and empty selections.
+    /// The optional selection is cloned once; it may be dropped after opening.
+    /// With `exclude_self`, candidate ID i is excluded for original query row i,
+    /// regardless of whether the paths name the same file. A query ID beyond
+    /// the candidate row count excludes nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_filtered(
+        query_path: impl AsRef<Path>,
+        candidate_path: impl AsRef<Path>,
+        k: usize,
+        seed: Option<u64>,
+        query_block_rows: usize,
+        candidate_block_rows: usize,
+        options: SearchOptions<'_>,
+        exclude_self: bool,
+    ) -> io::Result<Self> {
+        Self::open_range_filtered(
+            query_path, candidate_path, k, seed, query_block_rows, candidate_block_rows,
+            options, exclude_self, ..,
         )
     }
 
@@ -53,13 +84,59 @@ impl ScoreFileTopK {
         min_score: Option<f64>,
         rows: impl RangeBounds<usize>,
     ) -> io::Result<Self> {
-        SearchOptions { min_score, ..Default::default() }.validate(0)
+        Self::open_range_filtered(
+            query_path, candidate_path, k, seed, query_block_rows, candidate_block_rows,
+            SearchOptions { min_score, ..Default::default() }, false, rows,
+        )
+    }
+
+    /// Filter candidates while restricting emitted query rows. Self exclusion
+    /// uses original query IDs, not positions within this range or a batch.
+    /// Skipped and unselected data still undergo full schema, checksum, and EOF
+    /// validation before the selected final batch is returned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_range_filtered(
+        query_path: impl AsRef<Path>,
+        candidate_path: impl AsRef<Path>,
+        k: usize,
+        seed: Option<u64>,
+        query_block_rows: usize,
+        candidate_block_rows: usize,
+        options: SearchOptions<'_>,
+        exclude_self: bool,
+        rows: impl RangeBounds<usize>,
+    ) -> io::Result<Self> {
+        SearchOptions { min_score: options.min_score, ..Default::default() }.validate(0)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         let scan = ScoreFileTiles::open_sources(
             query_path, candidate_path, seed, query_block_rows, candidate_block_rows,
         )?;
         let rows = super::super::pinned::query_row_range(rows, scan.query_rows())?;
-        Ok(Self { scan, rows, k, min_score })
+        let mut search = Self {
+            scan, rows, k, min_score: None, selection: None, exclude_index: None, exclude_self: false,
+        };
+        search.configure_filters(options, exclude_self)?;
+        Ok(search)
+    }
+
+    // The Python constructor parses selections after opening the headers. This
+    // avoids reopening paths and validates before changing any filter state.
+    // Call only on a newly opened iterator, before iteration or finish.
+    pub(crate) fn configure_filters(
+        &mut self,
+        options: SearchOptions<'_>,
+        exclude_self: bool,
+    ) -> io::Result<()> {
+        debug_assert_eq!(self.scan.next_query_offset, 0);
+        debug_assert!(!self.is_closed());
+        options.validate(self.candidate_rows())
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        let selection = options.selection.cloned();
+        self.selection = selection;
+        self.exclude_index = options.exclude_index;
+        self.min_score = options.min_score;
+        self.exclude_self = exclude_self;
+        Ok(())
     }
 
     pub fn query_rows(&self) -> usize { self.scan.query_rows() }
@@ -73,6 +150,8 @@ impl ScoreFileTopK {
     pub fn k(&self) -> usize { self.k }
     pub fn seed(&self) -> u64 { self.scan.seed() }
     pub fn min_score(&self) -> Option<f64> { self.min_score }
+    pub fn exclude_index(&self) -> Option<usize> { self.exclude_index }
+    pub fn exclude_self(&self) -> bool { self.exclude_self }
     pub fn is_closed(&self) -> bool { self.scan.is_closed() }
     pub fn is_validated(&self) -> bool { self.scan.is_validated() }
 
@@ -93,20 +172,42 @@ impl ScoreFileTopK {
         let offset = scan.next_query_offset;
         let limit = scan.query_block_rows.min(self.rows.end - offset);
         let query = scan.read_query_block(limit)?;
-        let k = self.k.min(scan.candidate_rows);
+        let k = self.k.min(self.selection.as_ref().map_or(scan.candidate_rows, CandidateSelection::len));
         let matches = if k == 0 || scan.dimensions == 0 {
             let mut result = Vec::new();
             result.try_reserve_exact(query.len()).map_err(super::super::allocation)?;
             result.resize_with(query.len(), Vec::new);
             result
         } else {
+            let exclusions = if self.exclude_self {
+                let mut ids = Vec::new();
+                ids.try_reserve_exact(query.len()).map_err(super::super::allocation)?;
+                ids.extend((0..query.len()).map(|row| Some(offset + row)));
+                Some(ids)
+            } else {
+                None
+            };
             let mut search = StreamingTopKMany::from_index(&query, k, Some(scan.seed));
             drop(query);
             scan.start_candidate_pass()?;
-            let options = SearchOptions { min_score: self.min_score, ..Default::default() };
             while scan.candidates.is_some() {
+                let candidate_offset = scan.candidate_offset;
                 let candidates = scan.read_candidate_block()?;
-                search.add_index_filtered(&candidates, options, None)
+                // Only the current chunk's selected IDs are copied. Appending
+                // even an empty selection preserves global IDs and RNG streams.
+                let selection = self.selection.as_ref().map(|selection| {
+                    let ids = selection.indices();
+                    let start = ids.partition_point(|&id| id < candidate_offset);
+                    let stop = ids.partition_point(|&id| id < scan.candidate_offset);
+                    CandidateSelection::new(candidates.len(), ids[start..stop].iter().map(|&id| id - candidate_offset))
+                }).transpose().map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                let exclude_index = self.exclude_index
+                    .and_then(|id| id.checked_sub(candidate_offset))
+                    .filter(|&id| id < candidates.len());
+                let options = SearchOptions {
+                    selection: selection.as_ref(), exclude_index, min_score: self.min_score,
+                };
+                search.add_index_filtered(&candidates, options, exclusions.as_deref())
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
             }
             search.into_matches()
