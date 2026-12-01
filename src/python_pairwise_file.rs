@@ -175,6 +175,8 @@ impl PyPairwiseFileTiles {
 ///
 /// Each item is (first_row, neighbor_lists), with global row IDs in each
 /// (neighbor_id, similarity) tuple. Each row searches the full corpus.
+/// start_row and stop_row select a half-open range of query row IDs.
+/// Every selected row still searches every candidate in the file.
 /// Equal scores favor smaller IDs. Self and undefined scores are skipped.
 /// min_score is inclusive. An explicit seed reproduces pairwise_top_k.
 ///
@@ -189,8 +191,8 @@ pub(crate) struct PyPairwiseFileTopK {
 #[pymethods]
 impl PyPairwiseFileTopK {
     #[new]
-    #[pyo3(signature = (path, k, *, block_rows=TileRows(128), seed=None, min_score=None))]
-    #[pyo3(text_signature = "(path, k, *, block_rows=128, seed=None, min_score=None)")]
+    #[pyo3(signature = (path, k, *, block_rows=TileRows(128), seed=None, min_score=None, start_row=None, stop_row=None))]
+    #[pyo3(text_signature = "(path, k, *, block_rows=128, seed=None, min_score=None, start_row=None, stop_row=None)")]
     fn new(
         py: Python<'_>,
         path: &PyAny,
@@ -198,13 +200,19 @@ impl PyPairwiseFileTopK {
         block_rows: TileRows,
         seed: Option<&PyAny>,
         min_score: Option<&PyAny>,
+        start_row: Option<&PyAny>,
+        stop_row: Option<&PyAny>,
     ) -> PyResult<Self> {
         let k = python_index::nonnegative_size(k, "k")?;
         let seed = python_stats::seed(seed)?;
         let min_score = python_index::minimum_score(min_score)?;
         let path = python_index::snapshot_path(py, path)?;
-        let inner = py.allow_threads(|| PairwiseFileTopK::open(path, k, seed, block_rows.0, min_score))
-            .map_err(tile_error)?;
+        let start = python_index::optional_index(start_row, "start_row")?.unwrap_or(0);
+        let stop = python_index::optional_index(stop_row, "stop_row")?;
+        let inner = py.allow_threads(|| match stop {
+            Some(stop) => PairwiseFileTopK::open_range(path, k, seed, block_rows.0, min_score, start..stop),
+            None => PairwiseFileTopK::open_range(path, k, seed, block_rows.0, min_score, start..),
+        }).map_err(tile_error)?;
         Ok(Self { inner })
     }
 
@@ -267,6 +275,12 @@ impl PyPairwiseFileTopK {
 
     #[getter]
     fn min_score(&self) -> Option<f64> { self.inner.min_score() }
+
+    #[getter]
+    fn start_row(&self) -> usize { self.inner.row_start() }
+
+    #[getter]
+    fn stop_row(&self) -> usize { self.inner.row_stop() }
 
     #[getter]
     fn closed(&self) -> bool { self.inner.is_closed() }

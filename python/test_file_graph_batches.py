@@ -61,3 +61,35 @@ class FileGraphTests(unittest.TestCase):
         with self.assertRaises(StopIteration):
             next(graph)
         self.assertFalse(graph.validated)
+
+    def test_resume_and_partition_keep_global_neighbors(self):
+        rows = [[0, 1], [3, 4], [0, 0], [-1, 1], [0, 1], [2, 3], [6, 8]]
+        fvs.CosineIndex(rows).save(self.path)
+        expected = fvs.pairwise_top_k(rows, 3, min_score=0)
+        actual = []
+        for start, stop in ((0, 2), (2, 2), (2, 5), (5, None)):
+            with fvs.PairwiseFileTopK(self.path, 3, block_rows=3, start_row=start,
+                                      stop_row=stop, min_score=0) as graph:
+                self.assertEqual(graph.start_row, start)
+                self.assertEqual(graph.stop_row, len(rows) if stop is None else stop)
+                self.assertEqual(graph.total_rows, len(rows))
+                for offset, batch in graph:
+                    self.assertEqual(offset, len(actual))
+                    actual.extend(batch)
+                self.assertTrue(graph.validated)
+        self.assertEqual(actual, expected)
+        for start, stop in ((3, 2), (0, 8), (8, None), (-1, None), (True, None), (0, 1.5)):
+            with self.subTest(start=start, stop=stop), self.assertRaises(ValueError):
+                fvs.PairwiseFileTopK(self.path, 1, start_row=start, stop_row=stop)
+
+    def test_empty_and_partial_query_ranges_validate_the_entire_file(self):
+        fvs.CosineIndex([[0, 1], [1, 2], [2, 3], [4, 5]]).save(self.path)
+        self.path.write_bytes(self.path.read_bytes()[:-1])
+        for start, stop, k in ((1, 1, 2), (0, 1, 0), (1, 2, 3), (4, 4, 0)):
+            with self.subTest(start=start, stop=stop, k=k):
+                graph = fvs.PairwiseFileTopK(self.path, k, block_rows=1,
+                                             start_row=start, stop_row=stop)
+                with self.assertRaises(ValueError):
+                    next(graph)
+                self.assertTrue(graph.closed)
+                self.assertFalse(graph.validated)

@@ -10,6 +10,7 @@ use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::iter::FusedIterator;
+use std::ops::{Bound, Range, RangeBounds};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -365,6 +366,7 @@ pub struct PairwiseFileTopK {
     scan: PairwiseFileTiles,
     k: usize,
     min_score: Option<f64>,
+    rows: Range<usize>,
 }
 
 impl PairwiseFileTopK {
@@ -377,16 +379,44 @@ impl PairwiseFileTopK {
         block_rows: usize,
         min_score: Option<f64>,
     ) -> io::Result<Self> {
+        Self::open_range(path, k, seed, block_rows, min_score, ..)
+    }
+
+    /// Select which global query rows to emit. Each selected row still searches
+    /// the entire corpus. An unbounded end includes all remaining rows. Empty
+    /// ranges yield no batches and still validate the full snapshot.
+    pub fn open_range(
+        path: impl AsRef<Path>,
+        k: usize,
+        seed: Option<u64>,
+        block_rows: usize,
+        min_score: Option<f64>,
+        rows: impl RangeBounds<usize>,
+    ) -> io::Result<Self> {
         SearchOptions { min_score, ..Default::default() }.validate(0)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         let scan = PairwiseFileTiles::open_mode(path, seed, block_rows, TileScores::Neighbors)?;
-        Ok(Self { scan, k, min_score })
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "query row range is out of bounds");
+        let start = match rows.start_bound() {
+            Bound::Included(&row) => row,
+            Bound::Excluded(&row) => row.checked_add(1).ok_or_else(invalid)?,
+            Bound::Unbounded => 0,
+        };
+        let end = match rows.end_bound() {
+            Bound::Included(&row) => row.checked_add(1).ok_or_else(invalid)?,
+            Bound::Excluded(&row) => row,
+            Bound::Unbounded => scan.total_rows,
+        };
+        if start > end || end > scan.total_rows { return Err(invalid()); }
+        Ok(Self { scan, k, min_score, rows: start..end })
     }
 
     pub fn total_rows(&self) -> usize { self.scan.total_rows() }
     pub fn dimensions(&self) -> usize { self.scan.dimensions() }
     pub fn measure(&self) -> SimilarityMeasure { self.scan.measure() }
     pub fn block_rows(&self) -> usize { self.scan.block_rows() }
+    pub fn row_start(&self) -> usize { self.rows.start }
+    pub fn row_stop(&self) -> usize { self.rows.end }
     pub fn k(&self) -> usize { self.k }
     pub fn min_score(&self) -> Option<f64> { self.min_score }
     pub fn is_closed(&self) -> bool { self.scan.is_closed() }
@@ -400,20 +430,38 @@ impl PairwiseFileTopK {
 
     fn next_batch(&mut self) -> io::Result<Option<(usize, Vec<Vec<SimilarityMatch>>)>> {
         let scan = &mut self.scan;
-        scan.read_query_block()?;
-        let Some(query) = &scan.query else { return Ok(None); };
-        let offset = scan.row_offset;
-        let rows = query.len();
+        if self.rows.is_empty() {
+            scan.finish()?;
+            return Ok(None);
+        }
+
+        // Decode the prefix to validate it. Keep source and candidate block
+        // boundaries aligned so the existing symmetric tile kernel can use
+        // canonical pair orientation, even at unaligned range boundaries.
+        loop {
+            scan.read_query_block()?;
+            if scan.next_query_offset > self.rows.start { break; }
+            scan.query = None;
+        }
+        let offset = self.rows.start.max(scan.row_offset);
+        let end = self.rows.end.min(scan.next_query_offset);
+        let first_local = offset - scan.row_offset;
         let k = self.k.min(scan.total_rows.saturating_sub(1));
+        let mut heaps = vec![BinaryHeap::new(); end - offset];
         if k == 0 || scan.dimensions == 0 {
             scan.query = None;
-            if scan.next_query_offset == scan.total_rows { scan.complete(); }
-            return Ok(Some((offset, vec![Vec::new(); rows])));
+        } else {
+            while scan.query.is_some() {
+                let (_, column, tile) = scan.next_tile()?.expect("active query has a tile");
+                let rows = first_local..first_local + heaps.len();
+                let scores = tile.slice_axis(ndarray::Axis(0), rows.into());
+                merge_tile_rows(&mut heaps, scores, offset, column, k, self.min_score)?;
+            }
         }
-        let mut heaps = vec![BinaryHeap::new(); rows];
-        while scan.query.is_some() {
-            let (_, column, tile) = scan.next_tile()?.expect("active query has a tile");
-            merge_tile_rows(&mut heaps, tile.view(), offset, column, k, self.min_score)?;
+        if end == self.rows.end {
+            // Drain any unrequested source suffix before releasing the last
+            // batch, including on the no-scoring path.
+            scan.finish()?;
         }
         Ok(Some((offset, heaps.into_iter().map(sorted_matches).collect())))
     }

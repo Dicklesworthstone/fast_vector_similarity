@@ -784,6 +784,17 @@ empty lists while still validating the input. Snapshot pinning, `finish()`,
 Rust exposes `PairwiseFileTopK::open(path, k, seed, block_rows, min_score)`.
 Its iterator yields `io::Result<(usize, Vec<Vec<SimilarityMatch>>)>`.
 
+To resume at a saved row or split the graph between workers, pass
+`start_row` (inclusive) and `stop_row` (exclusive). Omitting `stop_row`
+continues through the last row. Each requested row still searches the entire
+corpus and emits global neighbor IDs. Use the same snapshot and explicit seed
+for every partition. For example, `PairwiseFileTopK(path, 10, seed=42,
+start_row=4000, stop_row=6000)` returns the same neighbor lists as rows
+4000 through 5999 of the full graph. Complete query blocks outside the range
+incur no pair scoring. Exhaustion and `finish()` validate the full snapshot,
+including for an empty range. In Rust, pass a range such as `4000..6000`
+or `4000..` as the final argument to `PairwiseFileTopK::open_range`.
+
 ### Reusable cosine index and native array inputs
 
 For repeated queries over the same embeddings, construct a `CosineIndex` once.

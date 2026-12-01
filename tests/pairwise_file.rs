@@ -388,3 +388,60 @@ fn graph_withholds_results_from_a_corrupt_candidate_scan() {
     assert!(graph.is_closed() && !graph.is_validated());
     assert!(graph.next().is_none());
 }
+
+#[test]
+fn file_graph_query_ranges_partition_global_neighbors_at_unaligned_boundaries() {
+    let directory = TestDir::new();
+    let path = directory.path("ranged.fvs");
+    let index = SimilarityIndex::new(fixture(11, 45), SimilarityMeasure::JensenShannonDependencyMeasure);
+    index.save(&path).unwrap();
+    let expected = index.pairwise_top_k(3, Some(105), None).unwrap();
+    let mut output = Vec::new();
+    for range in [0..2, 2..2, 2..9, 9..11] {
+        let mut graph = PairwiseFileTopK::open_range(&path, 3, Some(105), 4, None, range.clone()).unwrap();
+        assert_eq!((graph.row_start(), graph.row_stop()), (range.start, range.end));
+        while let Some(batch) = graph.next() {
+            let (offset, matches) = batch.unwrap();
+            assert_eq!(offset, output.len());
+            assert!(matches.len() <= 4 && !matches.is_empty());
+            assert_eq!(matches, expected[offset..offset + matches.len()]);
+            output.extend(matches);
+            assert_eq!(graph.is_validated(), output.len() == range.end);
+        }
+        assert!(graph.is_validated());
+        assert_eq!(output.len(), range.end);
+    }
+    assert_eq!(output, expected);
+    let mut tail = PairwiseFileTopK::open_range(&path, 3, Some(105), 4, None, 10..).unwrap();
+    assert_eq!(tail.next().unwrap().unwrap(), (10, expected[10..].to_vec()));
+    assert!(tail.is_validated());
+}
+
+#[test]
+fn file_graph_ranges_validate_full_input_even_without_scoring() {
+    use std::ops::Bound;
+    let directory = TestDir::new();
+    let path = directory.path("ranged.fvs");
+    let saved = bytes(&SimilarityIndex::new(fixture(6, 8), SimilarityMeasure::KendallTau));
+    fs::write(&path, &saved).unwrap();
+    for (start, end) in [(2, 1), (6, 7)] {
+        let error = PairwiseFileTopK::open_range(&path, 0, None, 2, None, start..end)
+            .err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+    for bounds in [(Bound::Excluded(usize::MAX), Bound::Unbounded),
+                   (Bound::Unbounded, Bound::Included(usize::MAX))] {
+        let error = PairwiseFileTopK::open_range(&path, 0, None, 2, None, bounds)
+            .err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+    // Even empty ranges and a one-row k=0 prefix must see trailing corruption
+    // before reporting exhaustion or returning the final empty neighbor list.
+    fs::write(&path, &saved[..saved.len() - 1]).unwrap();
+    for range in [2..2, 0..1, 6..6] {
+        let mut graph = PairwiseFileTopK::open_range(&path, 0, None, 2, None, range).unwrap();
+        assert_eq!(graph.next().unwrap().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert!(graph.is_closed() && !graph.is_validated());
+        assert!(graph.next().is_none());
+    }
+}
