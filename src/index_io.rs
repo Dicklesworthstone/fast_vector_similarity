@@ -22,6 +22,10 @@ pub use reader::SimilarityIndexReader;
 mod score_file;
 pub use score_file::{ScoreFileTiles, ScoreFileTopK};
 
+#[path = "silhouette.rs"]
+mod silhouette;
+pub use silhouette::{silhouette_samples_file, silhouette_score_file};
+
 #[path = "matrix_npy.rs"]
 mod matrix_npy;
 pub use matrix_npy::{write_pairwise_condensed_npy, write_pairwise_matrix_npy, write_score_matrix_npy};

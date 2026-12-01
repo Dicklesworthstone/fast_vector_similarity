@@ -965,6 +965,34 @@ the returned `seed` to replay sampled statistics. As with the in-memory
 condensed calculation, undefined statistics yield NaN. SciPy linkage requires
 finite distances and has its own working-memory requirements.
 
+### Evaluating a clustering from a saved index
+
+`silhouette_score_file` gives the mean silhouette for cluster labels in snapshot
+row order. `silhouette_samples_file` returns each row's coefficient for inspecting
+poorly assigned points. Both functions use the index's pairwise distance
+semantics and accumulate cluster totals directly from bounded tiles.
+
+```python
+import fast_vector_similarity as fvs
+
+# One label for each row of the saved index.
+labels = ["blue", "blue", "green", "green", "green"]
+score = fvs.silhouette_score_file("candidates.fvs", labels, block_rows=128, seed=42)
+samples = fvs.silhouette_samples_file("candidates.fvs", labels, block_rows=128, seed=42)
+```
+
+A row compares its mean distance within its cluster with the smallest mean
+distance to another cluster. Singleton clusters and rows with zero distance
+to both clusters receive 0. Supply at least two clusters and fewer clusters
+than rows. An undefined pairwise distance raises an error identifying its row
+IDs. Both functions validate the snapshot before returning a result.
+
+With `n` rows, `c` clusters, and a block size of `b`, the calculation retains
+O(n + b × c + b²) labels, sums, and scores, plus the prepared input blocks and
+metric working storage. Every row is compared with every other row. An explicit
+seed reproduces sampled distances across block sizes. Rust exposes the same
+functions and accepts a slice of integer labels.
+
 ### Reusable cosine index and native array inputs
 
 For repeated queries over the same embeddings, construct a `CosineIndex` once.

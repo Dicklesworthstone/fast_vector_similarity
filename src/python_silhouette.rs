@@ -1,0 +1,85 @@
+//! File-backed silhouette statistics with native Python cluster labels.
+
+use crate::{python_index, python_score_file::{block_rows, score_error}, python_stats};
+use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyString};
+use std::io;
+use std::path::PathBuf;
+
+fn encode_labels(py: Python<'_>, labels: &PyAny) -> PyResult<Vec<usize>> {
+    if labels.is_instance_of::<PyString>() || labels.is_instance_of::<PyBytes>() {
+        return Err(PyValueError::new_err("labels must be a sequence of cluster labels"));
+    }
+    // Empty arrays still carry rank information; do not infer rank from their elements.
+    match labels.getattr("shape") {
+        Ok(shape) => {
+            let shape: Vec<usize> = shape.extract()
+                .map_err(|_| PyValueError::new_err("labels has an invalid array shape"))?;
+            if shape.len() != 1 {
+                return Err(PyValueError::new_err("labels must be one-dimensional"));
+            }
+        }
+        Err(error) if error.is_instance_of::<PyAttributeError>(py) => {}
+        Err(error) => return Err(error),
+    }
+    let groups = PyDict::new(py);
+    let items = labels.iter()
+        .map_err(|_| PyValueError::new_err("labels must be an iterable of cluster labels"))?;
+    let mut ids = Vec::new();
+    for (row, item) in items.enumerate() {
+        let label = item?;
+        let known = groups.get_item_with_error(label).map_err(|error| {
+            if error.is_instance_of::<PyTypeError>(py) {
+                PyValueError::new_err(format!("labels[{row}] must be hashable"))
+            } else {
+                error
+            }
+        })?;
+        let id = match known {
+            Some(value) => value.extract::<usize>()?,
+            None => {
+                let next = groups.len();
+                groups.set_item(label, next)?;
+                next
+            }
+        };
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn evaluate<T: Send>(
+    py: Python<'_>, index_path: &PyAny, labels: &PyAny, block_size: Option<&PyAny>,
+    seed: Option<&PyAny>,
+    compute: impl FnOnce(PathBuf, &[usize], Option<u64>, usize) -> io::Result<T> + Send,
+) -> PyResult<T> {
+    let rows = block_rows(block_size, "block_rows")?;
+    let seed = python_stats::seed(seed)?;
+    let path = python_index::snapshot_path(py, index_path)?;
+    let ids = encode_labels(py, labels)?;
+    py.allow_threads(|| compute(path, &ids, seed, rows)).map_err(score_error)
+}
+
+/// Compute each row's silhouette from a prepared snapshot in bounded tiles.
+/// Supply one hashable cluster label per original row. Singleton clusters
+/// contribute zero. The calculation uses the index's pairwise distances.
+#[pyfunction]
+#[pyo3(signature = (index_path, labels, *, block_rows=None, seed=None))]
+pub(crate) fn silhouette_samples_file(
+    py: Python<'_>, index_path: &PyAny, labels: &PyAny,
+    block_rows: Option<&PyAny>, seed: Option<&PyAny>,
+) -> PyResult<Vec<f64>> {
+    evaluate(py, index_path, labels, block_rows, seed, crate::silhouette_samples_file)
+}
+
+/// Compute the mean of the per-row silhouettes without storing a distance matrix.
+/// Hashable labels follow Python dictionary equality. The default block size is 128.
+#[pyfunction]
+#[pyo3(signature = (index_path, labels, *, block_rows=None, seed=None))]
+pub(crate) fn silhouette_score_file(
+    py: Python<'_>, index_path: &PyAny, labels: &PyAny,
+    block_rows: Option<&PyAny>, seed: Option<&PyAny>,
+) -> PyResult<f64> {
+    evaluate(py, index_path, labels, block_rows, seed, crate::silhouette_score_file)
+}

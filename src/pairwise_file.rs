@@ -347,8 +347,12 @@ impl PairwiseFileTiles {
         Ok(())
     }
 
-    fn next_tile(&mut self) -> io::Result<Option<(usize, usize, Array2<f64>)>> {
-        let ranged = self.mode != TileScores::Neighbors;
+    // Complete rows in candidate-ID order for reductions over all columns.
+    pub(super) fn next_row_tile(&mut self) -> io::Result<Option<(usize, usize, Array2<f64>)>> {
+        self.next_tile(false)
+    }
+
+    fn next_tile(&mut self, ranged: bool) -> io::Result<Option<(usize, usize, Array2<f64>)>> {
         if ranged && self.tile_offset == self.stop_tile {
             // Empty ranges still verify every source record, checksum and EOF.
             self.finish()?;
@@ -452,7 +456,7 @@ impl Iterator for PairwiseFileTiles {
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.state != State::Open { return None; }
-        match self.next_tile() {
+        match self.next_tile(true) {
             Ok(tile) => tile.map(Ok),
             Err(error) => {
                 self.fail();
@@ -561,7 +565,7 @@ impl PairwiseFileTopK {
             scan.query_scorers = None;
         } else {
             while scan.query.is_some() {
-                let (_, column, tile) = scan.next_tile()?.expect("active query has a tile");
+                let (_, column, tile) = scan.next_row_tile()?.expect("active query has a tile");
                 let rows = first_local..first_local + heaps.len();
                 let scores = tile.slice_axis(ndarray::Axis(0), rows.into());
                 merge_tile_rows(&mut heaps, scores, offset, column, k, self.min_score)?;
