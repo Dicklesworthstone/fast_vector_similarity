@@ -5,6 +5,28 @@ use crate::{
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use crate::index::persistence::SnapshotReader;
+use std::fs::File;
+
+fn streaming_snapshot_error(error: std::io::Error) -> PyErr {
+    if error.kind() == std::io::ErrorKind::InvalidInput {
+        PyValueError::new_err(error.to_string())
+    } else {
+        python_index::snapshot_error(error)
+    }
+}
+
+fn snapshot_chunk_rows(value: Option<&PyAny>) -> PyResult<usize> {
+    let rows = value
+        .filter(|value| !value.is_none())
+        .map(|value| python_index::nonnegative_size(value, "chunk_rows"))
+        .transpose()?
+        .unwrap_or(4096);
+    if rows == 0 {
+        return Err(PyValueError::new_err("chunk_rows must be greater than zero"));
+    }
+    Ok(rows)
+}
 
 /// Keep the best k original row IDs while scanning a corpus in successive blocks.
 ///
@@ -101,6 +123,41 @@ impl PyStreamingTopK {
         };
         py.allow_threads(|| self.inner.add_index_filtered(index, options))
             .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+
+    /// Search a saved prepared index with bounded resident candidate storage.
+    ///
+    /// chunk_rows defaults to 4096 and must be positive. The snapshot is read
+    /// once, decoded without repeating corpus preparation, and fully validated.
+    /// Its checksum, shape, metric, and filters are checked before any results
+    /// or progress are committed. Corrupt or truncated files leave this stream
+    /// unchanged. candidate_indices and exclude_index address the whole file;
+    /// output row IDs include all preceding blocks. Disk I/O and scoring
+    /// release the GIL. The file is closed when this call returns.
+    #[pyo3(signature = (path, *, chunk_rows=None, candidate_indices=None, exclude_index=None, min_score=None))]
+    fn add_file(
+        &mut self,
+        py: Python<'_>,
+        path: &PyAny,
+        chunk_rows: Option<&PyAny>,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        min_score: Option<&PyAny>,
+    ) -> PyResult<()> {
+        let chunk_rows = snapshot_chunk_rows(chunk_rows)?;
+        let path = python_index::snapshot_path(py, path)?;
+        let snapshot = py
+            .allow_threads(|| SnapshotReader::new(File::open(path)?))
+            .map_err(python_index::snapshot_error)?;
+        let selection = python_index::candidate_filter(candidate_indices, snapshot.len())?;
+        let options = SearchOptions {
+            selection: selection.as_ref().map(python_index::CandidateFilter::selection),
+            exclude_index: python_index::optional_index(exclude_index, "exclude_index")?,
+            min_score: python_index::minimum_score(min_score)?,
+        };
+        py.allow_threads(|| self.inner.add_snapshot_filtered(snapshot, chunk_rows, options))
+            .map_err(streaming_snapshot_error)
     }
 
     /// Return a snapshot of (original_row_id, score) pairs, best first.
@@ -256,6 +313,47 @@ impl PyStreamingTopKMany {
                 .add_index_filtered(index, options, exclusions.as_deref())
         })
         .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+
+    /// Search a saved prepared index for every query using bounded row chunks.
+    ///
+    /// chunk_rows defaults to 4096 and must be positive. Preparation is reused
+    /// directly from the file. candidate_indices and exclude_index refer to
+    /// rows of the whole snapshot; exclude_indices contains global self IDs,
+    /// including preceding blocks, and may contain None. All file bytes and
+    /// filters are validated even for k=0 or an empty query batch. An I/O,
+    /// checksum, or validation failure leaves every query and rows_seen
+    /// unchanged. Reading and numerical work release the GIL.
+    #[pyo3(signature = (path, *, chunk_rows=None, candidate_indices=None, exclude_index=None, exclude_indices=None, min_score=None))]
+    fn add_file(
+        &mut self,
+        py: Python<'_>,
+        path: &PyAny,
+        chunk_rows: Option<&PyAny>,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        exclude_indices: Option<&PyAny>,
+        min_score: Option<&PyAny>,
+    ) -> PyResult<()> {
+        let chunk_rows = snapshot_chunk_rows(chunk_rows)?;
+        let path = python_index::snapshot_path(py, path)?;
+        let snapshot = py
+            .allow_threads(|| SnapshotReader::new(File::open(path)?))
+            .map_err(python_index::snapshot_error)?;
+        let selection = python_index::candidate_filter(candidate_indices, snapshot.len())?;
+        let options = SearchOptions {
+            selection: selection.as_ref().map(python_index::CandidateFilter::selection),
+            exclude_index: python_index::optional_index(exclude_index, "exclude_index")?,
+            min_score: python_index::minimum_score(min_score)?,
+        };
+        let exclusions = python_index::excluded_indices(exclude_indices)?;
+        py.allow_threads(|| {
+            self.inner.add_snapshot_filtered(
+                snapshot, chunk_rows, options, exclusions.as_deref(),
+            )
+        })
+        .map_err(streaming_snapshot_error)
     }
 
     /// Return one best-first (original_row_id, score) list per query.

@@ -12,7 +12,7 @@ use pyo3::types::{PyBool, PyBytes, PyComplex, PyFloat, PyLong};
 use std::io;
 use std::path::PathBuf;
 
-fn snapshot_error(error: io::Error) -> PyErr {
+pub(crate) fn snapshot_error(error: io::Error) -> PyErr {
     match error.kind() {
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
             PyValueError::new_err(error.to_string())
@@ -22,7 +22,7 @@ fn snapshot_error(error: io::Error) -> PyErr {
     }
 }
 
-fn snapshot_path(py: Python<'_>, path: &PyAny) -> PyResult<PathBuf> {
+pub(crate) fn snapshot_path(py: Python<'_>, path: &PyAny) -> PyResult<PathBuf> {
     // PyO3 0.19 handles pathlib.Path but not arbitrary os.PathLike objects.
     // fsdecode resolves that protocol and bytes with the filesystem encoding,
     // including surrogate escapes, before releasing the GIL.

@@ -126,91 +126,10 @@ impl SimilarityIndex {
     /// Memory is proportional to the loaded representation plus a bounded
     /// input buffer and one histogram row. The stream must end after the index.
     pub fn read_from(reader: impl Read) -> io::Result<Self> {
-        let mut reader = Decoder {
-            inner: BufReader::new(reader), hash: HASH_OFFSET, remaining: None,
-        };
-        if &reader.bytes::<8>()? != MAGIC { return Err(invalid("invalid index magic")); }
-        if u32::from_le_bytes(reader.bytes()?) != VERSION {
-            return Err(invalid("unsupported index format version"));
-        }
-        let flags = reader.bytes::<4>()?;
-        let measure = measure(flags[0])?;
-        let storage = representation(measure);
-        if flags[1] != storage || flags[2..] != [0, 0] {
-            return Err(invalid("invalid index representation or reserved flags"));
-        }
-        let rows_u64 = u64::from_le_bytes(reader.bytes()?);
-        let dimensions_u64 = u64::from_le_bytes(reader.bytes()?);
-        let payload = u64::from_le_bytes(reader.bytes()?);
-        let rows = usize::try_from(rows_u64).map_err(|_| invalid("index row count overflows"))?;
-        let dimensions = usize::try_from(dimensions_u64)
-            .map_err(|_| invalid("index dimensions overflow"))?;
-        let coordinates = rows.checked_mul(dimensions)
-            .filter(|&count| count <= isize::MAX as usize / 8)
-            .ok_or_else(|| invalid("index shape overflows"))?;
-        if rows > isize::MAX as usize || dimensions > isize::MAX as usize {
-            return Err(invalid("index axis overflows"));
-        }
-        if storage < 2 {
-            if payload != coordinate_payload(rows_u64, dimensions_u64, storage == 1)? {
-                return Err(invalid("index payload length does not match its shape"));
-            }
-        } else {
-            let maximum = dimensions_u64.checked_add(HISTOGRAM_METADATA + 1)
-                .and_then(|per_row| per_row.checked_mul(rows_u64))
-                .ok_or_else(|| invalid("histogram payload size overflows"))?;
-            if payload < rows_u64 || payload > maximum {
-                return Err(invalid("histogram payload length does not match its shape"));
-            }
-        }
-        reader.remaining = Some(payload);
-        let corpus = if storage < 2 {
-            let mut values = Vec::new();
-            let mut norms = (storage == 1).then(Vec::new);
-            if let Some(norms) = &mut norms {
-                for _ in 0..rows {
-                    let norm = reader.number()?;
-                    let start = values.len();
-                    reader.numbers_into(dimensions, &mut values)?;
-                    validate_prepared(measure, &values[start..], norm)?;
-                    norms.try_reserve(1).map_err(allocation)?;
-                    norms.push(norm);
-                }
-            } else { reader.numbers_into(coordinates, &mut values)?; }
-            let candidates = Array2::from_shape_vec((rows, dimensions), values)
-                .map_err(|_| invalid("invalid index matrix shape"))?;
-            Corpus::Coordinates { candidates, prepared_norms: norms }
-        } else {
-            let mut prepared = Vec::new();
-            for _ in 0..rows {
-                let row = match reader.bytes::<1>()?[0] {
-                    0 => None,
-                    1 => {
-                        let labels = reader.labels(dimensions)?;
-                        let mut probabilities = [0.0; 20];
-                        for probability in &mut probabilities { *probability = reader.number()?; }
-                        let entropy = reader.number()?;
-                        Some(PreparedHistogram::from_stored_parts(labels, probabilities, entropy)
-                            .ok_or_else(|| invalid("inconsistent prepared histogram"))?)
-                    }
-                    _ => return Err(invalid("invalid histogram row tag")),
-                };
-                prepared.try_reserve(1).map_err(allocation)?;
-                prepared.push(row);
-            }
-            Corpus::Histograms { rows: prepared, dimensions }
-        };
-        if reader.remaining != Some(0) { return Err(invalid("unused bytes in index payload")); }
-        let mut checksum = [0; 8];
-        reader.inner.read_exact(&mut checksum)?;
-        if u64::from_le_bytes(checksum) != reader.hash {
-            return Err(invalid("index checksum mismatch"));
-        }
-        let mut trailing = [0];
-        if reader.inner.read(&mut trailing)? != 0 {
-            return Err(invalid("trailing bytes after index snapshot"));
-        }
-        Ok(Self { corpus, measure })
+        let mut snapshot = SnapshotReader::new(reader)?;
+        let index = snapshot.read_chunk(snapshot.len())?;
+        snapshot.finish()?;
+        Ok(index)
     }
 
     /// Write and sync a sibling temporary file, then atomically replace the
@@ -263,6 +182,147 @@ impl SimilarityIndex {
     /// Load a prepared index from a snapshot file.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         Self::read_from(File::open(path)?)
+    }
+}
+
+/// Incremental decoding of the same prepared snapshot format used by load.
+/// A chunk owns only its decoded rows; header claims never preallocate storage.
+/// Callers must finish validation before adopting results computed from chunks.
+pub(crate) struct SnapshotReader<R: Read> {
+    decoder: Decoder<R>,
+    measure: SimilarityMeasure,
+    storage: u8,
+    rows: usize,
+    dimensions: usize,
+    rows_read: usize,
+}
+
+impl<R: Read> SnapshotReader<R> {
+    pub(crate) fn new(reader: R) -> io::Result<Self> {
+        let mut reader = Decoder {
+            inner: BufReader::new(reader), hash: HASH_OFFSET, remaining: None,
+        };
+        if &reader.bytes::<8>()? != MAGIC { return Err(invalid("invalid index magic")); }
+        if u32::from_le_bytes(reader.bytes()?) != VERSION {
+            return Err(invalid("unsupported index format version"));
+        }
+        let flags = reader.bytes::<4>()?;
+        let measure = measure(flags[0])?;
+        let storage = representation(measure);
+        if flags[1] != storage || flags[2..] != [0, 0] {
+            return Err(invalid("invalid index representation or reserved flags"));
+        }
+        let rows_u64 = u64::from_le_bytes(reader.bytes()?);
+        let dimensions_u64 = u64::from_le_bytes(reader.bytes()?);
+        let payload = u64::from_le_bytes(reader.bytes()?);
+        let rows = usize::try_from(rows_u64).map_err(|_| invalid("index row count overflows"))?;
+        let dimensions = usize::try_from(dimensions_u64)
+            .map_err(|_| invalid("index dimensions overflow"))?;
+        let _coordinates = rows.checked_mul(dimensions)
+            .filter(|&count| count <= isize::MAX as usize / 8)
+            .ok_or_else(|| invalid("index shape overflows"))?;
+        if rows > isize::MAX as usize || dimensions > isize::MAX as usize {
+            return Err(invalid("index axis overflows"));
+        }
+        if storage < 2 {
+            if payload != coordinate_payload(rows_u64, dimensions_u64, storage == 1)? {
+                return Err(invalid("index payload length does not match its shape"));
+            }
+        } else {
+            let maximum = dimensions_u64.checked_add(HISTOGRAM_METADATA + 1)
+                .and_then(|per_row| per_row.checked_mul(rows_u64))
+                .ok_or_else(|| invalid("histogram payload size overflows"))?;
+            if payload < rows_u64 || payload > maximum {
+                return Err(invalid("histogram payload length does not match its shape"));
+            }
+        }
+        reader.remaining = Some(payload);
+        Ok(Self {
+            decoder: reader, measure, storage, rows, dimensions, rows_read: 0,
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize { self.rows }
+
+    pub(crate) fn dimensions(&self) -> usize { self.dimensions }
+
+    pub(crate) fn measure(&self) -> SimilarityMeasure { self.measure }
+
+    pub(crate) fn remaining_rows(&self) -> usize { self.rows - self.rows_read }
+
+    // Raw zero-coordinate rows contain no payload and no per-row metadata.
+    // Streaming queries of that dimension are always undefined. Consume their
+    // shape at once rather than looping over an arbitrarily large row header.
+    pub(crate) fn skip_empty_raw_rows(&mut self) {
+        if self.storage == 0 && self.dimensions == 0 {
+            self.rows_read = self.rows;
+        }
+    }
+
+    pub(crate) fn read_chunk(&mut self, limit: usize) -> io::Result<SimilarityIndex> {
+        let rows = limit.min(self.remaining_rows());
+        let dimensions = self.dimensions;
+        let measure = self.measure;
+        let storage = self.storage;
+        // The complete product was checked in new, so every chunk fits too.
+        let coordinates = rows * dimensions;
+        let reader = &mut self.decoder;
+        let corpus = if storage < 2 {
+            let mut values = Vec::new();
+            let mut norms = (storage == 1).then(Vec::new);
+            if let Some(norms) = &mut norms {
+                for _ in 0..rows {
+                    let norm = reader.number()?;
+                    let start = values.len();
+                    reader.numbers_into(dimensions, &mut values)?;
+                    validate_prepared(measure, &values[start..], norm)?;
+                    norms.try_reserve(1).map_err(allocation)?;
+                    norms.push(norm);
+                }
+            } else { reader.numbers_into(coordinates, &mut values)?; }
+            let candidates = Array2::from_shape_vec((rows, dimensions), values)
+                .map_err(|_| invalid("invalid index matrix shape"))?;
+            Corpus::Coordinates { candidates, prepared_norms: norms }
+        } else {
+            let mut prepared = Vec::new();
+            for _ in 0..rows {
+                let row = match reader.bytes::<1>()?[0] {
+                    0 => None,
+                    1 => {
+                        let labels = reader.labels(dimensions)?;
+                        let mut probabilities = [0.0; 20];
+                        for probability in &mut probabilities { *probability = reader.number()?; }
+                        let entropy = reader.number()?;
+                        Some(PreparedHistogram::from_stored_parts(labels, probabilities, entropy)
+                            .ok_or_else(|| invalid("inconsistent prepared histogram"))?)
+                    }
+                    _ => return Err(invalid("invalid histogram row tag")),
+                };
+                prepared.try_reserve(1).map_err(allocation)?;
+                prepared.push(row);
+            }
+            Corpus::Histograms { rows: prepared, dimensions }
+        };
+        self.rows_read += rows;
+        Ok(SimilarityIndex { corpus, measure })
+    }
+
+    pub(crate) fn finish(self) -> io::Result<()> {
+        if self.rows_read != self.rows {
+            return Err(invalid("unread rows in index snapshot"));
+        }
+        let mut reader = self.decoder;
+        if reader.remaining != Some(0) { return Err(invalid("unused bytes in index payload")); }
+        let mut checksum = [0; 8];
+        reader.inner.read_exact(&mut checksum)?;
+        if u64::from_le_bytes(checksum) != reader.hash {
+            return Err(invalid("index checksum mismatch"));
+        }
+        let mut trailing = [0];
+        if reader.inner.read(&mut trailing)? != 0 {
+            return Err(invalid("trailing bytes after index snapshot"));
+        }
+        Ok(())
     }
 }
 

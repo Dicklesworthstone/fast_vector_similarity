@@ -1061,6 +1061,61 @@ Use `cosine_index.as_ref()` to borrow a `CosineIndex` as a `SimilarityIndex`.
 Metric mismatches return `StreamingSearchError::IndexMeasureMismatch`; dimension,
 filter, and row-count errors keep the existing streaming error types.
 
+### Searching saved indexes with bounded memory
+
+`StreamingTopK.add_file(path)` and `StreamingTopKMany.add_file(path)` search a
+saved `SimilarityIndex` or `CosineIndex` directly. The file can be larger than
+available memory: rows are decoded and scored in chunks, using their saved
+preparation, without loading the whole snapshot or reconstructing raw vectors.
+
+```python
+import fast_vector_similarity as fvs
+
+# A previously prepared snapshot can be much larger than this query batch.
+search = fvs.StreamingTopKMany(queries, 10, "spearman_rho", seed=42)
+search.add_file("corpus.fvs", chunk_rows=2048)
+neighbors = search.matches()
+
+# More files and in-memory blocks continue the same global row sequence.
+search.add_file("new-corpus.fvs", chunk_rows=2048)
+```
+
+`chunk_rows` is a positive maximum number of resident candidate rows; omission
+or `None` uses 4096. Working storage includes that prepared chunk, query state,
+top-k selection heaps, staged best matches, and each metric's working memory.
+It does not grow with the number of rows in the saved file. Building a new
+snapshot still uses the existing index construction API.
+
+The same filters are available as with `add_index`. `candidate_indices` and
+`exclude_index` refer to positions within the **whole file**, independent of
+chunk boundaries. The many-query `exclude_indices` values are **global** self
+IDs, including rows in preceding blocks or files. `min_score` is inclusive.
+Every saved row consumes a global ID, including filtered or undefined rows.
+For an explicit seed, changing `chunk_rows` preserves scores and ordering.
+
+Each append is transactional. The stream stages its best matches while reading
+and adopts them only after validating all saved rows, the checksum, and the end
+of the file. A truncated, corrupt, incompatible, or unreadable snapshot leaves
+both `rows_seen` and every query's matches unchanged. An empty selection,
+`k=0`, or an empty query batch still requires a valid complete snapshot.
+Filters and the metric/dimension schema are validated before scoring. Files
+must remain unchanged while they are being read.
+
+Python accepts strings, bytes, and `os.PathLike` paths. File I/O and numerical
+work release the GIL; separate accumulators can read the same file concurrently.
+The file is closed before the call returns. Invalid snapshots and arguments
+raise `ValueError`; filesystem failures retain their `OSError` subclasses.
+
+Rust provides `add_file(path, chunk_rows)` and
+`add_reader(reader: impl std::io::Read, chunk_rows)` on both streaming types.
+Their `*_filtered` variants take `SearchOptions`, with optional global
+per-query exclusions on `StreamingTopKMany`. Reader methods support sources
+that cannot seek, including decompression adapters and network streams.
+All return `std::io::Result<()>`; invalid arguments use `InvalidInput`,
+invalid payloads use `InvalidData` or `UnexpectedEof`, and reader errors
+propagate without publishing partial search results.
+
+
 ### Filtered retrieval and self-neighbor exclusion
 
 Search an eligible subset of an existing corpus without copying its rows or

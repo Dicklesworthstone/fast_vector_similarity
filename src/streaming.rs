@@ -1,10 +1,14 @@
 //! Exact top-k retrieval over successive raw or prepared candidate blocks.
 
+use crate::index::persistence::SnapshotReader;
 use crate::search::{select_top_k_filtered, QueryScorer};
-use crate::{SearchError, SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
+use crate::{CandidateSelection, SearchError, SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
 use std::{error::Error, fmt};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
 
 /// An invalid candidate block supplied to a streaming search.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -249,6 +253,80 @@ impl StreamingTopK {
         // Both inputs are already ordered by score and then global row ID.
         // Retaining only a block's own top k cannot discard a global winner.
         let best = merge_best(&self.best, &block_best, self.k);
+        self.best = best;
+        self.rows_seen = next_rows;
+        Ok(())
+    }
+
+
+    /// Search a saved prepared snapshot without loading the complete corpus.
+    ///
+    /// At most chunk_rows prepared rows are held at once. Candidate preparation
+    /// is restored exactly, and seeded scores use global IDs after prior blocks.
+    /// A positive chunk_rows is required. Every byte, row, checksum and trailing
+    /// EOF is validated even with k = 0 or an undefined query. Read/format errors
+    /// leave both matches and rows_seen unchanged; invalid schema or options
+    /// report io::ErrorKind::InvalidInput.
+    pub fn add_reader(
+        &mut self,
+        reader: impl Read,
+        chunk_rows: usize,
+    ) -> io::Result<()> {
+        self.add_reader_filtered(reader, chunk_rows, SearchOptions::default())
+    }
+
+    /// Search a snapshot with filters local to the complete saved corpus.
+    ///
+    /// Selection and exclusion positions refer to the snapshot, independent
+    /// of chunk_rows. All snapshot rows advance global IDs, including filtered
+    /// and undefined rows. Options affect only this append. Results are adopted
+    /// only after the complete snapshot passes validation.
+    pub fn add_reader_filtered(
+        &mut self,
+        reader: impl Read,
+        chunk_rows: usize,
+        options: SearchOptions<'_>,
+    ) -> io::Result<()> {
+        self.add_snapshot_filtered(SnapshotReader::new(reader)?, chunk_rows, options)
+    }
+
+    /// Open and search a prepared snapshot using bounded candidate storage.
+    pub fn add_file(
+        &mut self,
+        path: impl AsRef<Path>,
+        chunk_rows: usize,
+    ) -> io::Result<()> {
+        self.add_reader(File::open(path)?, chunk_rows)
+    }
+
+    /// Open a snapshot and apply filters local to its complete saved corpus.
+    pub fn add_file_filtered(
+        &mut self,
+        path: impl AsRef<Path>,
+        chunk_rows: usize,
+        options: SearchOptions<'_>,
+    ) -> io::Result<()> {
+        self.add_reader_filtered(File::open(path)?, chunk_rows, options)
+    }
+
+    // Python reads the header before building a validated sparse selection.
+    // Keeping the same reader avoids reopening the file or racing its identity.
+    pub(crate) fn add_snapshot_filtered<R: Read>(
+        &mut self,
+        snapshot: SnapshotReader<R>,
+        chunk_rows: usize,
+        options: SearchOptions<'_>,
+    ) -> io::Result<()> {
+        let next_rows = validate_snapshot(
+            &snapshot, chunk_rows, self.dimensions, self.measure, self.rows_seen, options,
+        )?;
+        let mut best = self.best.clone();
+        visit_snapshot(snapshot, chunk_rows, self.rows_seen, options, |index, offset, options| {
+            let matches = snapshot_matches(
+                index, &self.scorer, self.k, options, None, offset, true,
+            );
+            best = merge_best(&best, &matches, self.k);
+        })?;
         self.best = best;
         self.rows_seen = next_rows;
         Ok(())
@@ -532,6 +610,121 @@ impl StreamingTopKMany {
         Ok(())
     }
 
+
+    /// Search one saved prepared snapshot for every query in a single pass.
+    ///
+    /// At most chunk_rows prepared rows are held at once and shared across all
+    /// queries. No full corpus or query-by-corpus score matrix is allocated.
+    /// A positive chunk_rows is required. The complete snapshot, including
+    /// checksum and EOF, is validated before adopting any result or row count,
+    /// even for k = 0, no queries, or undefined queries. I/O and format errors
+    /// preserve the stream; invalid schema/options report InvalidInput.
+    pub fn add_reader(
+        &mut self,
+        reader: impl Read,
+        chunk_rows: usize,
+    ) -> io::Result<()> {
+        self.add_reader_filtered(reader, chunk_rows, SearchOptions::default(), None)
+    }
+
+    /// Search a saved snapshot with complete-snapshot filters and query self IDs.
+    ///
+    /// Shared selection and exclude_index positions are local to the complete
+    /// saved snapshot, independent of chunk_rows. Per-query exclude_indices are
+    /// global IDs, exactly as in add_index_filtered. Every supplied row advances
+    /// the global count, and filters affect only this append. All query results
+    /// are committed together after checksum and end-of-stream validation.
+    pub fn add_reader_filtered(
+        &mut self,
+        reader: impl Read,
+        chunk_rows: usize,
+        options: SearchOptions<'_>,
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> io::Result<()> {
+        self.add_snapshot_filtered(
+            SnapshotReader::new(reader)?, chunk_rows, options, exclude_indices,
+        )
+    }
+
+    /// Open and search a prepared snapshot using bounded candidate storage.
+    pub fn add_file(
+        &mut self,
+        path: impl AsRef<Path>,
+        chunk_rows: usize,
+    ) -> io::Result<()> {
+        self.add_reader(File::open(path)?, chunk_rows)
+    }
+
+    /// Open a snapshot with whole-snapshot filters and global query exclusions.
+    pub fn add_file_filtered(
+        &mut self,
+        path: impl AsRef<Path>,
+        chunk_rows: usize,
+        options: SearchOptions<'_>,
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> io::Result<()> {
+        self.add_reader_filtered(File::open(path)?, chunk_rows, options, exclude_indices)
+    }
+
+    pub(crate) fn add_snapshot_filtered<R: Read>(
+        &mut self,
+        snapshot: SnapshotReader<R>,
+        chunk_rows: usize,
+        options: SearchOptions<'_>,
+        exclude_indices: Option<&[Option<usize>]>,
+    ) -> io::Result<()> {
+        let next_rows = validate_snapshot(
+            &snapshot, chunk_rows, self.dimensions, self.measure, self.rows_seen, options,
+        )?;
+        if let Some(excluded) = exclude_indices {
+            if excluded.len() != self.len() {
+                return Err(snapshot_input(StreamingSearchError::InvalidFilter(
+                    SearchError::ExclusionCountMismatch {
+                        expected: self.len(), actual: excluded.len(),
+                    },
+                )));
+            }
+        }
+        let mut best = self.best.clone();
+        let score_any = self.k != 0 && self.scorers.iter().any(|scorer| scorer.valid_query);
+        visit_snapshot(snapshot, chunk_rows, self.rows_seen, options, |index, offset, options| {
+            if !score_any || options.candidate_count(index.len()) == 0 {
+                return;
+            }
+            let query_exclusion = |query: usize| {
+                exclude_indices
+                    .and_then(|excluded| excluded[query])
+                    .and_then(|global| global.checked_sub(offset))
+                    .filter(|&local| local < index.len())
+            };
+            if self.len() == 1 {
+                let matches = snapshot_matches(
+                    index, &self.scorers[0], self.k, options, query_exclusion(0), offset, true,
+                );
+                best[0] = merge_best(&best[0], &matches, self.k);
+                return;
+            }
+            // Bound active query heaps even if a metric uses nested Rayon work.
+            let workers = rayon::current_num_threads().min(self.len());
+            let queries_per_chunk = self.len() / workers + usize::from(self.len() % workers != 0);
+            best.par_chunks_mut(queries_per_chunk)
+                .zip(self.scorers.par_chunks(queries_per_chunk))
+                .enumerate()
+                .for_each(|(chunk, (results, scorers))| {
+                    for (within_chunk, (result, scorer)) in results.iter_mut().zip(scorers).enumerate() {
+                        let query = chunk * queries_per_chunk + within_chunk;
+                        let matches = snapshot_matches(
+                            index, scorer, self.k, options, query_exclusion(query), offset, false,
+                        );
+                        *result = merge_best(result, &matches, self.k);
+                    }
+                });
+        })?;
+        self.best = best;
+        self.rows_seen = next_rows;
+        Ok(())
+    }
+
     /// Current matches for each query, preserving original query order.
     /// Each list is sorted by descending score and ascending global row ID.
     pub fn matches(&self) -> &[Vec<SimilarityMatch>] {
@@ -572,6 +765,92 @@ impl StreamingTopKMany {
     pub fn measure(&self) -> SimilarityMeasure {
         self.measure
     }
+}
+
+
+fn snapshot_input(error: StreamingSearchError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, error)
+}
+
+fn validate_snapshot<R: Read>(
+    snapshot: &SnapshotReader<R>,
+    chunk_rows: usize,
+    dimensions: usize,
+    measure: SimilarityMeasure,
+    rows_seen: usize,
+    options: SearchOptions<'_>,
+) -> io::Result<usize> {
+    if chunk_rows == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "chunk_rows must be positive"));
+    }
+    if snapshot.dimensions() != dimensions {
+        return Err(snapshot_input(StreamingSearchError::BlockDimensionMismatch {
+            expected: dimensions, actual: snapshot.dimensions(),
+        }));
+    }
+    if snapshot.measure() != measure {
+        return Err(snapshot_input(StreamingSearchError::IndexMeasureMismatch {
+            expected: measure, actual: snapshot.measure(),
+        }));
+    }
+    options.validate(snapshot.len())
+        .map_err(|error| snapshot_input(StreamingSearchError::InvalidFilter(error)))?;
+    validate_row_count(snapshot.len(), rows_seen).map_err(snapshot_input)
+}
+
+// Filters describe the complete snapshot. Rebase only the selected row IDs
+// belonging to each chunk; binary searches avoid rescanning a large selection.
+// All row data is still decoded and validated, including unselected rows.
+fn visit_snapshot<R: Read>(
+    mut snapshot: SnapshotReader<R>,
+    chunk_rows: usize,
+    global_offset: usize,
+    options: SearchOptions<'_>,
+    mut visit: impl FnMut(&SimilarityIndex, usize, SearchOptions<'_>),
+) -> io::Result<()> {
+    snapshot.skip_empty_raw_rows();
+    let mut chunk_start = 0;
+    while snapshot.remaining_rows() != 0 {
+        let index = snapshot.read_chunk(chunk_rows)?;
+        let chunk_end = chunk_start + index.len();
+        let selection = options.selection.map(|selection| {
+            let indices = selection.indices();
+            let start = indices.partition_point(|&row| row < chunk_start);
+            let end = indices.partition_point(|&row| row < chunk_end);
+            CandidateSelection::new(
+                index.len(), indices[start..end].iter().map(|&row| row - chunk_start),
+            ).expect("validated snapshot selection remains within chunk bounds")
+        });
+        let exclude_index = options.exclude_index
+            .and_then(|row| row.checked_sub(chunk_start))
+            .filter(|&row| row < index.len());
+        let chunk_options = SearchOptions {
+            selection: selection.as_ref(), exclude_index, min_score: options.min_score,
+        };
+        visit(&index, global_offset + chunk_start, chunk_options);
+        chunk_start = chunk_end;
+    }
+    snapshot.finish()
+}
+
+fn snapshot_matches(
+    index: &SimilarityIndex,
+    scorer: &QueryScorer<'_>,
+    k: usize,
+    options: SearchOptions<'_>,
+    query_exclusion: Option<usize>,
+    offset: usize,
+    parallel: bool,
+) -> Vec<SimilarityMatch> {
+    if !scorer.valid_query {
+        return Vec::new();
+    }
+    let mut matches = select_top_k_filtered(
+        index.len(), k, parallel, options, query_exclusion,
+        |row| index.score_with_row_id(scorer, row, offset + row),
+    );
+    for entry in &mut matches { entry.index += offset; }
+    matches
 }
 
 fn validate_row_count(block_rows: usize, rows_seen: usize) -> Result<usize, StreamingSearchError> {
