@@ -64,24 +64,49 @@ fn evaluate<T: Send>(
 /// Compute each row's silhouette from a prepared snapshot in bounded tiles.
 /// Supply one hashable cluster label per original row. Singleton clusters
 /// contribute zero. The calculation uses the index's pairwise distances.
+/// With sample_indices, compute only those original rows against all clusters,
+/// preserving requested order and duplicate IDs.
 #[pyfunction]
-#[pyo3(signature = (index_path, labels, *, block_rows=None, seed=None))]
+#[pyo3(signature = (index_path, labels, *, block_rows=None, seed=None, sample_indices=None))]
 pub(crate) fn silhouette_samples_file(
     py: Python<'_>, index_path: &PyAny, labels: &PyAny,
-    block_rows: Option<&PyAny>, seed: Option<&PyAny>,
+    block_rows: Option<&PyAny>, seed: Option<&PyAny>, sample_indices: Option<&PyAny>,
 ) -> PyResult<Vec<f64>> {
-    evaluate(py, index_path, labels, block_rows, seed, crate::silhouette_samples_file)
+    let selected = sample_indices.filter(|value| !value.is_none())
+        .map(|value| python_index::row_indices(value, "sample_indices")).transpose()?;
+    evaluate(py, index_path, labels, block_rows, seed, |path, labels, seed, rows| {
+        match selected {
+            Some(indices) => crate::silhouette_samples_file_selected(path, labels, &indices, seed, rows),
+            None => crate::silhouette_samples_file(path, labels, seed, rows),
+        }
+    })
 }
 
 /// Compute the mean of the per-row silhouettes without storing a distance matrix.
 /// Hashable labels follow Python dictionary equality. The default block size is 128.
+/// With sample_indices, average exact coefficients for selected original rows;
+/// each selected row still uses every cluster member. Empty samples are invalid.
 #[pyfunction]
-#[pyo3(signature = (index_path, labels, *, block_rows=None, seed=None))]
+#[pyo3(signature = (index_path, labels, *, block_rows=None, seed=None, sample_indices=None))]
 pub(crate) fn silhouette_score_file(
     py: Python<'_>, index_path: &PyAny, labels: &PyAny,
-    block_rows: Option<&PyAny>, seed: Option<&PyAny>,
+    block_rows: Option<&PyAny>, seed: Option<&PyAny>, sample_indices: Option<&PyAny>,
 ) -> PyResult<f64> {
-    evaluate(py, index_path, labels, block_rows, seed, crate::silhouette_score_file)
+    let selected = sample_indices.filter(|value| !value.is_none())
+        .map(|value| python_index::row_indices(value, "sample_indices")).transpose()?;
+    evaluate(py, index_path, labels, block_rows, seed, |path, labels, seed, rows| {
+        match selected {
+            Some(indices) => {
+                let scores = crate::silhouette_samples_file_selected(path, labels, &indices, seed, rows)?;
+                if scores.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                        "sample_indices must contain at least one row for a mean silhouette"));
+                }
+                Ok(scores.iter().sum::<f64>() / scores.len() as f64)
+            }
+            None => crate::silhouette_score_file(path, labels, seed, rows),
+        }
+    })
 }
 
 /// Evaluate multiple cluster assignments against the same pairwise distances.

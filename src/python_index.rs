@@ -298,7 +298,7 @@ impl CandidateFilter<'_> {
     }
 }
 
-fn row_indices(value: &PyAny, name: &str) -> PyResult<Vec<usize>> {
+pub(crate) fn row_indices(value: &PyAny, name: &str) -> PyResult<Vec<usize>> {
     array_shape(value, 1, name)?;
     let items: Vec<&PyAny> = value.extract().map_err(|_| {
         PyValueError::new_err(format!("{name} must be a sequence of non-negative integers"))

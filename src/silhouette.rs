@@ -5,6 +5,10 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 
+#[path = "silhouette_sampled.rs"]
+mod sampled;
+pub use sampled::silhouette_samples_file_selected;
+
 fn label_error(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }

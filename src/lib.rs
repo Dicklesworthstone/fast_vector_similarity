@@ -34,7 +34,7 @@ pub use index::{CosineLshError, CosineLshIndex, SimilarityIndex};
 pub use index::persistence::{
     connected_components_file,
     dbscan_file, PairwiseFileEdges, ScoreFileEdges, SimilarityEdge,
-    silhouette_samples_file, silhouette_score_file, silhouette_scores_file,
+    silhouette_samples_file, silhouette_samples_file_selected, silhouette_score_file, silhouette_scores_file,
     write_pairwise_condensed_npy, write_pairwise_matrix_npy, write_score_matrix_npy,
     pairwise_top_k_file, PairwiseFileTiles, PairwiseFileTopK, ScoreFileTiles, ScoreFileTopK, SimilarityIndexReader, SimilarityIndexWriter,
 };

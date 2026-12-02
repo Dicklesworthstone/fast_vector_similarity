@@ -1251,6 +1251,55 @@ means = fvs.silhouette_scores_file(
 best_k = [2, 3, 4][max(range(len(means)), key=means.__getitem__)]
 ```
 
+#### Sampling rows for large-corpus silhouette evaluation
+
+Pass `sample_indices` to evaluate selected original rows against **all members
+of the original clusters**. Each returned coefficient matches the same row in
+a full evaluation, including its seeded pairwise distances. This reduces score
+work from O(n²) to O(m × n) for `m` distinct selected rows; it does not redefine
+clusters using only the sample.
+
+```python
+import random
+
+# Sample original row IDs uniformly without replacement, independently of
+# the optional seed controlling randomized similarity measures.
+sample = random.Random(42).sample(range(len(labels)), min(1000, len(labels)))
+estimated_mean = fvs.silhouette_score_file(
+    "candidates.fvs", labels, sample_indices=sample, block_rows=128, seed=42,
+)
+selected_coefficients = fvs.silhouette_samples_file(
+    "candidates.fvs", labels, sample_indices=sample, block_rows=128, seed=42,
+)
+```
+
+Supply the complete label sequence and IDs from the original saved corpus.
+Returned coefficients follow `sample_indices` order. Repeated IDs appear in
+the output repeatedly, but their distances are computed once; repeated IDs
+also receive repeated weight in the selected mean. Use a sample without
+replacement to avoid that weighting. A one-row selection is valid when the
+full labeling has enough clusters. An empty selection returns no coefficients;
+the mean function requires at least one selected row. Omitting `sample_indices`
+or passing `None` retains complete evaluation. IDs must be nonnegative integers;
+NumPy integer arrays, including strided arrays, are supported.
+
+The mean over selected rows estimates the complete mean; its accuracy depends
+on which rows are selected and how many. The selected coefficients themselves
+use the full cluster denominators and original pairwise scoring order. Only
+anchor-to-corpus distances are evaluated, so undefined distances exclusively
+between unselected rows do not block the selected result. An undefined distance
+involving a selected row raises an error with the original row IDs.
+
+All source records, checksums, and end-of-file are validated, even for an empty
+selection. Repeated scans retain the same opened file identity and reject
+in-place changes. Input memory stays bounded by the source block size, plus
+O(n + m + block_rows × cluster_count) label, selection, and accumulation
+storage and metric preparation. Candidate data is reread for each source block
+containing selected rows; storage bandwidth can therefore remain significant
+even when pair scoring is greatly reduced. Rust exposes
+`silhouette_samples_file_selected(path, labels, sample_indices, seed, block_rows)`;
+average its returned coefficients for a selected mean.
+
 ### Reusable cosine index and native array inputs
 
 For repeated queries over the same embeddings, construct a `CosineIndex` once.
