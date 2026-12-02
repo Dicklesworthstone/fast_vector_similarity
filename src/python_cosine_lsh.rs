@@ -142,4 +142,54 @@ impl PyCosineLshIndex {
             .map(|rows| rows.into_iter().map(python_index::matches).collect())
             .map_err(error)
     }
+
+    /// Return angular shortlists directly from a prepared cosine query index.
+    #[pyo3(signature = (query_index, *, probes_per_table=None))]
+    fn candidates_index(&self, py: Python<'_>, query_index: &PyAny,
+                        probes_per_table: Option<&PyAny>)
+        -> PyResult<Vec<python_index::PyCandidateSelection>> {
+        let queries = python_index::prepared_index(query_index)?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        py.allow_threads(|| self.inner.candidates_index(queries, probes))
+            .map(|rows| rows.into_iter().map(python_index::PyCandidateSelection::from_inner).collect())
+            .map_err(error)
+    }
+
+    /// Rank prepared cosine query rows without repeating their normalization.
+    /// Shared and per-query metadata filters use original candidate row IDs.
+    #[pyo3(signature = (query_index, k=None, *, probes_per_table=None, min_score=None, exclude_indices=None, candidate_indices=None, exclude_index=None, candidate_indices_by_query=None))]
+    fn top_k_index(&self, py: Python<'_>, query_index: &PyAny, k: Option<&PyAny>,
+                   probes_per_table: Option<&PyAny>, min_score: Option<&PyAny>,
+                   exclude_indices: Option<&PyAny>, candidate_indices: Option<&PyAny>,
+                   exclude_index: Option<&PyAny>, candidate_indices_by_query: Option<&PyAny>)
+        -> PyResult<Vec<Vec<(usize, f64)>>> {
+        let queries = python_index::prepared_index(query_index)?;
+        let k = size(k, "k", 10)?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        python_index::with_batch_options(
+            py, self.inner.len(), queries.len(), candidate_indices, candidate_indices_by_query,
+            exclude_index, exclude_indices, min_score, |filters, excluded| match filters {
+                BatchOptions::Shared(options) =>
+                    self.inner.top_k_index_filtered(queries, k, probes, options, excluded),
+                BatchOptions::PerQuery(options) =>
+                    self.inner.top_k_index_with_options(queries, k, probes, options, excluded),
+            },
+        )?
+            .map(|rows| rows.into_iter().map(python_index::matches).collect())
+            .map_err(error)
+    }
+
+    /// Build an approximate cosine neighbor graph from the stored corpus.
+    /// Each row excludes its own ID while duplicate vectors remain eligible.
+    #[pyo3(signature = (k=None, *, probes_per_table=None, min_score=None))]
+    fn pairwise_top_k(&self, py: Python<'_>, k: Option<&PyAny>,
+                      probes_per_table: Option<&PyAny>, min_score: Option<&PyAny>)
+        -> PyResult<Vec<Vec<(usize, f64)>>> {
+        let k = size(k, "k", 10)?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        let minimum = python_index::minimum_score(min_score)?;
+        py.allow_threads(|| self.inner.pairwise_top_k(k, probes, minimum))
+            .map(|rows| rows.into_iter().map(python_index::matches).collect())
+            .map_err(error)
+    }
 }

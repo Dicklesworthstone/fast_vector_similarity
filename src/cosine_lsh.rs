@@ -21,6 +21,9 @@ mod many;
 #[path = "cosine_lsh_io.rs"]
 mod persistence;
 
+#[path = "cosine_lsh_prepared.rs"]
+mod prepared;
+
 /// Invalid angular-index configuration, search dimensions, or filters.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CosineLshError {

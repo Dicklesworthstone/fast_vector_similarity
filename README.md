@@ -1417,6 +1417,50 @@ the exact index for an exhaustive filtered search. Rust exposes
 `top_k_filtered`, `top_k_many_filtered`, and `top_k_many_with_options`, using
 the existing `SearchOptions` and `CandidateSelection` types.
 
+#### Prepared queries and approximate neighbor graphs
+
+Query an angular index with a saved cosine query corpus using `top_k_index`.
+Both `CosineIndex` and cosine `SimilarityIndex` queries are accepted. Their
+stored coordinates and norms are reused, so the original query vectors are
+unnecessary and normalization is not repeated. Contiguous rows are borrowed;
+strided rows may need a temporary row copy during scoring. The query index
+must have the same dimension and cosine measure, but may have a different
+number of rows.
+
+```python
+queries = fvs.CosineIndex.load("queries.fvs")
+lookup = fvs.CosineLshIndex.load("embeddings.fvslsh")
+matches = lookup.top_k_index(queries, 10, probes_per_table=16)
+shortlists = lookup.candidates_index(queries, probes_per_table=16)
+
+# Build a directed neighbor graph from the stored corpus itself.
+graph = lookup.pairwise_top_k(10, probes_per_table=16, min_score=0.6)
+```
+
+`top_k_index` accepts the same shared and per-query selections, exclusions,
+threshold, and probe budget as `top_k_many`. Results retain query order and
+original candidate row IDs, and match searches using the original raw queries.
+It retains one active shortlist per worker rather than all shortlists at once.
+`candidates_index` returns reusable selections for reranking with another index.
+
+`pairwise_top_k` searches the stored corpus rows and excludes each row's own
+ID. Distinct rows containing the same vector remain eligible, and undefined
+rows have empty neighbor lists. The result contains one list per original row.
+Each edge uses the same canonical lower-ID scoring order as the exact pairwise
+API, preserving its score bits, inclusive threshold behavior, and tie ordering.
+Exhausting all buckets with at most 16 bits therefore reproduces the exact
+cosine neighbor graph. At smaller probe budgets, true neighbors can be missed
+and retrieved edges need not be symmetric.
+
+The approximate graph scores retrieved candidates instead of requiring every
+pair. It keeps the existing index, worker-local shortlists and top-k heaps, plus
+O(rows × min(k, rows - 1)) graph output; it never creates a dense score matrix.
+Large buckets or exhaustive probing can still require quadratic scoring.
+Python releases the GIL for both prepared search and graph construction, and
+both work after restoring a complete LSH snapshot. Rust exposes
+`candidates_index`, `top_k_index`, `top_k_index_filtered`,
+`top_k_index_with_options`, and `pairwise_top_k`.
+
 #### Saving an approximate search index
 
 Save the complete LSH index to retain its actual hyperplanes and bucket entries
