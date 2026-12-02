@@ -7,11 +7,12 @@ use crate::{CandidateSelection, SearchError, SearchOptions, SimilarityMatch, Sim
 use ndarray::{Array1, Array2, ArrayView1, Axis};
 use rand::{distributions::Open01, rngs::StdRng, Rng, SeedableRng};
 use rayon::prelude::*;
-use std::{collections::HashSet, error::Error, fmt};
+use std::{cmp::Ordering, collections::{BinaryHeap, HashSet}, error::Error, fmt};
 
 const MAX_TABLES: usize = 64;
 const MAX_BITS: usize = 64;
 const MAX_COEFFICIENTS: usize = 8_388_608;
+const MAX_PROBES_PER_TABLE: usize = 65_536;
 const LSH_STREAM: u64 = 0x434f_5349_4e45_4c53;
 
 /// Invalid angular-index configuration, search dimensions, or filters.
@@ -49,6 +50,32 @@ impl Error for CosineLshError {
 
 impl From<SearchError> for CosineLshError {
     fn from(error: SearchError) -> Self { Self::Search(error) }
+}
+
+/// One nonempty subset of hyperplanes to cross. `last` is a position in the
+/// sorted margin array, while `mask` uses the original signature bit numbers.
+/// Keeping the prefix cost avoids subtracting nearly equal floating-point
+/// sums when replacing the last bit with the next one.
+struct Probe {
+    cost: f64,
+    prefix_cost: f64,
+    mask: u64,
+    last: usize,
+}
+
+impl PartialEq for Probe {
+    fn eq(&self, other: &Self) -> bool { self.cmp(other) == Ordering::Equal }
+}
+impl Eq for Probe {}
+impl PartialOrd for Probe {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for Probe {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // BinaryHeap is a max heap; reverse both keys for cheapest-first
+        // traversal and a deterministic original-bit tie break.
+        other.cost.total_cmp(&self.cost).then_with(|| other.mask.cmp(&self.mask))
+    }
 }
 
 #[derive(Default)]
@@ -119,13 +146,40 @@ impl Table {
         }
 
         let mut margins = Vec::with_capacity(self.planes.len() / query.len());
-        let key = self.signature(query, |bit, dot| margins.push((dot.abs(), bit)));
+        let key = self.signature(query, |bit, dot| margins.push((dot * dot, bit)));
         self.collect_bucket(key, found);
-        // Flip exactly one bit in each additional bucket. Closest planes first,
-        // then bit number so ties retain the same probe order in every query.
+        // Sum squared projection margins as a bucket-priority heuristic.
+        // Hyperplanes need not be orthogonal, so this is not an exact angular
+        // distance. Close combinations can precede a distant single-bit flip.
         margins.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for &(_, bit) in &margins[..probes - 1] {
-            self.collect_bucket(key ^ (1 << bit), found);
+        let mut frontier = BinaryHeap::new();
+        frontier.push(Probe {
+            cost: margins[0].0, prefix_cost: 0.0, mask: 1 << margins[0].1, last: 0,
+        });
+        for _ in 1..probes {
+            let Some(probe) = frontier.pop() else { break; };
+            self.collect_bucket(key ^ probe.mask, found);
+            let next = probe.last + 1;
+            if next < margins.len() {
+                let next_mask = 1 << margins[next].1;
+                // Every nonempty subset has exactly one parent: append the
+                // next bit, or replace its largest sorted bit by the next.
+                // This visits each bucket once without an exponential table
+                // or a set of previously visited masks. At most O(probes)
+                // frontier entries are live, including for 64-bit keys.
+                frontier.push(Probe {
+                    cost: probe.cost + margins[next].0,
+                    prefix_cost: probe.cost,
+                    mask: probe.mask | next_mask,
+                    last: next,
+                });
+                frontier.push(Probe {
+                    cost: probe.prefix_cost + margins[next].0,
+                    prefix_cost: probe.prefix_cost,
+                    mask: (probe.mask ^ (1 << margins[probe.last].1)) | next_mask,
+                    last: next,
+                });
+            }
         }
     }
 }
@@ -182,9 +236,16 @@ impl CosineLshIndex {
     pub fn bits(&self) -> usize { self.bits }
     pub fn seed(&self) -> u64 { self.seed }
 
+    /// Largest accepted bucket budget for one table: min(2^bits, 65,536).
+    /// The fixed cap bounds probe work and the best-first frontier even for
+    /// 64-bit signatures. Tables with at most 16 bits can be exhausted.
+    pub fn max_probes_per_table(&self) -> usize {
+        1_usize.checked_shl(self.bits as u32).unwrap_or(usize::MAX).min(MAX_PROBES_PER_TABLE)
+    }
+
     fn validate_query(&self, dimensions: usize, probes: usize) -> Result<(), CosineLshError> {
         validate_dimensions(dimensions, self.dimensions())?;
-        let maximum = self.bits + 1;
+        let maximum = self.max_probes_per_table();
         if !(1..=maximum).contains(&probes) {
             return Err(CosineLshError::InvalidProbeCount { probes, maximum });
         }
@@ -205,9 +266,12 @@ impl CosineLshIndex {
     }
 
     /// Return unique original row IDs in ascending order. One probe visits
-    /// only the exact bucket. Every additional probe flips the bit for the
-    /// next nearest hyperplane, up to B + 1 buckets per table. An undefined
-    /// query or a corpus with no valid rows returns an empty selection.
+    /// only the exact bucket. Additional buckets flip one or more signature
+    /// bits in best-first order by summed squared projection margins. This
+    /// deterministic heuristic visits up to min(2^bits, 65,536) buckets per
+    /// table with O(probes) frontier storage, without enumerating all masks.
+    /// Exhausting a table retrieves every valid corpus row. An undefined query
+    /// or a corpus with no valid rows returns an empty selection.
     pub fn candidates(&self, query: &Array1<f64>, probes_per_table: usize) -> Result<CandidateSelection, CosineLshError> {
         self.validate_query(query.len(), probes_per_table)?;
         Ok(self.candidates_for_row(query.view(), probes_per_table)?)
@@ -243,5 +307,65 @@ impl CosineLshIndex {
         options.selection = Some(&selection);
         let scorer = QueryScorer::from_prepared_coordinates(scaled.view(), norm, SimilarityMeasure::CosineSimilarity, None);
         Ok(self.index.top_k_scorer(&scorer, k, true, options, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::array;
+
+    fn three_bit_table() -> Table {
+        Table {
+            planes: vec![1., 0., 0., 0., 1., 0., 0., 0., 1.],
+            postings: (0..8).map(|key| (key, key as usize)).collect(),
+        }
+    }
+
+    #[test]
+    fn multibit_probe_prioritizes_nearby_combinations_over_distant_planes() {
+        let table = three_bit_table();
+        let query = array![0.1, 0.2, 0.8];
+        // Squared margins are .01, .04, .64. Crossing the two nearby
+        // hyperplanes together is cheaper than crossing the distant third.
+        let expected_masks = [0, 1, 2, 3, 4, 5, 6, 7];
+        for probes in 1..=8 {
+            let mut found = HashSet::new();
+            table.probe(query.view(), probes, &mut found);
+            let expected: HashSet<_> = expected_masks[..probes].iter().map(|mask| 7 ^ mask).collect();
+            assert_eq!(found, expected);
+        }
+    }
+
+    #[test]
+    fn zero_and_equal_margins_visit_unique_buckets_deterministically() {
+        let table = three_bit_table();
+        for (query, expected_masks) in [
+            (array![0., 0., 1.], [0, 1, 2, 3, 4, 5, 6, 7]),
+            (array![1., 1., 1.], [0, 1, 2, 4, 3, 5, 6, 7]),
+            // The bit tie break follows signature bits, not sorted positions.
+            (array![1., 0., 0.], [0, 2, 4, 6, 1, 3, 5, 7]),
+        ] {
+            for probes in 1..=8 {
+                let mut found = HashSet::new();
+                table.probe(query.view(), probes, &mut found);
+                let expected: HashSet<_> = expected_masks[..probes].iter().map(|mask| 7 ^ mask).collect();
+                assert_eq!(found, expected);
+                assert_eq!(found.len(), probes);
+            }
+        }
+    }
+
+    #[test]
+    fn probes_can_flip_the_highest_signature_bit() {
+        let table = Table {
+            planes: vec![1.; 64],
+            postings: vec![(u64::MAX ^ (1 << 63), 1), (u64::MAX, 0)],
+        };
+        let mut found = HashSet::new();
+        table.probe(array![1.].view(), 64, &mut found);
+        assert_eq!(found, HashSet::from([0]));
+        table.probe(array![1.].view(), 65, &mut found);
+        assert_eq!(found, HashSet::from([0, 1]));
     }
 }

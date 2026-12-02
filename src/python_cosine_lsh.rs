@@ -41,9 +41,11 @@ impl PyCosineLshIndex {
     fn bits(&self) -> usize { self.inner.bits() }
     #[getter]
     fn seed(&self) -> u64 { self.inner.seed() }
+    #[getter]
+    fn max_probes_per_table(&self) -> usize { self.inner.max_probes_per_table() }
 
     /// Return a CandidateSelection with original corpus row IDs. Additional
-    /// probes visit buckets across individual hyperplane boundaries.
+    /// probes cross combinations of nearby hyperplane boundaries.
     #[pyo3(signature = (query, *, probes_per_table=None))]
     fn candidates(&self, py: Python<'_>, query: &PyAny, probes_per_table: Option<&PyAny>)
         -> PyResult<python_index::PyCandidateSelection> {

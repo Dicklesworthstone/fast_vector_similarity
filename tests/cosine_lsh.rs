@@ -92,7 +92,9 @@ fn validates_parameters_dimensions_and_filters_even_for_empty_results() {
     let query = array![1., 0., 1.];
     assert_eq!(angular.candidates(&query, 1).unwrap(), CandidateSelection::new(0, []).unwrap());
     assert!(matches!(angular.top_k(&query, 0, 0, None, None), Err(CosineLshError::InvalidProbeCount { .. })));
-    assert!(matches!(angular.candidates(&query, 7), Err(CosineLshError::InvalidProbeCount { .. })));
+    assert_eq!(angular.max_probes_per_table(), 32);
+    assert!(angular.candidates(&query, 32).unwrap().is_empty());
+    assert!(matches!(angular.candidates(&query, 33), Err(CosineLshError::InvalidProbeCount { probes: 33, maximum: 32 })));
     assert!(matches!(angular.top_k(&query, 0, 1, Some(f64::INFINITY), None), Err(CosineLshError::Search(SearchError::InvalidMinScore))));
     assert!(matches!(angular.top_k(&query, 0, 1, None, Some(0)), Err(CosineLshError::Search(SearchError::ExcludedIndexOutOfBounds { .. }))));
     assert!(matches!(angular.candidates_many(&Array2::zeros((0, 2)), 1), Err(CosineLshError::Search(SearchError::QueryDimensionMismatch { .. }))));
@@ -103,4 +105,58 @@ fn validates_parameters_dimensions_and_filters_even_for_empty_results() {
     let none = CandidateSelection::new(3, []).unwrap();
     assert_eq!(no_width.candidates(&Array1::zeros(0), 2).unwrap(), none);
     assert_eq!(no_width.candidates_many(&Array2::zeros((2, 0)), 5).unwrap(), vec![none; 2]);
+}
+
+#[test]
+fn multibit_probes_exhaust_hash_spaces_and_match_exact_rankings() {
+    let mut rng = StdRng::seed_from_u64(76423);
+    let mut rows = Array2::from_shape_fn((83, 12), |_| rng.gen_range(-1.0..1.0));
+    let query = rows.row(17).to_owned();
+    rows.row_mut(80).assign(&query);
+    rows.row_mut(81).fill(0.0);
+    rows.row_mut(82).fill(f64::NAN);
+    let exact = cosine(rows);
+    for bits in [2, 4, 8] {
+        let angular = CosineLshIndex::from_index(&exact, 1, bits, 43).unwrap();
+        let maximum = angular.max_probes_per_table();
+        assert_eq!(maximum, 1 << bits);
+        let mut previous = angular.candidates(&query, 1).unwrap();
+        for probes in 2..=maximum {
+            let next = angular.candidates(&query, probes).unwrap();
+            assert!(previous.indices().iter().all(|id| next.indices().binary_search(id).is_ok()));
+            previous = next;
+        }
+        assert_eq!(previous.indices(), &(0..81).collect::<Vec<_>>());
+        if bits == 8 {
+            // The old one-bit-only budget misses valid rows. Multi-bit probes
+            // make exhaustive retrieval possible without changing the index.
+            assert!(angular.candidates(&query, bits + 1).unwrap().len() < previous.len());
+        }
+        for (k, minimum, excluded) in [(0, None, None), (5, None, Some(17)),
+            (usize::MAX, Some(0.0), Some(80)), (83, Some(1.1), None)] {
+            let expected = exact.top_k_filtered(&query, k, None, SearchOptions {
+                selection: None, min_score: minimum, exclude_index: excluded,
+            }).unwrap();
+            assert_eq!(angular.top_k(&query, k, maximum, minimum, excluded).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn multibit_probe_limits_are_bounded_for_wide_signatures() {
+    let empty = cosine(Array2::zeros((0, 2)));
+    let query = array![1., 0.];
+    for bits in [1, 15, 16, 17, 31, 32, 63, 64] {
+        let angular = CosineLshIndex::from_index(&empty, 1, bits, 8).unwrap();
+        let expected = 1 << bits.min(16);
+        assert_eq!(angular.max_probes_per_table(), expected);
+        assert!(angular.candidates(&query, expected).unwrap().is_empty());
+        assert!(matches!(angular.candidates(&query, expected + 1),
+            Err(CosineLshError::InvalidProbeCount { probes, maximum })
+            if probes == expected + 1 && maximum == expected));
+        assert!(matches!(angular.top_k(&query, 0, usize::MAX, None, None),
+            Err(CosineLshError::InvalidProbeCount { .. })));
+        assert!(matches!(angular.candidates_many(&Array2::zeros((0, 2)), expected + 1),
+            Err(CosineLshError::InvalidProbeCount { .. })));
+    }
 }

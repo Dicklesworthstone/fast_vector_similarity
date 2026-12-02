@@ -51,3 +51,35 @@ class CosineLshTests(unittest.TestCase):
                    lambda: fvs.CosineLshIndex(fvs.SimilarityIndex(rows, "kendall_tau"))):
             with self.assertRaises(ValueError):
                 fn()
+
+    def test_multi_bit_probes_reach_exact_results_and_preserve_prefixes(self):
+        rows = [[(i * j + j * j) % (i + 7) - 3 for j in range(8)] for i in range(100)]
+        rows += [rows[20], [0] * 8]
+        corpus = fvs.CosineIndex(rows)
+        lookup = fvs.CosineLshIndex(corpus, tables=2, bits=6, seed=17)
+        self.assertEqual(lookup.max_probes_per_table, 64)
+        for query in (rows[20], rows[31], [-x for x in rows[12]], rows[-1]):
+            previous = set()
+            for probes in (1, 3, 7, 8, 16, 32, 64):
+                current = set(lookup.candidates(query, probes_per_table=probes).indices)
+                self.assertLessEqual(previous, current)
+                previous = current
+            for minimum in (None, 0., 1., 1.1):
+                self.assertEqual(
+                    lookup.top_k(query, 101, probes_per_table=64,
+                                 min_score=minimum, exclude_index=20),
+                    corpus.top_k(query, 101, min_score=minimum, exclude_index=20),
+                )
+
+    def test_probe_limits_are_validated_before_empty_shortcuts(self):
+        for bits, maximum in ((1, 2), (16, 65536), (64, 65536)):
+            lookup = fvs.CosineLshIndex(fvs.CosineIndex([[0., 0.]]), tables=1, bits=bits)
+            self.assertEqual(lookup.max_probes_per_table, maximum)
+            self.assertEqual(lookup.top_k([1., 0.], 0, probes_per_table=maximum), [])
+            for probes in (0, maximum + 1, True, 1.5):
+                for invoke in (
+                    lambda: lookup.top_k([1., 0.], 0, probes_per_table=probes),
+                    lambda: lookup.candidates_many([], probes_per_table=probes),
+                ):
+                    with self.assertRaises(ValueError):
+                        invoke()

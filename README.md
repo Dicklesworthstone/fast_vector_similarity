@@ -1354,9 +1354,14 @@ shortlists = lookup.candidates_many(queries, probes_per_table=4)
 ranked = spearman_index.top_k_many(queries, 10, candidate_indices_by_query=shortlists)
 ```
 
-One probe visits the matching bucket in each table. Each additional probe flips
-one bit, starting with the hyperplane nearest the query, up to `bits + 1`
-buckets per table. Increasing probes on a fixed index can only add candidates.
+One probe visits the matching bucket in each table. Additional probes cross
+combinations of hyperplane boundaries, ordered by the sum of squared query
+projection margins. A bounded best-first search visits each signature at most
+once; it does not construct all possible bit combinations. Increasing probes
+on a fixed index can only add candidates. The maximum is `min(2**bits, 65536)`,
+also available as `lookup.max_probes_per_table`. With at most 16 bits, probing
+all `2**bits` buckets recovers the exact cosine ranking. The probe budget counts
+empty buckets as well as occupied ones, and larger budgets require more work.
 More bits generally make individual buckets smaller. More tables cost build
 time and memory but give neighbors more opportunities to collide. Use exhaustive
 `CosineIndex.top_k` to measure recall on representative queries.
