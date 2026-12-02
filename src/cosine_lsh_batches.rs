@@ -13,10 +13,10 @@ use std::{iter::FusedIterator, ops::Range};
 /// shared with the source index, so creating an iterator does not copy them
 /// and the source may be dropped immediately afterward.
 ///
-/// Only the current batch, worker-local angular shortlists, and ranking heaps
-/// are allocated. Output storage is O(batch_rows * (1 + min(k, rows - 1))).
-/// A shortlist can still contain the complete corpus for large buckets or
-/// exhaustive probes. The iterator never retains previously returned batches.
+/// Only the current batch, worker-local borrowed bucket streams, and ranking
+/// heaps are allocated. Output storage is O(batch_rows * (1 + min(k, rows - 1))).
+/// Large buckets can still require scoring the complete corpus, but their row
+/// union is never materialized. The iterator never retains previous batches.
 ///
 /// Save [`Self::row_offset`] after consuming a batch to resume, using the same
 /// saved index and search settings. [`Self::seek_rows`] moves directly within

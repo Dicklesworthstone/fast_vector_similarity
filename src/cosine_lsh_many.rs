@@ -15,10 +15,10 @@ impl CosineLshIndex {
     /// ID per query. All dimensions, probe limits, and exclusions are checked
     /// before returning, including for empty batches and k = 0.
     ///
-    /// Queries run in parallel, with at most one active shortlist per worker;
-    /// shortlists are released after ranking each row. No query-by-corpus
-    /// score matrix or complete batch of shortlists is retained. A single
-    /// query parallelizes candidate scoring instead. Output storage is
+    /// Queries run in parallel, merging borrowed bucket postings per worker
+    /// without materializing complete shortlists. No query-by-corpus score
+    /// matrix is retained. A single query parallelizes candidate scoring in
+    /// fixed-size blocks instead. Output storage is
     /// O(queries * min(k, corpus rows)).
     pub fn top_k_many(
         &self,
@@ -68,7 +68,8 @@ impl CosineLshIndex {
     /// optional per-query exclusions combine with each option's exclusion.
     /// An absent selection admits all angular candidates, while an empty one
     /// admits none. Validation covers all options before any query is scored.
-    /// Active shortlists are bounded by worker count, not query-batch size.
+    /// Borrowed bucket streams and bounded ranking heaps are worker-local;
+    /// complete angular shortlists are never allocated during ranking.
     pub fn top_k_many_with_options(
         &self,
         queries: &Array2<f64>,
@@ -125,11 +126,10 @@ impl CosineLshIndex {
         {
             return Ok(Vec::new());
         }
-        let selection = self.shortlist_filtered(scaled, probes, options, query_exclusion)?;
-        let options = SearchOptions { selection: Some(&selection), ..options };
         let scorer = QueryScorer::from_prepared_coordinates(
             scaled, norm, SimilarityMeasure::CosineSimilarity, None,
         );
-        Ok(self.index.top_k_scorer(&scorer, k, parallel, options, query_exclusion))
+        Ok(self.rank_angular_candidates(scaled, k, probes, options, query_exclusion, parallel,
+            |candidate| self.index.score(&scorer, candidate)))
     }
 }

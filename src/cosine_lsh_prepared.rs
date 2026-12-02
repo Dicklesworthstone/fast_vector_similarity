@@ -2,7 +2,7 @@
 
 use super::{CosineLshError, CosineLshIndex};
 use crate::index::Corpus;
-use crate::search::{select_top_k_filtered, validate_many_exclusions};
+use crate::search::validate_many_exclusions;
 use crate::{CandidateSelection, SearchError, SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array2, Axis};
 use rayon::prelude::*;
@@ -64,7 +64,7 @@ impl CosineLshIndex {
     /// All schemas and filters are validated before k = 0 or empty shortcuts.
     /// Contiguous query coordinates and norms are borrowed. A noncontiguous
     /// row needs one logical-order copy per active worker, without repeating
-    /// normalization. Each active worker retains one shortlist, and results
+    /// normalization. Each active worker merges borrowed bucket streams, and results
     /// occupy O(queries * min(k, eligible rows)).
     pub fn top_k_index_filtered(
         &self, queries: &SimilarityIndex, k: usize, probes_per_table: usize,
@@ -112,7 +112,7 @@ impl CosineLshIndex {
     /// exactly the existing cosine pairwise_top_k graph, including inclusive
     /// thresholds and ties favoring lower original IDs. The full graph needs
     /// O(rows * min(k, rows - 1)) output; no dense score matrix is allocated.
-    /// Active shortlists are bounded by worker count. Noncontiguous corpus
+    /// Worker-local bucket unions avoid complete shortlists. Noncontiguous corpus
     /// layouts may need at most two transient row copies per active worker;
     /// cached norms are reused and no normalization is repeated.
     pub fn pairwise_top_k(
@@ -165,11 +165,8 @@ impl CosineLshIndex {
             let options = SearchOptions {
                 exclude_index: Some(row), min_score, ..SearchOptions::default()
             };
-            let shortlist = self.shortlist_filtered(rows.row(row), probes, options, None)?;
-            if shortlist.is_empty() { return Ok(Vec::new()); }
-            let options = SearchOptions { selection: Some(&shortlist), ..options };
             let scorer = self.index.query_scorer(row, None);
-            Ok(select_top_k_filtered(self.len(), k, false, options, None, |candidate| {
+            Ok(self.rank_angular_candidates(rows.row(row), k, probes, options, None, false, |candidate| {
                 if candidate < row {
                     // Canonical lower-ID query order preserves the exact
                     // pair's norm-division rounding at threshold boundaries.

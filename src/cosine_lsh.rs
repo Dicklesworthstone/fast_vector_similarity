@@ -27,6 +27,9 @@ mod prepared;
 #[path = "cosine_lsh_append.rs"]
 mod append;
 
+#[path = "cosine_lsh_union.rs"]
+mod union;
+
 #[path = "cosine_lsh_batches.rs"]
 mod batches;
 pub use batches::CosineLshTopKRows;
@@ -208,15 +211,30 @@ impl Table {
         &self, query: ArrayView1<'_, f64>, probes: usize, found: &mut HashSet<usize>,
         options: SearchOptions<'_>, query_exclusion: Option<usize>,
     ) {
+        self.probe_keys(query, probes, |key| {
+            self.collect_bucket(key, found, options, query_exclusion);
+        });
+    }
+
+    fn bucket(&self, key: u64) -> &[(u64, usize)] {
+        let start = self.postings.partition_point(|&(signature, _)| signature < key);
+        let remaining = &self.postings[start..];
+        let end = remaining.partition_point(|&(signature, _)| signature == key);
+        &remaining[..end]
+    }
+
+    // Shared probe traversal keeps materialized candidate retrieval and
+    // streaming ranking on exactly the same angular buckets.
+    fn probe_keys(&self, query: ArrayView1<'_, f64>, probes: usize, mut visit: impl FnMut(u64)) {
         if probes == 1 {
             let key = self.signature(query, |_, _| {});
-            self.collect_bucket(key, found, options, query_exclusion);
+            visit(key);
             return;
         }
 
         let mut margins = Vec::with_capacity(self.planes.len() / query.len());
         let key = self.signature(query, |bit, dot| margins.push((dot * dot, bit)));
-        self.collect_bucket(key, found, options, query_exclusion);
+        visit(key);
         // Sum squared projection margins as a bucket-priority heuristic.
         // Hyperplanes need not be orthogonal, so this is not an exact angular
         // distance. Close combinations can precede a distant single-bit flip.
@@ -227,7 +245,7 @@ impl Table {
         });
         for _ in 1..probes {
             let Some(probe) = frontier.pop() else { break; };
-            self.collect_bucket(key ^ probe.mask, found, options, query_exclusion);
+            visit(key ^ probe.mask);
             let next = probe.last + 1;
             if next < margins.len() {
                 let next_mask = 1 << margins[next].1;
@@ -336,18 +354,6 @@ impl CosineLshIndex {
         CandidateSelection::new(self.len(), found)
     }
 
-    fn shortlist_filtered(
-        &self, scaled: ArrayView1<'_, f64>, probes: usize, options: SearchOptions<'_>,
-        query_exclusion: Option<usize>,
-    ) -> Result<CandidateSelection, SearchError> {
-        let mut found = HashSet::new();
-        if options.candidate_count(self.len()) != 0 {
-            for table in self.tables.iter() {
-                table.probe_filtered(scaled, probes, &mut found, options, query_exclusion);
-            }
-        }
-        CandidateSelection::new(self.len(), found)
-    }
 
     /// Return unique original row IDs in ascending order. One probe visits
     /// only the exact bucket. Additional buckets flip one or more signature

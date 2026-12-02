@@ -1446,22 +1446,44 @@ The default is 8 tables of 12 bits with seed 0. Rust exposes
 `CosineLshIndex::from_index`, `candidates`, `candidates_many`, `top_k`, and
 `top_k_many`. Batched ranking preserves query order, accepts an inclusive
 `min_score` and one optional original row ID per query in `exclude_indices`,
-and matches independent single-query calls. Active shortlists are limited to
-the worker count and discarded after each query is ranked, so ranking a batch
-does not retain a complete query-by-corpus score matrix or all its shortlists.
+and matches independent single-query calls. Ranking streams the retrieved row
+IDs directly into bounded top-k heaps. Batched searches parallelize across
+query rows and retain ranking scratch space only for active workers.
 Python releases the GIL during retrieval and ranking; NumPy arrays and ordinary
 sequences follow the same logical row order and input validation as exact search.
 The index shares the prepared cosine coordinates and stores the hyperplanes
 plus one signature and row ID per valid row per table. Zero or nonfinite rows
 have no postings.
 
+#### Ranking large buckets with bounded candidate memory
+
+`top_k`, `top_k_many`, `top_k_index`, and the approximate graph APIs merge
+borrowed streams of sorted row IDs from the probed buckets. Each eligible row
+is scored once even if it appears in many tables. They do not materialize the
+complete candidate union before ranking, so a large or duplicate-heavy bucket
+does not require a corpus-sized temporary candidate list.
+
+Apart from the stored index, query preparation, supplied filters, and returned
+results, ranking keeps one cursor per nonempty eligible bucket, the probe
+search frontier, and at most `k` retained matches per active worker.
+Single-query parallel scoring also uses one reusable block of at most 1,024
+scores. This changes temporary memory use without capping candidates or
+changing the probed buckets, score bits, thresholds, or tie ordering. Every
+eligible row in those buckets is still scored, so broad probing or crowded
+buckets can still require a full-corpus scan per query.
+
+The explicit `candidates`, `candidates_many`, and `candidates_index` methods
+continue to materialize complete `CandidateSelection` objects when the caller
+needs row IDs for reranking with another metric.
+
 #### Metadata filters for approximate search
 
 Apply the same original-row metadata selections used by exact search directly
 to LSH ranking. `candidate_indices` accepts a sequence of row IDs or a reusable
 `CandidateSelection`. The filter is intersected with the probed buckets before
-deduplication and ranking, so ineligible rows do not occupy the shortlist or
-consume its top-k slots.
+deduplication and ranking, so ineligible rows are not scored and do not consume
+top-k slots. Sparse filters search the smaller side of each bucket/selection
+intersection instead of scanning a large bucket unnecessarily.
 
 ```python
 eligible = fvs.CandidateSelection(allowed_row_ids, corpus_size=len(lookup))
@@ -1515,7 +1537,7 @@ graph = lookup.pairwise_top_k(10, probes_per_table=16, min_score=0.6)
 `top_k_index` accepts the same shared and per-query selections, exclusions,
 threshold, and probe budget as `top_k_many`. Results retain query order and
 original candidate row IDs, and match searches using the original raw queries.
-It retains one active shortlist per worker rather than all shortlists at once.
+It retains borrowed bucket streams and a bounded ranking heap per active worker.
 `candidates_index` returns reusable selections for reranking with another index.
 
 `pairwise_top_k` searches the stored corpus rows and excludes each row's own
@@ -1528,7 +1550,7 @@ cosine neighbor graph. At smaller probe budgets, true neighbors can be missed
 and retrieved edges need not be symmetric.
 
 The approximate graph scores retrieved candidates instead of requiring every
-pair. It keeps the existing index, worker-local shortlists and top-k heaps, plus
+pair. It keeps the existing index, worker-local bucket streams and top-k heaps, plus
 O(rows × min(k, rows - 1)) graph output; it never creates a dense score matrix.
 Large buckets or exhaustive probing can still require quadratic scoring.
 Python releases the GIL for both prepared search and graph construction, and
@@ -1564,9 +1586,10 @@ batch size can change without changing results.
 
 The iterator shares the prepared corpus, planes, and postings; it keeps them
 alive if the source index is released. It retains at most one output batch,
-with O(batch_rows × (1 + min(k, rows - 1))) output storage plus one shortlist
-and ranking heap per active worker. Large buckets can still contain the
-complete corpus, and exhaustive probing can still require quadratic scoring.
+with O(batch_rows × (1 + min(k, rows - 1))) output storage plus borrowed bucket
+streams, the probe search frontier, and a ranking heap per active worker.
+Large buckets can still contain the complete corpus, and exhaustive probing
+can still require quadratic scoring.
 Previously returned batches belong to the caller and are not retained by the
 iterator. Creation does no graph scoring, and computation releases the GIL.
 
