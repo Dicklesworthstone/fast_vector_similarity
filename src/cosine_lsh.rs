@@ -2,7 +2,7 @@
 
 use super::{Corpus, SimilarityIndex};
 use crate::cosine::prepare_in_place;
-use crate::search::{validate_dimensions, QueryScorer};
+use crate::search::validate_dimensions;
 use crate::{CandidateSelection, SearchError, SearchOptions, SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2, ArrayView1, Axis};
 use rand::{distributions::Open01, rngs::StdRng, Rng, SeedableRng};
@@ -14,6 +14,9 @@ const MAX_BITS: usize = 64;
 const MAX_COEFFICIENTS: usize = 8_388_608;
 const MAX_PROBES_PER_TABLE: usize = 65_536;
 const LSH_STREAM: u64 = 0x434f_5349_4e45_4c53;
+
+#[path = "cosine_lsh_many.rs"]
+mod many;
 
 /// Invalid angular-index configuration, search dimensions, or filters.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -299,14 +302,10 @@ impl CosineLshIndex {
     /// for k = 0 or an empty corpus.
     pub fn top_k(&self, query: &Array1<f64>, k: usize, probes_per_table: usize, min_score: Option<f64>, exclude_index: Option<usize>) -> Result<Vec<SimilarityMatch>, CosineLshError> {
         self.validate_query(query.len(), probes_per_table)?;
-        let mut options = SearchOptions { selection: None, min_score, exclude_index };
+        let options = SearchOptions { selection: None, min_score, exclude_index };
         options.validate(self.len())?;
         if k == 0 { return Ok(Vec::new()); }
-        let Some((scaled, norm)) = self.prepare_query(query.view()) else { return Ok(Vec::new()); };
-        let selection = self.shortlist(scaled.view(), probes_per_table)?;
-        options.selection = Some(&selection);
-        let scorer = QueryScorer::from_prepared_coordinates(scaled.view(), norm, SimilarityMeasure::CosineSimilarity, None);
-        Ok(self.index.top_k_scorer(&scorer, k, true, options, None))
+        self.top_k_row(query.view(), k, probes_per_table, options, true)
     }
 }
 

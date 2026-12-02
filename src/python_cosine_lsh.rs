@@ -78,4 +78,20 @@ impl PyCosineLshIndex {
         py.allow_threads(|| self.inner.top_k(&query, k, probes, minimum, excluded))
             .map(python_index::matches).map_err(error)
     }
+
+    /// Rank a query batch without retaining a complete batch of shortlists.
+    /// exclude_indices has one optional original corpus row ID per query.
+    #[pyo3(signature = (queries, k=None, *, probes_per_table=None, min_score=None, exclude_indices=None))]
+    fn top_k_many(&self, py: Python<'_>, queries: &PyAny, k: Option<&PyAny>,
+                  probes_per_table: Option<&PyAny>, min_score: Option<&PyAny>,
+                  exclude_indices: Option<&PyAny>) -> PyResult<Vec<Vec<(usize, f64)>>> {
+        let queries = python_index::matrix(py, queries, "queries", Some(self.dimensions()))?;
+        let k = size(k, "k", 10)?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        let minimum = python_index::minimum_score(min_score)?;
+        let exclusions = python_index::excluded_indices(exclude_indices)?;
+        py.allow_threads(|| self.inner.top_k_many(&queries, k, probes, minimum, exclusions.as_deref()))
+            .map(|rows| rows.into_iter().map(python_index::matches).collect())
+            .map_err(error)
+    }
 }

@@ -1348,6 +1348,7 @@ outside it.
 cosine = fvs.CosineIndex.load("embeddings.fvs")
 lookup = fvs.CosineLshIndex(cosine, tables=8, bits=12, seed=42)
 neighbors = lookup.top_k(query, 10, probes_per_table=4)
+neighbor_batches = lookup.top_k_many(queries, 10, probes_per_table=16)
 
 # Reuse the candidate IDs to rerank with a different measure on the same rows.
 shortlists = lookup.candidates_many(queries, probes_per_table=4)
@@ -1367,7 +1368,14 @@ time and memory but give neighbors more opportunities to collide. Use exhaustive
 `CosineIndex.top_k` to measure recall on representative queries.
 
 The default is 8 tables of 12 bits with seed 0. Rust exposes
-`CosineLshIndex::from_index`, `candidates`, `candidates_many`, and `top_k`.
+`CosineLshIndex::from_index`, `candidates`, `candidates_many`, `top_k`, and
+`top_k_many`. Batched ranking preserves query order, accepts an inclusive
+`min_score` and one optional original row ID per query in `exclude_indices`,
+and matches independent single-query calls. Active shortlists are limited to
+the worker count and discarded after each query is ranked, so ranking a batch
+does not retain a complete query-by-corpus score matrix or all its shortlists.
+Python releases the GIL during retrieval and ranking; NumPy arrays and ordinary
+sequences follow the same logical row order and input validation as exact search.
 The index shares the prepared cosine coordinates and stores the hyperplanes
 plus one signature and row ID per valid row per table. Zero or nonfinite rows
 have no postings. A saved cosine snapshot and the same parameters can rebuild
