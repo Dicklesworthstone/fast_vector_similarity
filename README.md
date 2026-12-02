@@ -1620,6 +1620,50 @@ and `os.PathLike` paths are accepted. LSH snapshots use a separate `FVSLSH`
 format: restore them with `CosineLshIndex`, while ordinary `.fvs` prepared-corpus
 snapshots continue to use `CosineIndex` or `SimilarityIndex`.
 
+#### Adding embeddings without rehashing the existing corpus
+
+`with_appended` creates a new LSH index containing the old rows followed by new
+embeddings. `with_appended_index` accepts an already prepared `CosineIndex` or
+cosine `SimilarityIndex`, so its normalization is reused too:
+
+```python
+lookup = fvs.CosineLshIndex.load("embeddings.fvslsh")
+first_new_id = len(lookup)
+updated = lookup.with_appended(new_embeddings)
+updated.save("embeddings.fvslsh")
+
+new_shard = fvs.CosineIndex.load("new_embeddings.fvs")
+updated_from_shard = lookup.with_appended_index(new_shard)
+```
+
+Old row IDs stay fixed; the appended rows begin at `first_new_id`. Duplicate
+vectors remain separate candidates, and undefined rows still occupy IDs.
+Dimensions and the cosine measure must match even for an empty append. The
+existing index and iterators remain usable with their original snapshot;
+publish the returned index when the new generation is ready. Recreate
+`CandidateSelection` objects with the returned corpus size before reusing
+metadata filters, because selections validate their original corpus length.
+Python snapshots mutable input arrays and releases the GIL during preparation,
+hashing, and merging.
+
+The operation preserves the actual stored hyperplane bits and computes hash
+signatures only for new valid rows. It sorts the new postings and merges them
+with the existing sorted postings. Existing prepared coordinate/norm bits and
+all search, graph, and persistence behavior are retained. If an index has
+never contained a valid row, its first valid append initializes planes from
+the configured seed. Empty appends share the original storage; appends with
+only undefined rows share the existing tables.
+
+This is immutable growth: the new generation copies the contiguous prepared
+corpus and merged postings. Peak memory includes both generations. With `N`
+old rows, `M` new rows, `D` dimensions, `T` tables, and `B` bits per table, it
+avoids the old rows' O(T × B × D × N) hashing work while retaining
+O((N + M) × D + T × (N + M)) copy/merge work, new-row hashing/sorting, and a
+copy of the plane coefficients. Append useful batches instead of repeatedly
+adding individual rows. This API does not remove or replace existing rows.
+Rust exposes `with_appended(Array2<f64>)` and
+`with_appended_index(&SimilarityIndex)` with the same immutable semantics.
+
 ### Reusable indexes for every similarity measure
 
 Build a `SimilarityIndex` once when a corpus will serve multiple queries. It owns

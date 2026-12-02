@@ -64,6 +64,26 @@ impl PyCosineLshIndex {
             .map(|inner| Self { inner }).map_err(python_index::snapshot_error)
     }
 
+    /// Return a new index with additional raw rows, retaining old row IDs and
+    /// actual hyperplanes. Only the new rows are normalized and hashed. The
+    /// original index and any existing graph iterators remain unchanged.
+    #[pyo3(signature = (candidates))]
+    fn with_appended(&self, py: Python<'_>, candidates: &PyAny) -> PyResult<Self> {
+        let rows = python_index::matrix(py, candidates, "candidates", Some(self.dimensions()))?;
+        py.allow_threads(|| self.inner.with_appended(rows))
+            .map(|inner| Self { inner }).map_err(error)
+    }
+
+    /// Append a prepared CosineIndex or cosine SimilarityIndex without
+    /// renormalizing its rows. This returns a new immutable corpus snapshot;
+    /// existing candidate filters must be rebuilt for its new corpus size.
+    #[pyo3(signature = (index))]
+    fn with_appended_index(&self, py: Python<'_>, index: &PyAny) -> PyResult<Self> {
+        let rows = python_index::prepared_index(index)?;
+        py.allow_threads(|| self.inner.with_appended_index(rows))
+            .map(|inner| Self { inner }).map_err(error)
+    }
+
     fn __len__(&self) -> usize { self.inner.len() }
     #[getter]
     fn dimensions(&self) -> usize { self.inner.dimensions() }
