@@ -1510,6 +1510,53 @@ both work after restoring a complete LSH snapshot. Rust exposes
 `candidates_index`, `top_k_index`, `top_k_index_filtered`,
 `top_k_index_with_options`, and `pairwise_top_k`.
 
+#### Bounded and resumable approximate neighbor graphs
+
+Use `pairwise_top_k_batches` when the complete neighbor lists are too large to
+keep in memory. It yields `(first_row, neighbor_lists)` batches, scoring only
+the requested original query rows against the full indexed corpus:
+
+```python
+lookup = fvs.CosineLshIndex.load("embeddings.fvslsh")
+with lookup.pairwise_top_k_batches(
+    20, probes_per_table=16, min_score=0.6, batch_rows=256,
+    start_row=resume_row, stop_row=partition_stop,
+) as batches:
+    for first_row, neighbors in batches:
+        write_graph_rows(first_row, neighbors)
+        save_progress(batches.row_offset)
+```
+
+`start_row` defaults to zero and `stop_row` defaults to `len(lookup)`. The
+half-open range may begin or end between batches. Skipped rows are not scored.
+Neighbor IDs still refer to the complete original corpus, and every returned
+list exactly matches the corresponding row of `pairwise_top_k`, including
+canonical score bits, ties, inclusive thresholds, self exclusion, and empty
+lists for undefined rows. Adjacent ranges concatenate to the complete graph.
+Resume using the same saved LSH index, `k`, probe budget, and threshold; the
+batch size can change without changing results.
+
+The iterator shares the prepared corpus, planes, and postings; it keeps them
+alive if the source index is released. It retains at most one output batch,
+with O(batch_rows × (1 + min(k, rows - 1))) output storage plus one shortlist
+and ranking heap per active worker. Large buckets can still contain the
+complete corpus, and exhaustive probing can still require quadratic scoring.
+Previously returned batches belong to the caller and are not retained by the
+iterator. Creation does no graph scoring, and computation releases the GIL.
+
+`row_offset` identifies the next original query row and advances after each
+successful batch. `seek_rows(row)` moves within the configured range without
+scoring skipped rows. `close()` and context exit discard the remaining work;
+completion and errors also release the shared index. A closed or exhausted
+iterator cannot be restarted. The read-only properties include `total_rows`,
+`dimensions`, `k`, `probes_per_table`, `min_score`, `batch_rows`, `start_row`,
+`stop_row`, `row_offset`, `seed`, and `closed`.
+
+Rust exposes `CosineLshTopKRows` through
+`lookup.pairwise_top_k_batches(k, probes, min_score, batch_rows, start..stop)`.
+For one partition returned directly, use
+`lookup.pairwise_top_k_rows(k, probes, min_score, start..stop)`.
+
 #### Saving an approximate search index
 
 Save the complete LSH index to retain its actual hyperplanes and bucket entries

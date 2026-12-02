@@ -116,7 +116,7 @@ impl CosineLshIndex {
         writer.write_all(&self.seed.to_le_bytes())?;
         writer.write_all(&corpus_bytes.to_le_bytes())?;
         self.index.write_to(&mut writer)?;
-        for table in &self.tables {
+        for table in self.tables.iter() {
             for &coefficient in &table.planes {
                 writer.write_all(&coefficient.to_bits().to_le_bytes())?;
             }
@@ -219,7 +219,7 @@ impl CosineLshIndex {
         if reader.inner.read(&mut trailing)? != 0 {
             return Err(invalid("trailing bytes after LSH index snapshot"));
         }
-        Ok(Self { index, tables: restored, bits, seed })
+        Ok(Self { index, tables: std::sync::Arc::new(restored), bits, seed })
     }
 
     /// Sync a private sibling temporary file, then atomically replace the

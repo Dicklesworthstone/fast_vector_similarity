@@ -30,7 +30,7 @@ mod streaming;
 
 pub use cosine::{cosine_similarity, pearson_correlation};
 pub use cosine_index::CosineIndex;
-pub use index::{CosineLshError, CosineLshIndex, SimilarityIndex};
+pub use index::{CosineLshError, CosineLshIndex, CosineLshTopKRows, SimilarityIndex};
 pub use index::persistence::{
     connected_components_file,
     dbscan_file, PairwiseFileEdges, ScoreFileEdges, SimilarityEdge,
@@ -699,6 +699,7 @@ fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_class::<python_index::PyCandidateSelection>()?;
     m.add_class::<python_index::PyCosineIndex>()?;
     m.add_class::<python_cosine_lsh::PyCosineLshIndex>()?;
+    m.add_class::<python_cosine_lsh::PyCosineLshTopKRows>()?;
     m.add_class::<python_index::PySimilarityIndex>()?;
     m.add_class::<python_index_reader::PySimilarityIndexReader>()?;
     m.add_class::<python_index_writer::PySimilarityIndexWriter>()?;

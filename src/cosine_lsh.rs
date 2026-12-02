@@ -7,7 +7,7 @@ use crate::{CandidateSelection, SearchError, SearchOptions, SimilarityMatch, Sim
 use ndarray::{Array1, Array2, ArrayView1, Axis};
 use rand::{distributions::Open01, rngs::StdRng, Rng, SeedableRng};
 use rayon::prelude::*;
-use std::{cmp::Ordering, collections::{BinaryHeap, HashSet}, error::Error, fmt};
+use std::{cmp::Ordering, collections::{BinaryHeap, HashSet}, error::Error, fmt, sync::Arc};
 
 const MAX_TABLES: usize = 64;
 const MAX_BITS: usize = 64;
@@ -24,6 +24,10 @@ mod persistence;
 #[path = "cosine_lsh_prepared.rs"]
 mod prepared;
 
+#[path = "cosine_lsh_batches.rs"]
+mod batches;
+pub use batches::CosineLshTopKRows;
+
 /// Invalid angular-index configuration, search dimensions, or filters.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CosineLshError {
@@ -32,6 +36,10 @@ pub enum CosineLshError {
     InvalidBitCount(usize),
     TooManyCoefficients,
     InvalidProbeCount { probes: usize, maximum: usize },
+    InvalidRowRange { start: usize, stop: usize, rows: usize },
+    InvalidBatchRows(usize),
+    RowOffsetOutOfBounds { offset: usize, start: usize, stop: usize },
+    GraphIteratorClosed,
     Search(SearchError),
 }
 
@@ -43,6 +51,10 @@ impl fmt::Display for CosineLshError {
             Self::InvalidBitCount(count) => write!(f, "bits must be in 1..={MAX_BITS}, received {count}"),
             Self::TooManyCoefficients => write!(f, "tables * bits * dimensions exceeds {MAX_COEFFICIENTS} hyperplane coefficients"),
             Self::InvalidProbeCount { probes, maximum } => write!(f, "probes_per_table must be in 1..={maximum}, received {probes}"),
+            Self::InvalidRowRange { start, stop, rows } => write!(f, "row range {start}..{stop} must satisfy start <= stop <= {rows}"),
+            Self::InvalidBatchRows(rows) => write!(f, "batch_rows must be positive and fit an addressable row batch, received {rows}"),
+            Self::RowOffsetOutOfBounds { offset, start, stop } => write!(f, "row offset {offset} must be in {start}..={stop}"),
+            Self::GraphIteratorClosed => write!(f, "approximate graph iterator is closed"),
             Self::Search(error) => fmt::Display::fmt(error, f),
         }
     }
@@ -247,9 +259,11 @@ impl Table {
 /// With T tables, B bits, D dimensions, and N corpus rows, construction uses
 /// O(T * B * D + T * N) auxiliary storage. Building signatures costs O(T * B * D * N)
 /// and sorting bucket entries costs O(T * N log N). The prepared corpus is shared.
+/// Cloning shares both the corpus and every table without copying either.
+#[derive(Clone)]
 pub struct CosineLshIndex {
     index: SimilarityIndex,
-    tables: Vec<Table>,
+    tables: Arc<Vec<Table>>,
     bits: usize,
     seed: u64,
 }
@@ -277,7 +291,7 @@ impl CosineLshIndex {
             let seed = crate::stats::derive_seed(seed, LSH_STREAM, table as u64);
             Table::build(candidates, norms, bits, seed)
         }).collect();
-        Ok(Self { index: index.clone(), tables, bits, seed })
+        Ok(Self { index: index.clone(), tables: Arc::new(tables), bits, seed })
     }
 
     /// Number of original corpus rows, including rows with undefined cosine.
@@ -313,7 +327,7 @@ impl CosineLshIndex {
 
     fn shortlist(&self, scaled: ArrayView1<'_, f64>, probes: usize) -> Result<CandidateSelection, SearchError> {
         let mut found = HashSet::new();
-        for table in &self.tables { table.probe(scaled, probes, &mut found); }
+        for table in self.tables.iter() { table.probe(scaled, probes, &mut found); }
         CandidateSelection::new(self.len(), found)
     }
 
@@ -323,7 +337,7 @@ impl CosineLshIndex {
     ) -> Result<CandidateSelection, SearchError> {
         let mut found = HashSet::new();
         if options.candidate_count(self.len()) != 0 {
-            for table in &self.tables {
+            for table in self.tables.iter() {
                 table.probe_filtered(scaled, probes, &mut found, options, query_exclusion);
             }
         }

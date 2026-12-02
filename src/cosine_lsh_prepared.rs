@@ -118,29 +118,61 @@ impl CosineLshIndex {
     pub fn pairwise_top_k(
         &self, k: usize, probes_per_table: usize, min_score: Option<f64>,
     ) -> Result<Vec<Vec<SimilarityMatch>>, CosineLshError> {
-        self.validate_query(self.dimensions(), probes_per_table)?;
-        let options = SearchOptions { min_score, ..SearchOptions::default() };
-        options.validate(self.len())?;
+        self.pairwise_top_k_rows(k, probes_per_table, min_score, 0..self.len())
+    }
+
+    /// Rank a half-open range of original graph rows against the full corpus.
+    ///
+    /// Only the selected query rows are scored. Results exactly match that
+    /// slice of [`Self::pairwise_top_k`], including canonical pairwise score
+    /// bits, self exclusions, inclusive thresholds, and original candidate IDs.
+    /// No work or output is allocated for the skipped prefix or suffix. Range,
+    /// threshold, and probe validation also apply to empty ranges and k = 0.
+    pub fn pairwise_top_k_rows(
+        &self, k: usize, probes_per_table: usize, min_score: Option<f64>,
+        rows: std::ops::Range<usize>,
+    ) -> Result<Vec<Vec<SimilarityMatch>>, CosineLshError> {
+        self.validate_graph_rows(probes_per_table, min_score, &rows)?;
+        self.graph_rows(k, probes_per_table, min_score, rows)
+    }
+
+    pub(super) fn validate_graph_rows(
+        &self, probes: usize, min_score: Option<f64>,
+        rows: &std::ops::Range<usize>,
+    ) -> Result<(), CosineLshError> {
+        self.validate_query(self.dimensions(), probes)?;
+        SearchOptions { min_score, ..SearchOptions::default() }.validate(self.len())?;
+        if rows.start > rows.end || rows.end > self.len() {
+            return Err(CosineLshError::InvalidRowRange {
+                start: rows.start, stop: rows.end, rows: self.len(),
+            });
+        }
+        Ok(())
+    }
+
+    // The range, probe budget, and threshold have already been validated.
+    pub(super) fn graph_rows(
+        &self, k: usize, probes: usize, min_score: Option<f64>,
+        selected_rows: std::ops::Range<usize>,
+    ) -> Result<Vec<Vec<SimilarityMatch>>, CosineLshError> {
         let k = k.min(self.len().saturating_sub(1));
         if k == 0 || self.tables[0].postings.is_empty() {
-            return Ok(vec![Vec::new(); self.len()]);
+            return Ok(vec![Vec::new(); selected_rows.len()]);
         }
         let (rows, norms) = cosine_rows(&self.index);
-        // Derive the self ID on demand instead of allocating a corpus-sized
-        // exclusion vector merely to enumerate the original row numbers.
-        rows.axis_iter(Axis(0)).into_par_iter().enumerate().map(|(row, values)| {
+        selected_rows.into_par_iter().map(|row| {
             if !norms[row].is_finite() || norms[row] <= 0.0 { return Ok(Vec::new()); }
-            let options = SearchOptions { exclude_index: Some(row), ..options };
-            let shortlist = self.shortlist_filtered(values, probes_per_table, options, None)?;
+            let options = SearchOptions {
+                exclude_index: Some(row), min_score, ..SearchOptions::default()
+            };
+            let shortlist = self.shortlist_filtered(rows.row(row), probes, options, None)?;
             if shortlist.is_empty() { return Ok(Vec::new()); }
             let options = SearchOptions { selection: Some(&shortlist), ..options };
             let scorer = self.index.query_scorer(row, None);
             Ok(select_top_k_filtered(self.len(), k, false, options, None, |candidate| {
                 if candidate < row {
-                    // Cosine divides by the query norm before the candidate
-                    // norm. Preserve the canonical pair's exact score bits,
-                    // rather than relying on real-number symmetry to imply
-                    // floating-point symmetry at threshold and tie boundaries.
+                    // Canonical lower-ID query order preserves the exact
+                    // pair's norm-division rounding at threshold boundaries.
                     let lower = self.index.query_scorer(candidate, None);
                     self.index.score(&lower, row)
                 } else {

@@ -1,5 +1,5 @@
 //! Python access to approximate cosine search over a prepared corpus.
-use crate::{python_index, python_stats, CosineLshError, CosineLshIndex, SearchOptions};
+use crate::{python_index, python_stats, CosineLshError, CosineLshIndex, CosineLshTopKRows, SearchOptions};
 use crate::python_index::{BatchOptions, CandidateFilter};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 
@@ -192,4 +192,124 @@ impl PyCosineLshIndex {
             .map(|rows| rows.into_iter().map(python_index::matches).collect())
             .map_err(error)
     }
+
+    /// Stream bounded batches of approximate neighbor-graph rows. Each row
+    /// searches the full indexed corpus; start_row and stop_row restrict only
+    /// query rows. Skipped rows are never scored. The iterator shares this
+    /// immutable index and remains usable after its original owner is dropped.
+    #[pyo3(signature = (k=None, *, probes_per_table=None, min_score=None, batch_rows=None, start_row=None, stop_row=None))]
+    fn pairwise_top_k_batches(&self, py: Python<'_>, k: Option<&PyAny>,
+                             probes_per_table: Option<&PyAny>, min_score: Option<&PyAny>,
+                             batch_rows: Option<&PyAny>, start_row: Option<&PyAny>,
+                             stop_row: Option<&PyAny>) -> PyResult<PyCosineLshTopKRows> {
+        PyCosineLshTopKRows::from_lookup(
+            py, &self.inner, k, probes_per_table, min_score, batch_rows, start_row, stop_row,
+        )
+    }
+}
+
+/// Iterate over (first_row, neighbor_lists) batches of an approximate graph.
+///
+/// Each list contains (original_candidate_id, cosine_score) pairs. Self rows
+/// are excluded, duplicate vectors stay eligible, and canonical score bits,
+/// thresholds, and ties match pairwise_top_k. The half-open start_row/stop_row
+/// range selects queries only. All rows still search the complete corpus.
+///
+/// row_offset names the next row to resume. seek_rows moves within the chosen
+/// range without computing skipped rows. Each batch has at most batch_rows
+/// rows (default 128). The immutable corpus and LSH tables are shared without
+/// copying, while previous batches are not retained. Exhaustion, close(), and
+/// either kind of context exit release the iterator's reference to the index.
+/// Closing early skips all remaining scoring. Numerical work releases the GIL.
+#[pyclass(name = "CosineLshTopKRows", module = "fast_vector_similarity")]
+pub(crate) struct PyCosineLshTopKRows {
+    inner: CosineLshTopKRows,
+}
+
+impl PyCosineLshTopKRows {
+    fn from_lookup(
+        py: Python<'_>, index: &CosineLshIndex, k: Option<&PyAny>,
+        probes_per_table: Option<&PyAny>, min_score: Option<&PyAny>,
+        batch_rows: Option<&PyAny>, start_row: Option<&PyAny>, stop_row: Option<&PyAny>,
+    ) -> PyResult<Self> {
+        let k = size(k, "k", 10)?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        let minimum = python_index::minimum_score(min_score)?;
+        let batch = size(batch_rows, "batch_rows", 128)?;
+        let start = python_index::optional_index(start_row, "start_row")?.unwrap_or(0);
+        let stop = python_index::optional_index(stop_row, "stop_row")?.unwrap_or(index.len());
+        py.allow_threads(|| index.pairwise_top_k_batches(k, probes, minimum, batch, start..stop))
+            .map(|inner| Self { inner }).map_err(error)
+    }
+}
+
+#[pymethods]
+impl PyCosineLshTopKRows {
+    #[new]
+    #[pyo3(signature = (index, k=None, *, probes_per_table=None, min_score=None, batch_rows=None, start_row=None, stop_row=None))]
+    fn new(
+        py: Python<'_>, index: PyRef<'_, PyCosineLshIndex>, k: Option<&PyAny>,
+        probes_per_table: Option<&PyAny>, min_score: Option<&PyAny>,
+        batch_rows: Option<&PyAny>, start_row: Option<&PyAny>, stop_row: Option<&PyAny>,
+    ) -> PyResult<Self> {
+        Self::from_lookup(py, &index.inner, k, probes_per_table, min_score, batch_rows, start_row, stop_row)
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> { slf }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<(usize, Vec<Vec<(usize, f64)>>)>> {
+        py.allow_threads(|| self.inner.next().transpose())
+            .map(|batch| batch.map(|(offset, rows)| {
+                (offset, rows.into_iter().map(python_index::matches).collect())
+            })).map_err(error)
+    }
+
+    /// Move the next row within start_row..=stop_row, without scoring skipped
+    /// rows. Invalid offsets and seeks on a closed iterator raise ValueError.
+    fn seek_rows(&mut self, row: &PyAny) -> PyResult<()> {
+        let row = python_index::nonnegative_size(row, "row_offset")?;
+        self.inner.seek_rows(row).map_err(error)
+    }
+
+    fn close(&mut self, py: Python<'_>) {
+        py.allow_threads(|| self.inner.close());
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        if slf.inner.is_closed() {
+            return Err(error(CosineLshError::GraphIteratorClosed));
+        }
+        Ok(slf)
+    }
+
+    fn __exit__(
+        &mut self, py: Python<'_>, _exc_type: &PyAny,
+        _exc_value: &PyAny, _traceback: &PyAny,
+    ) -> bool {
+        self.close(py);
+        false
+    }
+
+    #[getter]
+    fn total_rows(&self) -> usize { self.inner.total_rows() }
+    #[getter]
+    fn dimensions(&self) -> usize { self.inner.dimensions() }
+    #[getter]
+    fn k(&self) -> usize { self.inner.k() }
+    #[getter]
+    fn probes_per_table(&self) -> usize { self.inner.probes_per_table() }
+    #[getter]
+    fn min_score(&self) -> Option<f64> { self.inner.min_score() }
+    #[getter]
+    fn batch_rows(&self) -> usize { self.inner.batch_rows() }
+    #[getter]
+    fn start_row(&self) -> usize { self.inner.start_row() }
+    #[getter]
+    fn stop_row(&self) -> usize { self.inner.stop_row() }
+    #[getter]
+    fn row_offset(&self) -> usize { self.inner.row_offset() }
+    #[getter]
+    fn seed(&self) -> u64 { self.inner.seed() }
+    #[getter]
+    fn closed(&self) -> bool { self.inner.is_closed() }
 }
