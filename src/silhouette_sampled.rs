@@ -34,32 +34,122 @@ pub fn silhouette_samples_file_selected(
     path: impl AsRef<Path>, labels: &[usize], sample_indices: &[usize],
     seed: Option<u64>, block_rows: usize,
 ) -> io::Result<Vec<f64>> {
+    let (mut source, groups, selected) = prepare_selection(
+        path.as_ref(), [labels], sample_indices, block_rows,
+    )?;
+    let scores = selected_from_source(
+        &mut source, &groups, &selected, seed.unwrap_or_else(rand::random), block_rows,
+    )?;
+    let mut output = Vec::new();
+    output.try_reserve_exact(sample_indices.len()).map_err(allocation)?;
+    output.extend(selected.positions.iter().map(|&row| scores[row]));
+    Ok(output)
+}
+
+/// Compare clusterings using exact silhouettes for the same selected rows.
+///
+/// Returns one mean per labeling in input order. Each labeling describes every
+/// original snapshot row, with between two and n - 1 distinct clusters. Every
+/// selected anchor uses all members of each original cluster, not a clustering
+/// restricted to the sample. Sample indices may be unsorted and repeated;
+/// repeats count repeatedly in the mean but do not repeat distance scoring.
+/// At least one labeling and at least one selected row are required.
+///
+/// Each anchor-candidate distance is evaluated once and shared by all labelings,
+/// preserving canonical pair orientation, original row IDs, and seeded metric
+/// streams. Each mean has the same floating-point reduction order as averaging
+/// the corresponding [`silhouette_samples_file_selected`] result. An omitted
+/// seed is drawn once for the whole comparison.
+///
+/// With m distinct anchors, n corpus rows, p labelings, block size b, dimension
+/// d, and C total clusters across all labelings, metric work is O(m * n), not
+/// O(p * m * n). Cluster updates still cost O(p * m * n). Working storage is
+/// O(p * n + sample_indices.len() + b * d + b * C), plus metric preparation;
+/// it includes one coefficient per distinct anchor and labeling, never an
+/// m-by-n distance matrix. Every scan validates the same pinned snapshot.
+/// Undefined distances involving an anchor fail with their original row IDs;
+/// unselected pairs are not evaluated.
+pub fn silhouette_scores_file_selected<L: AsRef<[usize]>>(
+    path: impl AsRef<Path>, labelings: &[L], sample_indices: &[usize],
+    seed: Option<u64>, block_rows: usize,
+) -> io::Result<Vec<f64>> {
+    validate_block_rows(block_rows)?;
+    if sample_indices.is_empty() {
+        return Err(label_error("sample_indices must contain at least one row for a mean silhouette"));
+    }
+    let (mut source, groups, selected) = prepare_selection(
+        path.as_ref(), labelings.iter().map(AsRef::as_ref), sample_indices, block_rows,
+    )?;
+    let scores = selected_from_source(
+        &mut source, &groups, &selected, seed.unwrap_or_else(rand::random), block_rows,
+    )?;
+    let mut means = Vec::new();
+    means.try_reserve_exact(groups.len()).map_err(allocation)?;
+    for coefficients in scores.chunks_exact(selected.rows.len()) {
+        // Sum in the caller's requested order, retaining duplicate weights and
+        // the exact single-labeling mean even for cancellation-sensitive data.
+        let sum: f64 = selected.positions.iter().map(|&row| coefficients[row]).sum();
+        means.push(sum / sample_indices.len() as f64);
+    }
+    Ok(means)
+}
+
+struct Selection {
+    // Sorted distinct original IDs, followed by the requested-position mapping.
+    // Keep one score per distinct row/partition, not one per duplicate request.
+    rows: Vec<usize>,
+    positions: Vec<usize>,
+}
+
+impl Selection {
+    fn new(sample_indices: &[usize], rows: usize) -> io::Result<Self> {
+        if let Some(&row) = sample_indices.iter().find(|&&row| row >= rows) {
+            return Err(label_error(&format!("sample row index {row} is out of bounds for {rows} rows")));
+        }
+        let mut selected = Vec::new();
+        selected.try_reserve_exact(sample_indices.len()).map_err(allocation)?;
+        selected.extend_from_slice(sample_indices);
+        selected.sort_unstable();
+        selected.dedup();
+        let mut positions = Vec::new();
+        positions.try_reserve_exact(sample_indices.len()).map_err(allocation)?;
+        positions.extend(sample_indices.iter().map(|row| {
+            selected.binary_search(row).expect("each requested row is selected")
+        }));
+        Ok(Self { rows: selected, positions })
+    }
+}
+
+fn prepare_selection<'a>(
+    path: &Path, labelings: impl IntoIterator<Item = &'a [usize]>,
+    sample_indices: &[usize], block_rows: usize,
+) -> io::Result<(PinnedSnapshot, Vec<Groups>, Selection)> {
     validate_block_rows(block_rows)?;
     let (mut source, reader) = PinnedSnapshot::open(path)?;
-    let groups = Groups::new(labels, source.len())?;
-    if let Some(&row) = sample_indices.iter().find(|&&row| row >= source.len()) {
-        return Err(label_error(&format!("sample row index {row} is out of bounds for {} rows", source.len())));
+    let groups = labelings.into_iter().map(|labels| Groups::new(labels, source.len()))
+        .collect::<io::Result<Vec<_>>>()?;
+    if groups.is_empty() {
+        return Err(label_error("expected at least one clustering"));
     }
+    let selected = Selection::new(sample_indices, source.len())?;
     // Establish the identity of the entire input before returning anything or
     // using decoded source blocks across repeated candidate passes.
     source.drain_pass(reader, block_rows)?;
-    selected_from_source(&mut source, &groups, sample_indices, seed.unwrap_or_else(rand::random), block_rows)
+    Ok((source, groups, selected))
 }
 
 fn selected_from_source(
-    source: &mut PinnedSnapshot, groups: &Groups, sample_indices: &[usize],
+    source: &mut PinnedSnapshot, groups: &[Groups], selected: &Selection,
     seed: u64, block_rows: usize,
 ) -> io::Result<Vec<f64>> {
     debug_assert!(source.is_validated());
+    debug_assert!(!groups.is_empty());
+    let cells = selected.rows.len().checked_mul(groups.len())
+        .ok_or_else(|| label_error("selected silhouette scores exceed addressable memory"))?;
     let mut output = Vec::new();
-    output.try_reserve_exact(sample_indices.len()).map_err(allocation)?;
-    output.resize(sample_indices.len(), 0.0);
-    if sample_indices.is_empty() { return Ok(output); }
-
-    let mut requested = Vec::new();
-    requested.try_reserve_exact(sample_indices.len()).map_err(allocation)?;
-    requested.extend(sample_indices.iter().enumerate().map(|(position, &row)| (row, position)));
-    requested.sort_unstable();
+    output.try_reserve_exact(cells).map_err(allocation)?;
+    output.resize(cells, 0.0);
+    if selected.rows.is_empty() { return Ok(output); }
 
     let mut queries = source.reader()?;
     let mut row_offset = 0;
@@ -68,21 +158,15 @@ fn selected_from_source(
         let query = queries.read_chunk(block_rows)?;
         let stop = row_offset + query.len();
         let first = next;
-        while next < requested.len() && requested[next].0 < stop { next += 1; }
+        while next < selected.rows.len() && selected.rows[next] < stop { next += 1; }
         if first != next {
-            let mut local_rows = Vec::new();
-            for &(row, _) in &requested[first..next] {
-                let local = row - row_offset;
-                if local_rows.last() != Some(&local) {
-                    local_rows.try_reserve(1).map_err(allocation)?;
-                    local_rows.push(local);
+            let coefficients = evaluate_block(
+                source, groups, &query, row_offset, &selected.rows[first..next], seed, block_rows,
+            )?;
+            for (anchor, values) in coefficients.chunks_exact(groups.len()).enumerate() {
+                for (partition, &score) in values.iter().enumerate() {
+                    output[partition * selected.rows.len() + first + anchor] = score;
                 }
-            }
-            let coefficients = evaluate_block(source, groups, &query, row_offset, &local_rows, seed, block_rows)?;
-            for &(row, position) in &requested[first..next] {
-                let local = local_rows.binary_search(&(row - row_offset))
-                    .expect("requested row belongs to this anchor block");
-                output[position] = coefficients[local];
             }
         }
         row_offset = stop;
@@ -92,11 +176,21 @@ fn selected_from_source(
 }
 
 fn evaluate_block(
-    source: &mut PinnedSnapshot, groups: &Groups, queries: &SimilarityIndex,
-    row_offset: usize, local_rows: &[usize], seed: u64, block_rows: usize,
+    source: &mut PinnedSnapshot, groups: &[Groups], queries: &SimilarityIndex,
+    row_offset: usize, selected_rows: &[usize], seed: u64, block_rows: usize,
 ) -> io::Result<Vec<f64>> {
-    let cluster_count = groups.sizes.len();
-    let cells = local_rows.len().checked_mul(cluster_count)
+    // Lay out all partitions' cluster sums contiguously for each anchor. Rayon
+    // owns disjoint anchor accumulators; each scored distance updates every
+    // labeling before moving to the next candidate, with no score matrix.
+    let mut layout = Vec::new();
+    layout.try_reserve_exact(groups.len()).map_err(allocation)?;
+    let mut cluster_count = 0usize;
+    for group in groups {
+        layout.push((cluster_count, group));
+        cluster_count = cluster_count.checked_add(group.sizes.len())
+            .ok_or_else(|| label_error("cluster accumulators exceed addressable memory"))?;
+    }
+    let cells = selected_rows.len().checked_mul(cluster_count)
         .ok_or_else(|| label_error("cluster accumulators exceed addressable memory"))?;
     let mut totals = Vec::new();
     totals.try_reserve_exact(cells).map_err(allocation)?;
@@ -104,7 +198,7 @@ fn evaluate_block(
     // Reuse the established pairwise seed derivation and metric preparation.
     // The bounded source block is prepared once, but only selected rows score.
     let query_scorers = prepare_pairwise_queries(queries, row_offset, seed);
-    let largest_anchor = row_offset + local_rows[local_rows.len() - 1];
+    let largest_anchor = selected_rows[selected_rows.len() - 1];
     let mut reader = source.reader()?;
     let mut column_offset = 0;
     while reader.remaining_rows() != 0 {
@@ -114,8 +208,8 @@ fn evaluate_block(
         let candidate_scorers = (column_offset < largest_anchor)
             .then(|| prepare_pairwise_queries(&candidates, column_offset, seed));
         totals.par_chunks_mut(cluster_count).enumerate().try_for_each(|(anchor, sums)| {
-            let local = local_rows[anchor];
-            let original = row_offset + local;
+            let original = selected_rows[anchor];
+            let local = original - row_offset;
             for candidate in 0..candidates.len() {
                 let candidate_id = column_offset + candidate;
                 let distance = if original == candidate_id {
@@ -138,15 +232,25 @@ fn evaluate_block(
                 }
                 // Candidate IDs are visited in ascending order, preserving
                 // the exact full-evaluation floating-point reduction order.
-                sums[groups.row_group[candidate_id]] += distance;
+                for &(offset, group) in &layout {
+                    sums[offset + group.row_group[candidate_id]] += distance;
+                }
             }
             Ok(())
         })?;
         column_offset += candidates.len();
     }
     source.validate_pass(reader)?;
-    Ok(totals.chunks_exact(cluster_count).zip(local_rows)
-        .map(|(sums, &local)| groups.coefficient(row_offset + local, sums)).collect())
+    let cells = selected_rows.len().checked_mul(groups.len())
+        .ok_or_else(|| label_error("selected silhouette scores exceed addressable memory"))?;
+    let mut coefficients = Vec::new();
+    coefficients.try_reserve_exact(cells).map_err(allocation)?;
+    for (sums, &row) in totals.chunks_exact(cluster_count).zip(selected_rows) {
+        for &(offset, group) in &layout {
+            coefficients.push(group.coefficient(row, &sums[offset..offset + group.sizes.len()]));
+        }
+    }
+    Ok(coefficients)
 }
 
 #[cfg(test)]
@@ -167,14 +271,46 @@ mod tests {
         let labels = [0, 0, 1, 1];
         original.save(&path).unwrap();
         let expected = silhouette_samples_file_selected(&path, &labels, &[3, 0], Some(7), 2).unwrap();
-        let groups = Groups::new(&labels, 4).unwrap();
+        let groups = [Groups::new(&labels, 4).unwrap()];
+        let selected = Selection::new(&[3, 0], 4).unwrap();
         let (mut source, reader) = PinnedSnapshot::open(&path).unwrap();
         source.drain_pass(reader, 2).unwrap();
         fs::rename(&path, &moved).unwrap();
         changed.save(&path).unwrap();
-        assert_eq!(selected_from_source(&mut source, &groups, &[3, 0], 7, 2).unwrap(), expected);
+        let scores = selected_from_source(&mut source, &groups, &selected, 7, 2).unwrap();
+        let actual: Vec<_> = selected.positions.iter().map(|&row| scores[row]).collect();
+        assert_eq!(actual, expected);
         changed.write_to(fs::File::create(&moved).unwrap()).unwrap();
-        assert_eq!(selected_from_source(&mut source, &groups, &[3, 0], 7, 2).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(selected_from_source(&mut source, &groups, &selected, 7, 2).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        drop(source);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn selected_comparisons_share_pinned_identity_across_every_partition() {
+        let folder = std::env::temp_dir().join(format!("fvs-silhouette-many-pin-{}", rand::random::<u64>()));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("original.fvs");
+        let moved = folder.join("pinned.fvs");
+        let original = SimilarityIndex::new(array![[1., 0.], [1., 1.], [0., 1.], [-1., 0.]], SimilarityMeasure::CosineSimilarity);
+        let changed = SimilarityIndex::new(array![[0., 1.], [1., 0.], [1., 1.], [1., 0.]], SimilarityMeasure::CosineSimilarity);
+        let labelings = [[0, 0, 1, 1], [0, 1, 1, 1]];
+        let sample_indices = [3, 0, 3];
+        original.save(&path).unwrap();
+        let expected = silhouette_scores_file_selected(&path, &labelings, &sample_indices, Some(7), 2).unwrap();
+        let (mut source, groups, selected) = prepare_selection(
+            &path, labelings.iter().map(|labels| &labels[..]), &sample_indices, 2,
+        ).unwrap();
+        fs::rename(&path, &moved).unwrap();
+        changed.save(&path).unwrap();
+        let scores = selected_from_source(&mut source, &groups, &selected, 7, 2).unwrap();
+        let actual: Vec<_> = scores.chunks_exact(selected.rows.len()).map(|partition| {
+            selected.positions.iter().map(|&row| partition[row]).sum::<f64>() / sample_indices.len() as f64
+        }).collect();
+        assert_eq!(actual, expected);
+        assert_ne!(silhouette_scores_file_selected(&path, &labelings, &sample_indices, Some(7), 2).unwrap(), expected);
+        changed.write_to(fs::File::create(&moved).unwrap()).unwrap();
+        assert_eq!(selected_from_source(&mut source, &groups, &selected, 7, 2).unwrap_err().kind(), io::ErrorKind::InvalidData);
         drop(source);
         fs::remove_dir_all(folder).unwrap();
     }

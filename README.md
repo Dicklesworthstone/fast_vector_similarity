@@ -1300,6 +1300,32 @@ even when pair scoring is greatly reduced. Rust exposes
 `silhouette_samples_file_selected(path, labels, sample_indices, seed, block_rows)`;
 average its returned coefficients for a selected mean.
 
+For model selection, pass the same `sample_indices` to `silhouette_scores_file`:
+
+```python
+means = fvs.silhouette_scores_file(
+    "candidates.fvs", [labels_k2, labels_k3, labels_k4],
+    sample_indices=sample, seed=42, block_rows=128,
+)
+```
+
+Every anchor-to-corpus distance is computed once and contributes to all
+clusterings. With `p` clusterings and `m` distinct anchors, expensive metric work
+is O(m × n); updating cluster totals still costs O(p × m × n). Each clustering
+uses all of its original members and denominators. The returned means follow
+the supplied clustering order and exactly match separate selected evaluations
+with the same seed, including the requested sample order and repeated-ID
+weighting. The function requires at least one clustering and a nonempty sample.
+Omitting `sample_indices` retains complete evaluation.
+
+Memory includes O(p × n) encoded labels, O(p × m) cached coefficients, the
+sample-position mapping, and at most `block_rows` times the sum of all cluster
+counts in accumulators, plus bounded source blocks and metric preparation.
+The implementation retains no selected-row-by-corpus distance matrix. It
+validates the same pinned snapshot across all passes before returning any
+means. Rust exposes `silhouette_scores_file_selected(path, labelings,
+sample_indices, seed, block_rows)`.
+
 ### Reusable cosine index and native array inputs
 
 For repeated queries over the same embeddings, construct a `CosineIndex` once.
