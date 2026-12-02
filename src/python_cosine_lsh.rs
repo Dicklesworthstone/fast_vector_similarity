@@ -1,6 +1,6 @@
 //! Python access to approximate cosine search over a prepared corpus.
 use crate::{python_index, python_stats, CosineLshError, CosineLshIndex};
-use pyo3::{exceptions::PyValueError, prelude::*};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 
 fn size(value: Option<&PyAny>, name: &str, default: usize) -> PyResult<usize> {
     value.map_or(Ok(default), |value| python_index::nonnegative_size(value, name))
@@ -30,6 +30,37 @@ impl PyCosineLshIndex {
         let seed = python_stats::seed(seed)?.unwrap_or(0);
         py.allow_threads(|| CosineLshIndex::from_index(index, tables, bits, seed))
             .map(|inner| Self { inner }).map_err(error)
+    }
+
+    /// Atomically save the corpus, actual hyperplanes, and bucket postings.
+    fn save(&self, py: Python<'_>, path: &PyAny) -> PyResult<()> {
+        let path = python_index::snapshot_path(py, path)?;
+        py.allow_threads(|| self.inner.save(path)).map_err(python_index::snapshot_error)
+    }
+
+    /// Load a self-contained LSH snapshot without regenerating its planes.
+    #[staticmethod]
+    fn load(py: Python<'_>, path: &PyAny) -> PyResult<Self> {
+        let path = python_index::snapshot_path(py, path)?;
+        py.allow_threads(|| CosineLshIndex::load(path))
+            .map(|inner| Self { inner }).map_err(python_index::snapshot_error)
+    }
+
+    /// Return the complete versioned LSH snapshot as immutable bytes.
+    fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<&'py PyBytes> {
+        let bytes = py.allow_threads(|| {
+            let mut bytes = Vec::new();
+            self.inner.write_to(&mut bytes).map(|()| bytes)
+        }).map_err(python_index::snapshot_error)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    /// Restore an LSH snapshot, rejecting invalid, truncated, or trailing data.
+    #[staticmethod]
+    fn from_bytes(py: Python<'_>, data: &PyBytes) -> PyResult<Self> {
+        let data = data.as_bytes();
+        py.allow_threads(|| CosineLshIndex::read_from(data))
+            .map(|inner| Self { inner }).map_err(python_index::snapshot_error)
     }
 
     fn __len__(&self) -> usize { self.inner.len() }

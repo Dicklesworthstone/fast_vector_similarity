@@ -1378,8 +1378,44 @@ Python releases the GIL during retrieval and ranking; NumPy arrays and ordinary
 sequences follow the same logical row order and input validation as exact search.
 The index shares the prepared cosine coordinates and stores the hyperplanes
 plus one signature and row ID per valid row per table. Zero or nonfinite rows
-have no postings. A saved cosine snapshot and the same parameters can rebuild
-the candidate index.
+have no postings.
+
+#### Saving an approximate search index
+
+Save the complete LSH index to retain its actual hyperplanes and bucket entries
+across process restarts. The snapshot includes the prepared cosine corpus, so
+loading it does not need the original embedding matrix or a separate index file:
+
+```python
+lookup.save("embeddings.fvslsh")
+restored = fvs.CosineLshIndex.load("embeddings.fvslsh")
+neighbors = restored.top_k_many(queries, 10, probes_per_table=16)
+
+# The same self-contained format can be stored in a database or object store.
+snapshot = lookup.to_bytes()
+restored = fvs.CosineLshIndex.from_bytes(snapshot)
+```
+
+Rust provides `save`, `load`, `write_to`, and `read_from`. The versioned
+little-endian format stores the exact prepared coordinates, norms, hyperplane
+float bits, sorted postings, and configuration. Loading uses the saved planes;
+it does not regenerate them from the seed or sort the buckets again. Query
+results and candidate IDs are preserved for the same execution platform.
+
+The loader checks both the embedded corpus and the complete LSH checksum,
+rejects inconsistent lengths, invalid configurations, malformed planes,
+duplicate or incorrect postings, truncation, and trailing bytes, and allocates
+storage only after reading its data. It verifies each posting against the
+stored corpus and planes, so load validation costs
+`O(tables * bits * dimensions * valid_rows)`. Checksums detect accidental
+corruption; they do not authenticate a snapshot.
+
+`save` writes and syncs a private sibling temporary file before atomically
+replacing the destination; failures preserve the previous file. Existing file
+permissions are retained, and new Unix files use mode `0600`. String, bytes,
+and `os.PathLike` paths are accepted. LSH snapshots use a separate `FVSLSH`
+format: restore them with `CosineLshIndex`, while ordinary `.fvs` prepared-corpus
+snapshots continue to use `CosineIndex` or `SimilarityIndex`.
 
 ### Reusable indexes for every similarity measure
 

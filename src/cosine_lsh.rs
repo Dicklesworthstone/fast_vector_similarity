@@ -18,6 +18,9 @@ const LSH_STREAM: u64 = 0x434f_5349_4e45_4c53;
 #[path = "cosine_lsh_many.rs"]
 mod many;
 
+#[path = "cosine_lsh_io.rs"]
+mod persistence;
+
 /// Invalid angular-index configuration, search dimensions, or filters.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CosineLshError {

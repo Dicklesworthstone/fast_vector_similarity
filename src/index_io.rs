@@ -227,7 +227,7 @@ fn create_temporary(
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not create temporary index file"))
 }
 
-fn write_atomically(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+pub(super) fn write_atomically(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     let (temporary, mut file, permissions) = create_temporary(path, false)?;
     let result = (|| {
         write(&mut file)?;
