@@ -136,24 +136,67 @@ impl Table {
         key
     }
 
-    fn collect_bucket(&self, key: u64, found: &mut HashSet<usize>) {
+    fn collect_bucket(
+        &self, key: u64, found: &mut HashSet<usize>, options: SearchOptions<'_>,
+        query_exclusion: Option<usize>,
+    ) {
         let start = self.postings.partition_point(|&(signature, _)| signature < key);
+        if let Some(selection) = options.selection {
+            let remaining = &self.postings[start..];
+            let end = remaining.partition_point(|&(signature, _)| signature == key);
+            let bucket = &remaining[..end];
+            if bucket.is_empty() { return; }
+            let selected = selection.indices();
+            let first = selected.partition_point(|&row| row < bucket[0].1);
+            let last = selected.partition_point(|&row| row <= bucket[bucket.len() - 1].1);
+            let selected = &selected[first..last];
+            // Posting IDs and selections are both sorted. Search the smaller
+            // side in the larger one, so a sparse metadata filter need not
+            // walk a large bucket. Ineligible IDs never enter dedup storage.
+            if selected.len() < bucket.len() {
+                for &row in selected {
+                    if Some(row) != options.exclude_index && Some(row) != query_exclusion
+                        && bucket.binary_search_by_key(&row, |&(_, id)| id).is_ok()
+                    {
+                        found.insert(row);
+                    }
+                }
+            } else {
+                for &(_, row) in bucket {
+                    if Some(row) != options.exclude_index && Some(row) != query_exclusion
+                        && selected.binary_search(&row).is_ok()
+                    {
+                        found.insert(row);
+                    }
+                }
+            }
+            return;
+        }
         for &(signature, row) in &self.postings[start..] {
             if signature != key { break; }
-            found.insert(row);
+            if Some(row) != options.exclude_index && Some(row) != query_exclusion {
+                found.insert(row);
+            }
         }
     }
 
     fn probe(&self, query: ArrayView1<'_, f64>, probes: usize, found: &mut HashSet<usize>) {
+        self.probe_filtered(query, probes, found, SearchOptions::default(), None);
+    }
+
+    fn probe_filtered(
+        &self, query: ArrayView1<'_, f64>, probes: usize, found: &mut HashSet<usize>,
+        options: SearchOptions<'_>, query_exclusion: Option<usize>,
+    ) {
         if probes == 1 {
             let key = self.signature(query, |_, _| {});
-            self.collect_bucket(key, found);
+            self.collect_bucket(key, found, options, query_exclusion);
             return;
         }
 
         let mut margins = Vec::with_capacity(self.planes.len() / query.len());
         let key = self.signature(query, |bit, dot| margins.push((dot * dot, bit)));
-        self.collect_bucket(key, found);
+        self.collect_bucket(key, found, options, query_exclusion);
         // Sum squared projection margins as a bucket-priority heuristic.
         // Hyperplanes need not be orthogonal, so this is not an exact angular
         // distance. Close combinations can precede a distant single-bit flip.
@@ -164,7 +207,7 @@ impl Table {
         });
         for _ in 1..probes {
             let Some(probe) = frontier.pop() else { break; };
-            self.collect_bucket(key ^ probe.mask, found);
+            self.collect_bucket(key ^ probe.mask, found, options, query_exclusion);
             let next = probe.last + 1;
             if next < margins.len() {
                 let next_mask = 1 << margins[next].1;
@@ -271,6 +314,19 @@ impl CosineLshIndex {
         CandidateSelection::new(self.len(), found)
     }
 
+    fn shortlist_filtered(
+        &self, scaled: ArrayView1<'_, f64>, probes: usize, options: SearchOptions<'_>,
+        query_exclusion: Option<usize>,
+    ) -> Result<CandidateSelection, SearchError> {
+        let mut found = HashSet::new();
+        if options.candidate_count(self.len()) != 0 {
+            for table in &self.tables {
+                table.probe_filtered(scaled, probes, &mut found, options, query_exclusion);
+            }
+        }
+        CandidateSelection::new(self.len(), found)
+    }
+
     /// Return unique original row IDs in ascending order. One probe visits
     /// only the exact bucket. Additional buckets flip one or more signature
     /// bits in best-first order by summed squared projection margins. This
@@ -304,11 +360,25 @@ impl CosineLshIndex {
     /// single original row. Dimensions, probes, and filters are validated even
     /// for k = 0 or an empty corpus.
     pub fn top_k(&self, query: &Array1<f64>, k: usize, probes_per_table: usize, min_score: Option<f64>, exclude_index: Option<usize>) -> Result<Vec<SimilarityMatch>, CosineLshError> {
+        self.top_k_filtered(query, k, probes_per_table, SearchOptions {
+            selection: None, min_score, exclude_index,
+        })
+    }
+
+    /// Rank the intersection of angular candidates and a metadata selection.
+    /// Selection and exclusion use original corpus row IDs. They are applied
+    /// while collecting buckets, before deduplication, scoring, or top-k
+    /// selection, so ineligible matches cannot displace eligible neighbors.
+    /// Probe ordering is unchanged by filters; increasing probes can only add
+    /// eligible candidates. A finite score threshold is inclusive. All schema
+    /// and filter checks run even for k = 0, empty selections, or empty corpora.
+    pub fn top_k_filtered(
+        &self, query: &Array1<f64>, k: usize, probes_per_table: usize,
+        options: SearchOptions<'_>,
+    ) -> Result<Vec<SimilarityMatch>, CosineLshError> {
         self.validate_query(query.len(), probes_per_table)?;
-        let options = SearchOptions { selection: None, min_score, exclude_index };
         options.validate(self.len())?;
-        if k == 0 { return Ok(Vec::new()); }
-        self.top_k_row(query.view(), k, probes_per_table, options, true)
+        self.top_k_row(query.view(), k, probes_per_table, options, None, true)
     }
 }
 
@@ -369,5 +439,23 @@ mod tests {
         assert_eq!(found, HashSet::from([0]));
         table.probe(array![1.].view(), 65, &mut found);
         assert_eq!(found, HashSet::from([0, 1]));
+    }
+
+    #[test]
+    fn sparse_bucket_filters_allocate_dedup_storage_only_for_eligible_rows() {
+        let table = Table {
+            planes: Vec::new(),
+            postings: (0..50_000).map(|row| (3, row)).collect(),
+        };
+        let eligible = CandidateSelection::new(50_000, [2, 25_000, 49_999]).unwrap();
+        let options = SearchOptions {
+            selection: Some(&eligible), exclude_index: Some(2), min_score: None,
+        };
+        let mut found = HashSet::new();
+        table.collect_bucket(3, &mut found, options, Some(25_000));
+        assert_eq!(found, HashSet::from([49_999]));
+        assert!(found.capacity() <= 4, "ineligible rows enlarged dedup storage");
+        table.collect_bucket(4, &mut found, options, None);
+        assert_eq!(found, HashSet::from([49_999]));
     }
 }

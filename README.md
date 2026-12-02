@@ -1380,6 +1380,43 @@ The index shares the prepared cosine coordinates and stores the hyperplanes
 plus one signature and row ID per valid row per table. Zero or nonfinite rows
 have no postings.
 
+#### Metadata filters for approximate search
+
+Apply the same original-row metadata selections used by exact search directly
+to LSH ranking. `candidate_indices` accepts a sequence of row IDs or a reusable
+`CandidateSelection`. The filter is intersected with the probed buckets before
+deduplication and ranking, so ineligible rows do not occupy the shortlist or
+consume its top-k slots.
+
+```python
+eligible = fvs.CandidateSelection(allowed_row_ids, corpus_size=len(lookup))
+neighbors = lookup.top_k(
+    query, 10, probes_per_table=16, candidate_indices=eligible,
+    min_score=0.6,
+)
+neighbor_batches = lookup.top_k_many(
+    queries, 10, probes_per_table=16,
+    candidate_indices_by_query=[allowed_for_first_query, allowed_for_second_query],
+    exclude_indices=[first_query_source_row, None],
+)
+```
+
+For a batch, use either one shared `candidate_indices` selection or one entry
+per query in `candidate_indices_by_query`. Each entry may be a sequence, a
+`CandidateSelection`, or `None` to allow all rows; an empty selection allows
+none. A shared `exclude_index` and per-query `exclude_indices` both apply.
+Scores, tie ordering, and the inclusive `min_score` use the original corpus
+IDs. All selections, bounds, query counts, and probe budgets are validated even
+for `k=0` or empty inputs. Selection objects can be reused across concurrent
+searches and restored LSH snapshots with the same row numbering.
+
+Filtering does not expand the probe budget or make retrieval exhaustive. A
+selective filter may yield fewer than `k` matches even if other eligible rows
+exist outside the visited buckets. Increase probes for wider retrieval, or use
+the exact index for an exhaustive filtered search. Rust exposes
+`top_k_filtered`, `top_k_many_filtered`, and `top_k_many_with_options`, using
+the existing `SearchOptions` and `CandidateSelection` types.
+
 #### Saving an approximate search index
 
 Save the complete LSH index to retain its actual hyperplanes and bucket entries

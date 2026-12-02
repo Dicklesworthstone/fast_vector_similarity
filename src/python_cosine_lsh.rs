@@ -1,5 +1,6 @@
 //! Python access to approximate cosine search over a prepared corpus.
-use crate::{python_index, python_stats, CosineLshError, CosineLshIndex};
+use crate::{python_index, python_stats, CosineLshError, CosineLshIndex, SearchOptions};
+use crate::python_index::{BatchOptions, CandidateFilter};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 
 fn size(value: Option<&PyAny>, name: &str, default: usize) -> PyResult<usize> {
@@ -97,31 +98,47 @@ impl PyCosineLshIndex {
             .map_err(error)
     }
 
-    /// Rank the shortlisted rows by exact cosine similarity.
-    #[pyo3(signature = (query, k=None, *, probes_per_table=None, min_score=None, exclude_index=None))]
+    /// Rank eligible shortlisted rows by exact cosine similarity. Metadata
+    /// filters apply before ranking and retain original corpus row IDs.
+    #[pyo3(signature = (query, k=None, *, probes_per_table=None, min_score=None, exclude_index=None, candidate_indices=None))]
     fn top_k(&self, py: Python<'_>, query: &PyAny, k: Option<&PyAny>, probes_per_table: Option<&PyAny>,
-             min_score: Option<&PyAny>, exclude_index: Option<&PyAny>) -> PyResult<Vec<(usize, f64)>> {
+             min_score: Option<&PyAny>, exclude_index: Option<&PyAny>,
+             candidate_indices: Option<&PyAny>) -> PyResult<Vec<(usize, f64)>> {
         let query = python_index::vector(py, query, "query")?;
         let k = size(k, "k", 10)?;
         let probes = size(probes_per_table, "probes_per_table", 1)?;
         let minimum = python_index::minimum_score(min_score)?;
         let excluded = python_index::optional_index(exclude_index, "exclude_index")?;
-        py.allow_threads(|| self.inner.top_k(&query, k, probes, minimum, excluded))
+        let filter = python_index::candidate_filter(candidate_indices, self.inner.len())?;
+        let options = SearchOptions {
+            selection: filter.as_ref().map(CandidateFilter::selection),
+            exclude_index: excluded,
+            min_score: minimum,
+        };
+        py.allow_threads(|| self.inner.top_k_filtered(&query, k, probes, options))
             .map(python_index::matches).map_err(error)
     }
 
     /// Rank a query batch without retaining a complete batch of shortlists.
     /// exclude_indices has one optional original corpus row ID per query.
-    #[pyo3(signature = (queries, k=None, *, probes_per_table=None, min_score=None, exclude_indices=None))]
+    #[pyo3(signature = (queries, k=None, *, probes_per_table=None, min_score=None, exclude_indices=None, candidate_indices=None, exclude_index=None, candidate_indices_by_query=None))]
     fn top_k_many(&self, py: Python<'_>, queries: &PyAny, k: Option<&PyAny>,
                   probes_per_table: Option<&PyAny>, min_score: Option<&PyAny>,
-                  exclude_indices: Option<&PyAny>) -> PyResult<Vec<Vec<(usize, f64)>>> {
+                  exclude_indices: Option<&PyAny>, candidate_indices: Option<&PyAny>,
+                  exclude_index: Option<&PyAny>, candidate_indices_by_query: Option<&PyAny>)
+        -> PyResult<Vec<Vec<(usize, f64)>>> {
         let queries = python_index::matrix(py, queries, "queries", Some(self.dimensions()))?;
         let k = size(k, "k", 10)?;
         let probes = size(probes_per_table, "probes_per_table", 1)?;
-        let minimum = python_index::minimum_score(min_score)?;
-        let exclusions = python_index::excluded_indices(exclude_indices)?;
-        py.allow_threads(|| self.inner.top_k_many(&queries, k, probes, minimum, exclusions.as_deref()))
+        python_index::with_batch_options(
+            py, self.inner.len(), queries.nrows(), candidate_indices, candidate_indices_by_query,
+            exclude_index, exclude_indices, min_score, |filters, excluded| match filters {
+                BatchOptions::Shared(options) =>
+                    self.inner.top_k_many_filtered(&queries, k, probes, options, excluded),
+                BatchOptions::PerQuery(options) =>
+                    self.inner.top_k_many_with_options(&queries, k, probes, options, excluded),
+            },
+        )?
             .map(|rows| rows.into_iter().map(python_index::matches).collect())
             .map_err(error)
     }
