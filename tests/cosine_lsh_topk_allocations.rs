@@ -90,7 +90,7 @@ fn bounded<T>(operation: &str, run: impl FnOnce() -> T) -> T {
 }
 
 #[test]
-fn large_duplicate_buckets_keep_raw_prepared_and_graph_scratch_bounded() {
+fn large_duplicate_buckets_keep_raw_prepared_graph_and_rerank_scratch_bounded() {
     const ROWS: usize = 100_003;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
     pool.install(|| {
@@ -107,6 +107,7 @@ fn large_duplicate_buckets_keep_raw_prepared_and_graph_scratch_bounded() {
         angular.top_k(&query, 7, 1, None, None).unwrap();
         angular.top_k_index(&prepared, 7, 1, None, None).unwrap();
         angular.pairwise_top_k_rows(7, 1, None, ROWS - 2..ROWS).unwrap();
+        angular.top_k_reranked(&query, &exact, 7, 1, Some(17), None, None).unwrap();
 
         let actual = bounded("raw top_k", || angular.top_k(&query, 7, 1, None, Some(0)).unwrap());
         assert_eq!(actual.iter().map(|item| item.index).collect::<Vec<_>>(), (1..8).collect::<Vec<_>>());
@@ -125,6 +126,22 @@ fn large_duplicate_buckets_keep_raw_prepared_and_graph_scratch_bounded() {
         for neighbors in actual {
             assert_eq!(neighbors.iter().map(|item| item.index).collect::<Vec<_>>(), (0..7).collect::<Vec<_>>());
         }
+        // Fused reranking must stream this same complete 100k-row union;
+        // a hidden candidates() + target.top_k pipeline exceeds the budget.
+        let actual = bounded("fused scalar reranking", || angular.top_k_reranked(
+            &query, &exact, 7, 1, Some(17), Some(1.0), Some(0),
+        ).unwrap());
+        assert_eq!(actual.iter().map(|item| item.index).collect::<Vec<_>>(), (1..8).collect::<Vec<_>>());
+        let actual = bounded("fused query batch reranking", || angular.top_k_reranked_many(
+            &queries, &exact, 7, 1, Some(17), None, Some(&[Some(0), Some(1)]),
+        ).unwrap());
+        assert_eq!(actual[0].iter().map(|item| item.index).collect::<Vec<_>>(), (1..8).collect::<Vec<_>>());
+        assert_eq!(actual[1].iter().map(|item| item.index).collect::<Vec<_>>(), vec![0, 2, 3, 4, 5, 6, 7]);
+        let actual = bounded("fused sparse filtered reranking", || angular.top_k_reranked_many_filtered(
+            &queries, &exact, 7, 1, Some(17), options, Some(&[Some(0), Some(50_000)]),
+        ).unwrap());
+        assert_eq!(actual[0].iter().map(|item| item.index).collect::<Vec<_>>(), vec![50_000, ROWS - 1]);
+        assert_eq!(actual[1].iter().map(|item| item.index).collect::<Vec<_>>(), vec![0, ROWS - 1]);
         let actual = bounded("filtered prepared queries", || angular.top_k_index_filtered(
             &prepared, 7, 1, options, Some(&[Some(0), Some(50_000)]),
         ).unwrap());

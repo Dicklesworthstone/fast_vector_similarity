@@ -1425,9 +1425,10 @@ lookup = fvs.CosineLshIndex(cosine, tables=8, bits=12, seed=42)
 neighbors = lookup.top_k(query, 10, probes_per_table=4)
 neighbor_batches = lookup.top_k_many(queries, 10, probes_per_table=16)
 
-# Reuse the candidate IDs to rerank with a different measure on the same rows.
-shortlists = lookup.candidates_many(queries, probes_per_table=4)
-ranked = spearman_index.top_k_many(queries, 10, candidate_indices_by_query=shortlists)
+# Rerank retrieved rows with a different prepared measure in one operation.
+ranked = lookup.top_k_reranked_many(
+    queries, spearman_index, 10, probes_per_table=4,
+)
 ```
 
 One probe visits the matching bucket in each table. Additional probes cross
@@ -1475,6 +1476,56 @@ buckets can still require a full-corpus scan per query.
 The explicit `candidates`, `candidates_many`, and `candidates_index` methods
 continue to materialize complete `CandidateSelection` objects when the caller
 needs row IDs for reranking with another metric.
+
+#### Fused retrieval and reranking with another similarity measure
+
+`top_k_reranked` and `top_k_reranked_many` combine cosine bucket retrieval with
+ranking by any supported prepared similarity measure. Supply the original raw
+query vectors and a `SimilarityIndex` representing the same original corpus
+rows, in the same order. The scoring index may use Spearman, Kendall, Pearson,
+Hoeffding, either distance-correlation measure, NMI, JSD, or cosine:
+
+```python
+lookup = fvs.CosineLshIndex.load("embeddings.fvslsh")
+scoring = fvs.SimilarityIndex.load("spearman.fvs")
+neighbors = lookup.top_k_reranked(
+    query, scoring, 10, probes_per_table=16, min_score=0.5,
+    candidate_indices=allowed_row_ids,
+)
+ranked_batches = lookup.top_k_reranked_many(
+    queries, scoring, 10, probes_per_table=16, seed=42,
+    candidate_indices_by_query=allowed_by_query,
+    exclude_indices=query_source_ids,
+)
+```
+
+Both indexes must have identical row counts and dimensions. These shape
+checks cannot establish that two indexes represent the same documents: keep
+their row order and any replacements/removals aligned. Returned scores and
+the inclusive `min_score` belong to the scoring index's measure. Shared and
+per-query metadata filters, common exclusions, and per-query self exclusions
+use the original candidate IDs and apply before ranking.
+
+For a deterministic measure or explicit seed, results match retrieving the
+angular candidate IDs and passing them as selections to the scoring index's
+existing top-k API. Seeded metrics retain original candidate identities, and
+query ordering, batch boundaries, and worker counts do not change those
+scores. Each query prepares its scoring representation once; prepared target
+rows are reused directly. The bucket union streams into the bounded top-k
+heap, avoiding a materialized shortlist for a single query or a complete batch
+of shortlists. Both supplied indexes remain resident; metric-specific working
+storage is additional to bucket streams, query preparation, and retained matches.
+
+Recall remains determined by cosine retrieval. A row that ranks highly under
+the target measure can lie outside the probed buckets. Undefined angular
+queries return no matches, and zero/nonfinite angular corpus rows remain
+ineligible even if the target measure could score them. Exhaustive probing
+therefore recovers target-metric ranking over the angular-eligible corpus.
+
+Rust exposes `top_k_reranked`, `top_k_reranked_filtered`,
+`top_k_reranked_many`, `top_k_reranked_many_filtered`, and
+`top_k_reranked_many_with_options`, using the existing `SearchOptions` and
+optional original-row exclusions.
 
 #### Metadata filters for approximate search
 

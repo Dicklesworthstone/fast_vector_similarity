@@ -30,6 +30,9 @@ mod append;
 #[path = "cosine_lsh_edits.rs"]
 mod edits;
 
+#[path = "cosine_lsh_rerank.rs"]
+mod rerank;
+
 #[path = "cosine_lsh_union.rs"]
 mod union;
 
@@ -49,6 +52,7 @@ pub enum CosineLshError {
     ReplacementCountMismatch { indices: usize, rows: usize },
     DuplicateReplacementIndex(usize),
     RowIndexOutOfBounds { index: usize, rows: usize },
+    RerankRowCountMismatch { expected: usize, actual: usize },
     InvalidProbeCount { probes: usize, maximum: usize },
     InvalidRowRange { start: usize, stop: usize, rows: usize },
     InvalidBatchRows(usize),
@@ -69,6 +73,7 @@ impl fmt::Display for CosineLshError {
             Self::ReplacementCountMismatch { indices, rows } => write!(f, "replacement row count {rows} does not match {indices} row IDs"),
             Self::DuplicateReplacementIndex(index) => write!(f, "replacement row ID {index} occurs more than once"),
             Self::RowIndexOutOfBounds { index, rows } => write!(f, "row ID {index} is outside the corpus of {rows} rows"),
+            Self::RerankRowCountMismatch { expected, actual } => write!(f, "reranking index has {actual} rows; expected {expected} rows in the same original order"),
             Self::InvalidProbeCount { probes, maximum } => write!(f, "probes_per_table must be in 1..={maximum}, received {probes}"),
             Self::InvalidRowRange { start, stop, rows } => write!(f, "row range {start}..{stop} must satisfy start <= stop <= {rows}"),
             Self::InvalidBatchRows(rows) => write!(f, "batch_rows must be positive and fit an addressable row batch, received {rows}"),
