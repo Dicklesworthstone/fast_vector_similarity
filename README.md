@@ -1683,9 +1683,60 @@ old rows, `M` new rows, `D` dimensions, `T` tables, and `B` bits per table, it
 avoids the old rows' O(T × B × D × N) hashing work while retaining
 O((N + M) × D + T × (N + M)) copy/merge work, new-row hashing/sorting, and a
 copy of the plane coefficients. Append useful batches instead of repeatedly
-adding individual rows. This API does not remove or replace existing rows.
+adding individual rows. Use the editing operations below for existing row slots.
 Rust exposes `with_appended(Array2<f64>)` and
 `with_appended_index(&SimilarityIndex)` with the same immutable semantics.
+
+#### Replacing and removing embeddings while preserving row IDs
+
+Use `with_replaced` to update existing embeddings without rebuilding every
+row's angular signatures. Replacement rows correspond to `row_ids` in their
+supplied order; IDs need not be sorted. `with_replaced_index` accepts already
+prepared cosine rows and preserves their coordinate and norm bits:
+
+```python
+lookup = fvs.CosineLshIndex.load("embeddings.fvslsh")
+updated = lookup.with_replaced([12, 4], replacement_embeddings)
+updated = updated.without_rows([7, 20])
+updated.save("embeddings.fvslsh")
+
+# A removed slot can be reused later without changing any other row IDs.
+replacement = fvs.CosineIndex.load("replacement.fvs")
+updated = updated.with_replaced_index([20], replacement)
+```
+
+These operations return new immutable generations. The original index and
+its existing graph iterators remain usable. `without_rows` deactivates slots
+by replacing their embeddings with undefined zero vectors and removing their
+bucket postings. It does not compact or renumber the corpus: `len(updated)`
+still counts every original slot. Removed IDs are absent from candidate
+retrieval and ranking, and their graph rows are empty. Existing
+`CandidateSelection` objects remain valid because the corpus size is unchanged.
+
+Replacement IDs must be unique and in range, and their count must equal the
+number of replacement rows. Dimensions and the cosine measure must match,
+including for empty edits. Removal accepts repeated IDs, which have the same
+effect as removing each ID once. Empty edits share the original storage.
+Python validates row-ID sequences and snapshots mutable embedding arrays
+before releasing the GIL for the numerical work.
+
+Only changed valid rows are hashed. Unchanged prepared rows and signatures
+retain their exact bits; removals require no new signatures. The operation
+filters old postings and merges sorted replacement postings. It still copies
+the contiguous corpus and table data into a new generation, so peak memory
+includes both generations. Batch edits together to amortize these copies.
+
+Actual hyperplanes survive removing every valid row, saving and restoring
+that empty generation, and later refilling it. Existing version-1 snapshots
+remain readable, and ordinary generations retain the same version-1 encoding.
+An empty generation that retains previously created planes uses a version-2
+snapshot with an explicit plane-presence flag; older readers reject that
+version. Refilling those slots reuses the retained planes instead of drawing
+new ones from the saved seed.
+
+Rust exposes `with_replaced(&[usize], Array2<f64>)`,
+`with_replaced_index(&[usize], &SimilarityIndex)`, and
+`without_rows(&[usize])`, all returning a new `CosineLshIndex`.
 
 ### Reusable indexes for every similarity measure
 

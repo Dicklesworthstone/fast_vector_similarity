@@ -51,9 +51,10 @@ impl Table {
         &self, rows: &Array2<f64>, norms: &[f64], offset: usize, valid_rows: usize,
         bits: usize, seed: u64,
     ) -> Result<Self, CosineLshError> {
-        if self.postings.is_empty() {
-            // Empty/all-undefined corpora deliberately have no planes. Create
-            // them at the first valid append, using the normal table stream.
+        if self.planes.is_empty() {
+            // Never-initialized corpora have no planes. Previously populated
+            // generations retain their actual planes even after all rows are
+            // removed; refill those using the ordinary merge path below.
             let mut table = Self::build(rows, norms, bits, seed);
             for (_, row) in &mut table.postings { *row += offset; }
             return Ok(table);
@@ -103,9 +104,9 @@ impl CosineLshIndex {
     /// Append an already prepared cosine corpus without repeating normalization.
     ///
     /// Existing hyperplanes are reused exactly, including those restored from
-    /// snapshots; the saved seed is not used to reconstruct them. When the
-    /// old corpus has no valid rows, its tables contain no planes, and the
-    /// first valid append generates them from the configured seed. Appending
+    /// snapshots; the saved seed is not used to reconstruct them. Tables that
+    /// have never contained a valid row initialize planes from the configured
+    /// seed. Previously populated tables retain their planes after deletion. Appending
     /// in several batches gives the same buckets, score bits, and persisted
     /// bytes as a single construction with that data and those actual planes.
     ///

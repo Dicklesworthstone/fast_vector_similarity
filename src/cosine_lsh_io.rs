@@ -10,10 +10,14 @@ use std::path::Path;
 // Version 1: 48-byte header, one complete prepared-cosine snapshot, each
 // table's normals in bit order followed by sorted (signature, row) u64 pairs,
 // then an FNV-1a checksum covering everything except the checksum itself.
-// The embedded corpus determines all table lengths; no posting count supplied
-// by the input is ever trusted to reserve memory.
+// Version 2 gives header flag bit 0 an explicit plane-presence meaning, so
+// all-undefined corpora can retain planes from an earlier generation. Writers
+// continue emitting version 1 unless that extra state is needed. The embedded
+// corpus determines posting counts; header counts never preallocate bodies.
 const MAGIC: &[u8; 8] = b"FVSLSH\0\0";
 const VERSION: u32 = 1;
+const VERSION_WITH_PLANE_FLAGS: u32 = 2;
+const HAS_PLANES: u32 = 1;
 const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -107,10 +111,16 @@ impl CosineLshIndex {
             .and_then(|count| count.checked_mul(8))
             .and_then(|count| count.checked_add(48))
             .ok_or_else(|| invalid("LSH corpus payload size overflows"))?;
+        // Every table shares the same plane/posting shape. Ordinary snapshots
+        // remain byte-for-byte v1; only retained planes with zero valid rows
+        // need v2's explicit presence flag.
+        let retained_planes = self.tables[0].postings.is_empty() && !self.tables[0].planes.is_empty();
+        let version = if retained_planes { VERSION_WITH_PLANE_FLAGS } else { VERSION };
+        let flags = if retained_planes { HAS_PLANES } else { 0 };
         let mut writer = Encoder { inner: BufWriter::new(writer), hash: HASH_OFFSET };
         writer.write_all(MAGIC)?;
-        writer.write_all(&VERSION.to_le_bytes())?;
-        writer.write_all(&0u32.to_le_bytes())?;
+        writer.write_all(&version.to_le_bytes())?;
+        writer.write_all(&flags.to_le_bytes())?;
         writer.write_all(&(self.tables.len() as u64).to_le_bytes())?;
         writer.write_all(&(self.bits as u64).to_le_bytes())?;
         writer.write_all(&self.seed.to_le_bytes())?;
@@ -140,10 +150,12 @@ impl CosineLshIndex {
     pub fn read_from(reader: impl Read) -> io::Result<Self> {
         let mut reader = Decoder { inner: BufReader::new(reader), hash: HASH_OFFSET };
         if &reader.read_array::<8>()? != MAGIC { return Err(invalid("invalid LSH index magic")); }
-        if u32::from_le_bytes(reader.read_array()?) != VERSION {
+        let version = u32::from_le_bytes(reader.read_array()?);
+        if version != VERSION && version != VERSION_WITH_PLANE_FLAGS {
             return Err(invalid("unsupported LSH index format version"));
         }
-        if u32::from_le_bytes(reader.read_array()?) != 0 {
+        let flags = u32::from_le_bytes(reader.read_array()?);
+        if (version == VERSION && flags != 0) || flags & !HAS_PLANES != 0 {
             return Err(invalid("invalid LSH index reserved flags"));
         }
         let tables = usize::try_from(reader.number()?).map_err(|_| invalid("LSH table count overflows"))?;
@@ -174,7 +186,11 @@ impl CosineLshIndex {
             else { unreachable!("validated cosine snapshots contain prepared coordinates") };
         let valid_rows = norms.iter().filter(|&&norm| norm.is_finite() && norm > 0.0).count();
         let dimensions = index.dimensions();
-        let plane_count = if valid_rows == 0 { 0 } else { bits * dimensions };
+        let has_planes = if version == VERSION { valid_rows != 0 } else { flags & HAS_PLANES != 0 };
+        if (valid_rows != 0 && !has_planes) || (has_planes && dimensions == 0) {
+            return Err(invalid("LSH plane flags do not match the corpus shape"));
+        }
+        let plane_count = if has_planes { bits * dimensions } else { 0 };
         let mut restored = Vec::new();
         for _ in 0..tables {
             let planes = reader.planes(plane_count)?;

@@ -27,6 +27,9 @@ mod prepared;
 #[path = "cosine_lsh_append.rs"]
 mod append;
 
+#[path = "cosine_lsh_edits.rs"]
+mod edits;
+
 #[path = "cosine_lsh_union.rs"]
 mod union;
 
@@ -42,6 +45,10 @@ pub enum CosineLshError {
     InvalidBitCount(usize),
     TooManyCoefficients,
     AppendCapacity,
+    EditCapacity,
+    ReplacementCountMismatch { indices: usize, rows: usize },
+    DuplicateReplacementIndex(usize),
+    RowIndexOutOfBounds { index: usize, rows: usize },
     InvalidProbeCount { probes: usize, maximum: usize },
     InvalidRowRange { start: usize, stop: usize, rows: usize },
     InvalidBatchRows(usize),
@@ -58,6 +65,10 @@ impl fmt::Display for CosineLshError {
             Self::InvalidBitCount(count) => write!(f, "bits must be in 1..={MAX_BITS}, received {count}"),
             Self::TooManyCoefficients => write!(f, "tables * bits * dimensions exceeds {MAX_COEFFICIENTS} hyperplane coefficients"),
             Self::AppendCapacity => write!(f, "appended index exceeds addressable or available memory"),
+            Self::EditCapacity => write!(f, "edited index exceeds addressable or available memory"),
+            Self::ReplacementCountMismatch { indices, rows } => write!(f, "replacement row count {rows} does not match {indices} row IDs"),
+            Self::DuplicateReplacementIndex(index) => write!(f, "replacement row ID {index} occurs more than once"),
+            Self::RowIndexOutOfBounds { index, rows } => write!(f, "row ID {index} is outside the corpus of {rows} rows"),
             Self::InvalidProbeCount { probes, maximum } => write!(f, "probes_per_table must be in 1..={maximum}, received {probes}"),
             Self::InvalidRowRange { start, stop, rows } => write!(f, "row range {start}..{stop} must satisfy start <= stop <= {rows}"),
             Self::InvalidBatchRows(rows) => write!(f, "batch_rows must be positive and fit an addressable row batch, received {rows}"),

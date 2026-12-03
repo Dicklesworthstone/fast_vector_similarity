@@ -1,14 +1,18 @@
 //! Python access to approximate cosine search over a prepared corpus.
 use crate::{python_index, python_stats, CosineLshError, CosineLshIndex, CosineLshTopKRows, SearchOptions};
 use crate::python_index::{BatchOptions, CandidateFilter};
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
+use pyo3::{exceptions::{PyMemoryError, PyValueError}, prelude::*, types::PyBytes};
 
 fn size(value: Option<&PyAny>, name: &str, default: usize) -> PyResult<usize> {
     value.map_or(Ok(default), |value| python_index::nonnegative_size(value, name))
 }
 
 fn error(err: CosineLshError) -> PyErr {
-    PyValueError::new_err(err.to_string())
+    match err {
+        CosineLshError::AppendCapacity | CosineLshError::EditCapacity =>
+            PyMemoryError::new_err(err.to_string()),
+        _ => PyValueError::new_err(err.to_string()),
+    }
 }
 
 /// Build a random-hyperplane index over a CosineIndex or cosine SimilarityIndex.
@@ -16,7 +20,7 @@ fn error(err: CosineLshError) -> PyErr {
 /// exact within the selected buckets. A true nearest neighbor can be missed.
 #[pyclass(name = "CosineLshIndex", module = "fast_vector_similarity", frozen)]
 pub(crate) struct PyCosineLshIndex {
-    inner: CosineLshIndex,
+    pub(crate) inner: CosineLshIndex,
 }
 
 #[pymethods]
@@ -81,6 +85,44 @@ impl PyCosineLshIndex {
     fn with_appended_index(&self, py: Python<'_>, index: &PyAny) -> PyResult<Self> {
         let rows = python_index::prepared_index(index)?;
         py.allow_threads(|| self.inner.with_appended_index(rows))
+            .map(|inner| Self { inner }).map_err(error)
+    }
+
+    /// Return a new index with the supplied original row IDs replaced.
+    /// Replacement rows correspond to row_ids in their supplied order.
+    /// Duplicate IDs are rejected. Only replacements are normalized and
+    /// hashed; unchanged prepared rows and actual hyperplanes are preserved.
+    /// Original IDs, total length, metadata selections and existing readers
+    /// remain valid. Numerical work releases the GIL.
+    #[pyo3(signature = (row_ids, candidates))]
+    fn with_replaced(&self, py: Python<'_>, row_ids: &PyAny, candidates: &PyAny) -> PyResult<Self> {
+        let row_ids = python_index::row_indices(row_ids, "row_ids")?;
+        let rows = python_index::matrix(py, candidates, "candidates", Some(self.dimensions()))?;
+        py.allow_threads(|| self.inner.with_replaced(&row_ids, rows))
+            .map(|inner| Self { inner }).map_err(error)
+    }
+
+    /// Replace original row slots from a prepared cosine index without
+    /// repeating normalization. Its rows correspond to row_ids in order.
+    /// Dimensions, measure, counts and IDs are validated even for empty edits.
+    #[pyo3(signature = (row_ids, index))]
+    fn with_replaced_index(&self, py: Python<'_>, row_ids: &PyAny, index: &PyAny) -> PyResult<Self> {
+        let row_ids = python_index::row_indices(row_ids, "row_ids")?;
+        let rows = python_index::prepared_index(index)?;
+        py.allow_threads(|| self.inner.with_replaced_index(&row_ids, rows))
+            .map(|inner| Self { inner }).map_err(error)
+    }
+
+    /// Return a new index with these row IDs deactivated as zero-vector slots.
+    /// IDs are not compacted: len() and all remaining IDs stay unchanged.
+    /// Removed rows disappear from candidate retrieval and ranking and have
+    /// empty graph rows. Duplicate removal IDs are accepted. Replacements
+    /// can reactivate the same slots. Actual planes survive deleting every
+    /// valid row, saving/loading the empty generation, and refilling it.
+    #[pyo3(signature = (row_ids))]
+    fn without_rows(&self, py: Python<'_>, row_ids: &PyAny) -> PyResult<Self> {
+        let row_ids = python_index::row_indices(row_ids, "row_ids")?;
+        py.allow_threads(|| self.inner.without_rows(&row_ids))
             .map(|inner| Self { inner }).map_err(error)
     }
 
