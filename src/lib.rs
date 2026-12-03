@@ -30,7 +30,7 @@ mod streaming;
 
 pub use cosine::{cosine_similarity, pearson_correlation};
 pub use cosine_index::CosineIndex;
-pub use index::{CosineLshError, CosineLshIndex, CosineLshTopKRows, SimilarityIndex};
+pub use index::{CosineLshError, CosineLshIndex, CosineLshTopKRows, IndexEditError, SimilarityIndex};
 pub use index::persistence::{
     connected_components_file,
     dbscan_file, PairwiseFileEdges, ScoreFileEdges, SimilarityEdge,

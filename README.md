@@ -1937,6 +1937,66 @@ Rust `SimilarityIndex` construction takes ownership of an `Array2`; it reuses th
 cosine scaling or centered Spearman ranks and adds one norm per row. Rust methods retain the existing
 dimension-assertion and NaN contracts, including non-finite corpus rows.
 
+#### Updating a prepared corpus without repeating existing preparation
+
+`SimilarityIndex` and `CosineIndex` support the same immutable lifecycle as
+`CosineLshIndex`: `with_appended`, `with_appended_index`, `with_replaced`,
+`with_replaced_index`, and `without_rows`. This works for all nine measures,
+including indexes restored from saved snapshots after the raw vectors have
+been discarded. Existing scaled coordinates, norms, ranks, histogram labels,
+and marginal statistics are copied exactly. Raw operations prepare only the
+incoming rows; the `_index` forms copy already prepared rows with the same
+measure and dimension.
+
+```python
+scoring = fvs.SimilarityIndex(corpus, "spearman_rho")
+lookup = fvs.CosineLshIndex(fvs.CosineIndex(corpus), tables=8, bits=12, seed=42)
+
+# Apply the same row operations to angular retrieval and its scoring corpus.
+new_rows = np.array([[3., 1.], [1., 4.]])
+scoring = scoring.with_appended(new_rows)
+lookup = lookup.with_appended(new_rows)
+
+replacements = np.array([[5., 2.], [2., 7.]])
+scoring = scoring.with_replaced([3, 1], replacements)
+lookup = lookup.with_replaced([3, 1], replacements)
+scoring = scoring.without_rows([2])
+lookup = lookup.without_rows([2])
+
+matches = lookup.top_k_reranked(query, scoring, 3, probes_per_table=8)
+scoring.save("updated-spearman.fvs")
+
+# Prepared-only ingestion needs no original floating-point observations.
+incoming = fvs.SimilarityIndex(new_rows, "spearman_rho")
+another_generation = scoring.with_appended_index(incoming)
+```
+
+Appending assigns IDs starting at the previous `len()`. Replacements preserve
+length and every row ID; incoming rows correspond to `row_ids` in their supplied
+order, and duplicate replacement IDs are rejected. Removals preserve length
+and store undefined row slots instead of compacting the corpus. Those rows
+are excluded from rankings and yield undefined scores both as candidates and
+as prepared queries, across every measure. Replacing a removed slot revives
+its original ID. Duplicate removal IDs are harmless. The existing saved-index
+format preserves these states without a format change.
+
+Existing generations and their owned pairwise iterators remain usable during
+concurrent updates. Empty edits share the original storage after validation.
+Nonempty edits copy retained storage into a new generation, so peak memory
+includes both generations and incoming rows; these are not in-place updates.
+Append requires new `CandidateSelection` objects for the enlarged corpus.
+Selections remain valid after replacement or removal because IDs and length
+stay fixed. Seeded scores continue to use those original IDs, including for
+sampled distance correlation and shuffled JSD scoring.
+
+Python copies raw input while holding the GIL and releases it for preparation
+and editing. Bad dimensions, metrics, IDs, counts, or duplicate replacement IDs
+raise `ValueError`, including on empty operations. Unsupported prepared-index
+objects raise `TypeError`; checked allocation failures raise `MemoryError`.
+Rust exposes the same five methods on both index types and returns
+`Result<Self, IndexEditError>`; prepared arguments borrow `&SimilarityIndex`
+(use `CosineIndex::as_ref()` for the cosine convenience wrapper).
+
 ### Searching with prepared query indexes
 
 `scores_index` and `top_k_index` use the rows of one prepared index as queries

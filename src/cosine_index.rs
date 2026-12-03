@@ -1,7 +1,7 @@
 //! Cosine-specific convenience API backed by the shared prepared search engine.
 
 use crate::search::{SearchError, SearchOptions};
-use crate::{SimilarityIndex, SimilarityMatch, SimilarityMeasure};
+use crate::{IndexEditError, SimilarityIndex, SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -54,6 +54,38 @@ impl CosineIndex {
         Self {
             inner: SimilarityIndex::new(candidates, SimilarityMeasure::CosineSimilarity),
         }
+    }
+
+    /// Append raw rows into a new immutable generation. Existing prepared
+    /// coordinates and row IDs are preserved; only incoming rows are prepared.
+    pub fn with_appended(&self, candidates: Array2<f64>) -> Result<Self, IndexEditError> {
+        self.inner.with_appended(candidates).map(|inner| Self { inner })
+    }
+
+    /// Append a prepared cosine corpus without normalizing its rows again.
+    /// Borrow another CosineIndex through as_ref(). Schemas must match even
+    /// for an empty append; an empty edit shares the original corpus.
+    pub fn with_appended_index(&self, candidates: &SimilarityIndex) -> Result<Self, IndexEditError> {
+        self.inner.with_appended_index(candidates).map(|inner| Self { inner })
+    }
+
+    /// Replace distinct original IDs in the supplied order, preserving corpus
+    /// length and every other row. Only incoming raw rows are normalized.
+    pub fn with_replaced(&self, row_ids: &[usize], candidates: Array2<f64>) -> Result<Self, IndexEditError> {
+        self.inner.with_replaced(row_ids, candidates).map(|inner| Self { inner })
+    }
+
+    /// Replace original IDs from a prepared cosine corpus, copying exact
+    /// coordinate and norm bits without repeating normalization.
+    pub fn with_replaced_index(&self, row_ids: &[usize], candidates: &SimilarityIndex) -> Result<Self, IndexEditError> {
+        self.inner.with_replaced_index(row_ids, candidates).map(|inner| Self { inner })
+    }
+
+    /// Remove rows without compacting IDs. Removed rows are undefined both as
+    /// candidates and as prepared queries, and can be revived by replacement.
+    /// Repeated IDs are accepted; old generations and iterators remain valid.
+    pub fn without_rows(&self, row_ids: &[usize]) -> Result<Self, IndexEditError> {
+        self.inner.without_rows(row_ids).map(|inner| Self { inner })
     }
 
     /// Write the shared prepared-index format without normalizing again.

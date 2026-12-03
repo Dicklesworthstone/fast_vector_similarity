@@ -1,7 +1,7 @@
 //! Native Python access to reusable corpora and exact filtered search.
 
 use crate::{
-    CandidateSelection, CosineIndex, SearchOptions, SimilarityIndex, SimilarityMatch,
+    CandidateSelection, CosineIndex, IndexEditError, SearchOptions, SimilarityIndex, SimilarityMatch,
     SimilarityMeasure,
 };
 use crate::python_pairwise::{self, ChunkSize, PyPairwiseChunks};
@@ -12,6 +12,13 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyComplex, PyFloat, PyLong};
 use std::io;
 use std::path::PathBuf;
+
+fn edit_error(error: IndexEditError) -> PyErr {
+    match error {
+        IndexEditError::Capacity => pyo3::exceptions::PyMemoryError::new_err(error.to_string()),
+        _ => PyValueError::new_err(error.to_string()),
+    }
+}
 
 pub(crate) fn snapshot_error(error: io::Error) -> PyErr {
     match error.kind() {
@@ -542,6 +549,50 @@ impl PyCosineIndex {
         }))
     }
 
+    /// Append raw rows to a new immutable generation. Only incoming rows are
+    /// prepared; existing coordinates and cached norms retain their exact bits.
+    /// Old row IDs stay fixed, and new IDs start at the previous len().
+    fn with_appended(&self, py: Python<'_>, candidates: &PyAny) -> PyResult<Self> {
+        let rows = matrix(py, candidates, "candidates", Some(self.inner.dimensions()))?;
+        py.allow_threads(|| self.inner.with_appended(rows))
+            .map(|inner| Self { inner }).map_err(edit_error)
+    }
+
+    /// Append a prepared cosine index without repeating normalization.
+    /// The original generation and its readers remain usable.
+    fn with_appended_index(&self, py: Python<'_>, index: &PyAny) -> PyResult<Self> {
+        let rows = prepared_index(index)?;
+        py.allow_threads(|| self.inner.with_appended_index(rows))
+            .map(|inner| Self { inner }).map_err(edit_error)
+    }
+
+    /// Replace distinct original row IDs in the supplied order. The number of
+    /// replacement rows must match the IDs. Length and other row IDs stay fixed.
+    fn with_replaced(&self, py: Python<'_>, row_ids: &PyAny, candidates: &PyAny) -> PyResult<Self> {
+        let ids = row_indices(row_ids, "row_ids")?;
+        let rows = matrix(py, candidates, "candidates", Some(self.inner.dimensions()))?;
+        py.allow_threads(|| self.inner.with_replaced(&ids, rows))
+            .map(|inner| Self { inner }).map_err(edit_error)
+    }
+
+    /// Replace row slots from another prepared cosine index, preserving its
+    /// stored coordinates and norms exactly. Duplicate replacement IDs fail.
+    fn with_replaced_index(&self, py: Python<'_>, row_ids: &PyAny, index: &PyAny) -> PyResult<Self> {
+        let ids = row_indices(row_ids, "row_ids")?;
+        let rows = prepared_index(index)?;
+        py.allow_threads(|| self.inner.with_replaced_index(&ids, rows))
+            .map(|inner| Self { inner }).map_err(edit_error)
+    }
+
+    /// Deactivate row IDs without compacting the corpus. Removed rows have
+    /// undefined scores as candidates and queries; replacement can revive them.
+    /// Duplicate IDs are accepted. This returns a separate immutable generation.
+    fn without_rows(&self, py: Python<'_>, row_ids: &PyAny) -> PyResult<Self> {
+        let ids = row_indices(row_ids, "row_ids")?;
+        py.allow_threads(|| self.inner.without_rows(&ids))
+            .map(|inner| Self { inner }).map_err(edit_error)
+    }
+
     /// Atomically save a prepared snapshot to a string, bytes or path-like path.
     fn save(&self, py: Python<'_>, path: &PyAny) -> PyResult<()> {
         let path = snapshot_path(py, path)?;
@@ -846,6 +897,53 @@ impl PySimilarityIndex {
         Ok(Self {
             inner: py.allow_threads(|| SimilarityIndex::new(candidates, measure)),
         })
+    }
+
+    /// Append raw rows to a new immutable generation with the same measure.
+    /// Only incoming rows are prepared. Existing rows retain their cached
+    /// coordinates, ranks, or histograms, and their original IDs and score bits.
+    fn with_appended(&self, py: Python<'_>, candidates: &PyAny) -> PyResult<Self> {
+        let rows = matrix(py, candidates, "candidates", Some(self.inner.dimensions()))?;
+        py.allow_threads(|| self.inner.with_appended(rows))
+            .map(|inner| Self { inner }).map_err(edit_error)
+    }
+
+    /// Append prepared rows with the same metric and dimension. No original
+    /// raw vectors or repeated normalization, ranking, or binning are needed.
+    fn with_appended_index(&self, py: Python<'_>, index: &PyAny) -> PyResult<Self> {
+        let rows = prepared_index(index)?;
+        py.allow_threads(|| self.inner.with_appended_index(rows))
+            .map(|inner| Self { inner }).map_err(edit_error)
+    }
+
+    /// Replace distinct original row IDs in order, preparing only incoming
+    /// raw rows. The old generation and owned iterators remain unchanged.
+    /// Length, other row IDs, and the metric's original-ID seed streams persist.
+    fn with_replaced(&self, py: Python<'_>, row_ids: &PyAny, candidates: &PyAny) -> PyResult<Self> {
+        let ids = row_indices(row_ids, "row_ids")?;
+        let rows = matrix(py, candidates, "candidates", Some(self.inner.dimensions()))?;
+        py.allow_threads(|| self.inner.with_replaced(&ids, rows))
+            .map(|inner| Self { inner }).map_err(edit_error)
+    }
+
+    /// Replace row slots with already prepared rows of the same metric.
+    /// Stored values are copied exactly. Counts, IDs, metric, and dimension
+    /// are validated even for an empty edit.
+    fn with_replaced_index(&self, py: Python<'_>, row_ids: &PyAny, index: &PyAny) -> PyResult<Self> {
+        let ids = row_indices(row_ids, "row_ids")?;
+        let rows = prepared_index(index)?;
+        py.allow_threads(|| self.inner.with_replaced_index(&ids, rows))
+            .map(|inner| Self { inner }).map_err(edit_error)
+    }
+
+    /// Deactivate original row IDs without changing corpus length. Removed
+    /// rows score NaN and are excluded from rankings, including when used as
+    /// prepared queries. Duplicate removals are harmless; replacement revives
+    /// a slot. Tombstones persist in the existing saved-index format.
+    fn without_rows(&self, py: Python<'_>, row_ids: &PyAny) -> PyResult<Self> {
+        let ids = row_indices(row_ids, "row_ids")?;
+        py.allow_threads(|| self.inner.without_rows(&ids))
+            .map(|inner| Self { inner }).map_err(edit_error)
     }
 
     /// Atomically save the exact prepared corpus to a path-like destination.
