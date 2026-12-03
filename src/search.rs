@@ -406,6 +406,14 @@ impl<'a> QueryScorer<'a> {
             QueryPreparation::DistanceCorrelation(query) if !query.is_constant())
     }
 
+    /// Reuse cosine query preparation when probing successive angular shards.
+    pub(crate) fn cosine_coordinates(&self) -> Option<ArrayView1<'_, f64>> {
+        match &self.preparation {
+            QueryPreparation::Cosine(query) => Some(query.coordinates()),
+            _ => None,
+        }
+    }
+
     /// Score saved marginal ranks without ranking either operand again.
     pub(crate) fn score_hoeffding(&self, ranks: ArrayView1<'_, f64>, valid: bool) -> f64 {
         match &self.preparation {

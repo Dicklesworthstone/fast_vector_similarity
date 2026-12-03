@@ -150,6 +150,11 @@ impl<'a> PreparedCosine<'a> {
         }
     }
 
+    /// Borrow the exact prepared coordinates for angular bucket probing.
+    pub(crate) fn coordinates(&self) -> ArrayView1<'_, f64> {
+        ArrayView1::from(self.coordinates.as_ref())
+    }
+
     pub(crate) fn score_centered(&self, values: ArrayView1<'_, f64>) -> f64 {
         let Some(centering) = Centering::new(values) else {
             return f64::NAN;

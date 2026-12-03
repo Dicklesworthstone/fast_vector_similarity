@@ -7,6 +7,28 @@ use ndarray::{Array2, ArrayView1, Axis};
 use rayon::prelude::*;
 
 impl CosineLshIndex {
+    // Streaming callers validate schemas, probes, filters, and exclusions
+    // before ranking. Reuse the stream's owned query preparation directly;
+    // cosine scores do not depend on local versus global candidate row IDs.
+    pub(crate) fn top_k_cosine_scorer(
+        &self,
+        scorer: &QueryScorer<'_>,
+        k: usize,
+        probes: usize,
+        options: SearchOptions<'_>,
+        query_exclusion: Option<usize>,
+        parallel: bool,
+    ) -> Vec<SimilarityMatch> {
+        if k == 0 || options.candidate_count(self.len()) == 0
+            || self.tables[0].postings.is_empty()
+        {
+            return Vec::new();
+        }
+        let Some(scaled) = scorer.cosine_coordinates() else { return Vec::new(); };
+        self.rank_angular_candidates(scaled, k, probes, options, query_exclusion, parallel,
+            |candidate| self.index.score(scorer, candidate))
+    }
+
     /// Rank each logical query row within its own angular shortlist.
     ///
     /// Results preserve query order and exactly match separate [`Self::top_k`]

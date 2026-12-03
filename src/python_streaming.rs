@@ -1,8 +1,9 @@
-//! Native Python access to exact top-k accumulation over successive blocks.
+//! Native Python top-k accumulation over exact blocks or approximate LSH shards.
 
 use crate::{
-    python_index, python_stats, SearchOptions, SimilarityMeasure, StreamingTopK, StreamingTopKMany,
+    python_index, python_stats, CosineLshIndex, SearchOptions, SimilarityMeasure, StreamingTopK, StreamingTopKMany,
 };
+use crate::python_cosine_lsh::PyCosineLshIndex;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use crate::index::persistence::SnapshotReader;
@@ -28,6 +29,17 @@ fn snapshot_chunk_rows(value: Option<&PyAny>) -> PyResult<usize> {
     Ok(rows)
 }
 
+fn lsh_probes(value: Option<&PyAny>) -> PyResult<usize> {
+    value.filter(|value| !value.is_none())
+        .map(|value| python_index::nonnegative_size(value, "probes_per_table"))
+        .transpose().map(|value| value.unwrap_or(1))
+}
+
+fn lsh_index(value: &PyAny) -> PyResult<PyRef<'_, PyCosineLshIndex>> {
+    value.extract::<PyRef<'_, PyCosineLshIndex>>()
+        .map_err(|_| PyValueError::new_err("index must be a CosineLshIndex"))
+}
+
 /// Keep the best k original row IDs while scanning a corpus in successive blocks.
 ///
 /// The query and each supplied block are copied from finite real-number
@@ -37,6 +49,10 @@ fn snapshot_chunk_rows(value: Option<&PyAny>) -> PyResult<usize> {
 /// without copying or preparing its corpus again. Numerical work releases the
 /// GIL; serialize append calls to one instance. Independent instances can
 /// execute concurrently.
+/// Cosine streams also accept add_lsh_index/add_lsh_file for approximate shard
+/// retrieval. Exact block methods keep exhaustive coverage; LSH methods merge
+/// exact scores only for retrieved candidates. Each saved LSH shard is loaded
+/// in full for one call and released afterward.
 #[pyclass(name = "StreamingTopK", module = "fast_vector_similarity")]
 pub(crate) struct PyStreamingTopK {
     inner: StreamingTopK,
@@ -149,6 +165,69 @@ impl PyStreamingTopK {
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
+    /// Search an independent CosineLshIndex as the next approximate shard.
+    ///
+    /// This stream must use cosine and matching dimensions. probes_per_table
+    /// defaults to 1 and is validated against this shard. Independent seeds,
+    /// planes, and table configurations are allowed. Shard-local filters apply
+    /// before exact cosine ranking of retrieved candidates. All shard rows
+    /// advance global IDs, including undefined or deleted rows. The index is
+    /// borrowed only for this call; no full shortlist is retained. Probing all
+    /// buckets of every shard recovers exhaustive eligible cosine results.
+    #[pyo3(signature = (index, *, probes_per_table=None, candidate_indices=None, exclude_index=None, min_score=None))]
+    fn add_lsh_index(
+        &mut self,
+        py: Python<'_>,
+        index: &PyAny,
+        probes_per_table: Option<&PyAny>,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        min_score: Option<&PyAny>,
+    ) -> PyResult<()> {
+        let index_ref = lsh_index(index)?;
+        let index = &index_ref.inner;
+        let probes = lsh_probes(probes_per_table)?;
+        let selection = python_index::candidate_filter(candidate_indices, index.len())?;
+        let options = SearchOptions {
+            selection: selection.as_ref().map(python_index::CandidateFilter::selection),
+            exclude_index: python_index::optional_index(exclude_index, "exclude_index")?,
+            min_score: python_index::minimum_score(min_score)?,
+        };
+        py.allow_threads(|| self.inner.add_lsh_index_filtered(index, probes, options))
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    /// Load, search, and release one complete saved cosine LSH shard.
+    ///
+    /// The active shard must fit in memory; earlier shards are not retained.
+    /// Actual saved planes and postings are fully validated before mutation,
+    /// including checksum and EOF even for k=0 or an undefined query. Corrupt
+    /// files and invalid probes, dimensions, or shard-local filters leave both
+    /// matches and rows_seen unchanged. I/O and scoring release the GIL.
+    #[pyo3(signature = (path, *, probes_per_table=None, candidate_indices=None, exclude_index=None, min_score=None))]
+    fn add_lsh_file(
+        &mut self,
+        py: Python<'_>,
+        path: &PyAny,
+        probes_per_table: Option<&PyAny>,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        min_score: Option<&PyAny>,
+    ) -> PyResult<()> {
+        let probes = lsh_probes(probes_per_table)?;
+        let path = python_index::snapshot_path(py, path)?;
+        let index = py.allow_threads(|| CosineLshIndex::load(path))
+            .map_err(python_index::snapshot_error)?;
+        let selection = python_index::candidate_filter(candidate_indices, index.len())?;
+        let options = SearchOptions {
+            selection: selection.as_ref().map(python_index::CandidateFilter::selection),
+            exclude_index: python_index::optional_index(exclude_index, "exclude_index")?,
+            min_score: python_index::minimum_score(min_score)?,
+        };
+        py.allow_threads(|| self.inner.add_lsh_index_filtered(&index, probes, options))
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
 
     /// Search a saved prepared index with bounded resident candidate storage.
     ///
@@ -227,6 +306,10 @@ impl PyStreamingTopK {
 /// Prepared indexes can be shared directly through add_index without another
 /// corpus copy. Serialize append calls to an instance. Independent instances
 /// may run concurrently.
+/// Cosine streams may interleave exact blocks with approximate LSH shards via
+/// add_lsh_index/add_lsh_file. They rank retrieved candidates with exact cosine
+/// scores; exhaustive coverage requires probing every bucket. A saved LSH
+/// shard is loaded in full for one append and is not retained.
 #[pyclass(name = "StreamingTopKMany", module = "fast_vector_similarity")]
 pub(crate) struct PyStreamingTopKMany {
     inner: StreamingTopKMany,
@@ -353,6 +436,75 @@ impl PyStreamingTopKMany {
                     self.inner.add_index_filtered(index, options, excluded),
                 python_index::BatchOptions::PerQuery(options) =>
                     self.inner.add_index_with_options(index, options, excluded),
+            },
+        )?.map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    /// Search an independent LSH shard for every owned cosine query.
+    ///
+    /// probes_per_table defaults to 1; shard planes/configurations may differ.
+    /// candidate_indices, candidate_indices_by_query, and exclude_index use
+    /// shard-local IDs. exclude_indices has one global stream ID or None per
+    /// query, including future IDs. All filters combine before ranking and
+    /// affect only this append. Every shard row advances progress, including
+    /// undefined or deleted rows. Any validation failure preserves all state.
+    #[pyo3(signature = (index, *, probes_per_table=None, candidate_indices=None, exclude_index=None, exclude_indices=None, min_score=None, candidate_indices_by_query=None))]
+    fn add_lsh_index(
+        &mut self,
+        py: Python<'_>,
+        index: &PyAny,
+        probes_per_table: Option<&PyAny>,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        exclude_indices: Option<&PyAny>,
+        min_score: Option<&PyAny>,
+        candidate_indices_by_query: Option<&PyAny>,
+    ) -> PyResult<()> {
+        let index_ref = lsh_index(index)?;
+        let index = &index_ref.inner;
+        let probes = lsh_probes(probes_per_table)?;
+        python_index::with_batch_options(
+            py, index.len(), self.inner.len(), candidate_indices, candidate_indices_by_query,
+            exclude_index, exclude_indices, min_score, |filters, excluded| match filters {
+                python_index::BatchOptions::Shared(options) =>
+                    self.inner.add_lsh_index_filtered(index, probes, options, excluded),
+                python_index::BatchOptions::PerQuery(options) =>
+                    self.inner.add_lsh_index_with_options(index, probes, options, excluded),
+            },
+        )?.map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    /// Fully load and validate one saved LSH shard, then search every query.
+    ///
+    /// One whole shard is resident during the call and released afterward;
+    /// the combined corpus need not fit in memory. Filters address this shard,
+    /// except exclude_indices which retains global stream numbering. Saved
+    /// hyperplanes/postings are reused exactly. Every byte is validated even
+    /// with no queries or k=0. File or input errors leave all results and
+    /// progress unchanged. Loading and scoring release the GIL.
+    #[pyo3(signature = (path, *, probes_per_table=None, candidate_indices=None, exclude_index=None, exclude_indices=None, min_score=None, candidate_indices_by_query=None))]
+    fn add_lsh_file(
+        &mut self,
+        py: Python<'_>,
+        path: &PyAny,
+        probes_per_table: Option<&PyAny>,
+        candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>,
+        exclude_indices: Option<&PyAny>,
+        min_score: Option<&PyAny>,
+        candidate_indices_by_query: Option<&PyAny>,
+    ) -> PyResult<()> {
+        let probes = lsh_probes(probes_per_table)?;
+        let path = python_index::snapshot_path(py, path)?;
+        let index = py.allow_threads(|| CosineLshIndex::load(path))
+            .map_err(python_index::snapshot_error)?;
+        python_index::with_batch_options(
+            py, index.len(), self.inner.len(), candidate_indices, candidate_indices_by_query,
+            exclude_index, exclude_indices, min_score, |filters, excluded| match filters {
+                python_index::BatchOptions::Shared(options) =>
+                    self.inner.add_lsh_index_filtered(&index, probes, options, excluded),
+                python_index::BatchOptions::PerQuery(options) =>
+                    self.inner.add_lsh_index_with_options(&index, probes, options, excluded),
             },
         )?.map_err(|error| PyValueError::new_err(error.to_string()))
     }

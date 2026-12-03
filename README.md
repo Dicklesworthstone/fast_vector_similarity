@@ -1738,6 +1738,65 @@ Rust exposes `with_replaced(&[usize], Array2<f64>)`,
 `with_replaced_index(&[usize], &SimilarityIndex)`, and
 `without_rows(&[usize])`, all returning a new `CosineLshIndex`.
 
+#### Approximate retrieval across independent saved shards
+
+Cosine `StreamingTopK` and `StreamingTopKMany` accumulators accept
+`add_lsh_index` and `add_lsh_file` to combine approximate retrieval from
+independent LSH shards. Prepare the queries once, load and search one shard
+at a time, and retain only the global best matches:
+
+```python
+search = fvs.StreamingTopKMany(queries, 20)
+for path in lsh_shard_paths:
+    search.add_lsh_file(path, probes_per_table=16, min_score=0.6)
+neighbors = search.matches()
+total_row_slots = search.rows_seen
+
+# Search an already loaded shard without loading or preparing it again.
+single = fvs.StreamingTopK(query, 20)
+single.add_lsh_index(lookup, probes_per_table=16)
+```
+
+The combined corpus need not fit in memory. Each `add_lsh_file` loads and
+fully validates one complete `.fvslsh` snapshot, searches it for every owned
+query, and releases it. That individual shard must fit in memory. Already
+loaded indexes are borrowed by `add_lsh_index` without being retained or
+copied. Query coordinates and norms are reused, and ranking streams bucket
+postings without materializing their complete candidate union. Persistent
+accumulator storage follows the prepared queries and their retained `k`
+matches; active work additionally needs the current shard and worker-local
+probe/ranking storage.
+
+Every accepted shard continues the same global row numbering as exact
+`add_block`, `add_index`, and `add_file` calls. These methods may be interleaved
+in one cosine stream. Undefined, filtered, and removed row slots still advance
+`rows_seen`. A match's ID is its shard-local ID plus the number of preceding
+row slots. Scores use the exact cached cosine arithmetic, and ties favor the
+lower global ID.
+
+`candidate_indices`, `candidate_indices_by_query`, and `exclude_index` address
+the current shard's local IDs. The many-query `exclude_indices` argument uses
+global stream IDs, including IDs in future shards; an exclusion affects the
+shard containing that ID. Common and per-query exclusions both apply before
+ranking. `min_score` is inclusive and applies to the current append, as with
+the exact streaming methods. Invalid dimensions, measures, probe budgets,
+filters, row-count overflow, or corrupt files leave all previous matches and
+progress unchanged. File validation also runs for `k=0` and empty query batches.
+
+Shards may have different seeds, actual planes, table counts, and signature
+widths. `probes_per_table` is validated against each shard. Results rank the
+union of candidates retrieved from these independent shards; changing the
+sharding can change approximate recall. Probing every bucket in every shard
+(possible with at most 16 bits per table) recovers exhaustive cosine results
+over the same eligible rows. For saved shards, loading still validates every
+posting against its stored embedding and planes, so batch queries together
+to share that load/validation cost or reuse a loaded index.
+
+Rust provides `add_lsh_index`/`add_lsh_file` and their `_filtered` variants on
+both accumulators. `StreamingTopKMany` also provides
+`add_lsh_index_with_options` and `add_lsh_file_with_options` for per-query
+`SearchOptions`, with global optional self IDs in `exclude_indices`.
+
 ### Reusable indexes for every similarity measure
 
 Build a `SimilarityIndex` once when a corpus will serve multiple queries. It owns

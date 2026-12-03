@@ -1,4 +1,7 @@
-//! Exact top-k retrieval over successive raw or prepared candidate blocks.
+//! Top-k retrieval over successive exact blocks or approximate cosine LSH shards.
+
+#[path = "streaming_lsh.rs"]
+mod lsh;
 
 use crate::index::persistence::SnapshotReader;
 use crate::search::{
@@ -22,6 +25,7 @@ pub enum StreamingSearchError {
         actual: SimilarityMeasure,
     },
     RowCountOverflow { rows_seen: usize, block_rows: usize },
+    InvalidLshProbeCount { probes: usize, maximum: usize },
     InvalidFilter(SearchError),
 }
 
@@ -44,6 +48,10 @@ impl fmt::Display for StreamingSearchError {
                 "adding {block_rows} candidate rows to {rows_seen} rows exceeds the supported row count"
             ),
             Self::InvalidFilter(error) => write!(formatter, "invalid candidate block filter: {error}"),
+            Self::InvalidLshProbeCount { probes, maximum } => write!(
+                formatter,
+                "probes_per_table must be in 1..={maximum} for this LSH shard; got {probes}"
+            ),
         }
     }
 }
@@ -124,7 +132,7 @@ impl CandidateBlock<'_> {
     }
 }
 
-/// Incremental exact top-k search without retaining the candidate corpus.
+/// Incremental top-k search without retaining the candidate corpus.
 ///
 /// Each added block continues the same logical corpus. Row IDs are zero-based
 /// positions in the concatenation of all accepted blocks, including rows whose
@@ -133,7 +141,8 @@ impl CandidateBlock<'_> {
 /// Raw blocks or prepared indexes are borrowed only for the duration of each
 /// [`Self::add_block`] or [`Self::add_index`] call.
 ///
-/// With deterministic measures or an explicit seed, results equal searching the
+/// For exact raw/prepared appends, deterministic measures or an explicit seed
+/// give results equal to searching the
 /// concatenated corpus in one call, independent of block boundaries and Rayon
 /// worker count. Seeded random streams use global row IDs. Unseeded randomized
 /// measures retain their usual nondeterminism. Each measure retains its own
@@ -145,6 +154,13 @@ impl CandidateBlock<'_> {
 /// block uses bounded O(workers * min(k, block rows)) selection storage plus
 /// metric working storage. No corpus or full score vector is retained. Merging
 /// block results takes O(k) time and O(k) additional storage.
+///
+/// Cosine streams can also accept approximate candidate coverage through
+/// [`Self::add_lsh_index`] and [`Self::add_lsh_file`]. Exact block methods retain
+/// the guarantees above; LSH methods rank only retrieved shard candidates and
+/// merge their exact cosine scores into the same global result. Shards may use
+/// independent hyperplanes and configurations. Loading a saved LSH shard holds
+/// that complete shard in memory for the call, then releases it.
 pub struct StreamingTopK {
     scorer: QueryScorer<'static>,
     dimensions: usize,
@@ -412,7 +428,7 @@ impl StreamingTopK {
     }
 }
 
-/// Exact top-k retrieval for many queries in one pass over candidate blocks.
+/// Top-k retrieval for many queries in one pass over candidate blocks.
 ///
 /// Queries are owned and prepared once. Each accepted block is shared by every
 /// query, so a disk-backed or generated corpus need only be read once. For
@@ -428,7 +444,8 @@ impl StreamingTopK {
 /// [`Self::add_index`] retain their saved representations. A single query uses the same borrowed-block scoring as
 /// [`StreamingTopK`].
 ///
-/// Results are in query order. For deterministic metrics or an explicit seed,
+/// Results are in query order. For exact raw/prepared appends with deterministic
+/// metrics or an explicit seed,
 /// each result exactly matches a separate [`StreamingTopK`] over the same
 /// corpus, independently of block boundaries, query order, or worker count.
 /// The seed is reused independently for each query; randomized candidate
@@ -446,6 +463,12 @@ impl StreamingTopK {
 /// `rayon::current_num_threads()`, giving O(workers * k) selection and merge
 /// storage, plus metric working storage. All block storage is released before
 /// [`Self::add_block`] returns.
+///
+/// Cosine streams can interleave exact blocks with [`Self::add_lsh_index`] or
+/// [`Self::add_lsh_file`] for approximate retrieval over independent ANN shards.
+/// These methods merge exact scores for each shard's retrieved candidates;
+/// they do not promise exhaustive coverage unless every bucket is probed.
+/// A saved LSH shard is loaded in full for one append and is not retained.
 pub struct StreamingTopKMany {
     scorers: Vec<QueryScorer<'static>>,
     dimensions: usize,
