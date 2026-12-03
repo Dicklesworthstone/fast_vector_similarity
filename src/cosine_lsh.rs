@@ -21,6 +21,10 @@ mod many;
 #[path = "cosine_lsh_io.rs"]
 mod persistence;
 
+#[path = "cosine_lsh_file.rs"]
+mod file;
+pub use file::CosineLshFileIndex;
+
 #[path = "cosine_lsh_prepared.rs"]
 mod prepared;
 

@@ -1,0 +1,130 @@
+//! Peak-allocation regression for disk-backed opening and duplicate-heavy ranking.
+use fast_vector_similarity::{CosineLshFileIndex, CosineLshIndex, SimilarityIndex, SimilarityMeasure};
+use ndarray::{array, Array2};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+struct TrackingAllocator;
+#[global_allocator]
+static ALLOCATOR: TrackingAllocator = TrackingAllocator;
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static EPOCH: AtomicUsize = AtomicUsize::new(0);
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+static LARGEST: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy)]
+struct Header { size: usize, epoch: usize }
+
+fn extended(layout: Layout) -> Option<(Layout, usize)> {
+    Layout::new::<Header>().extend(layout).ok().map(|(full, offset)| (full.pad_to_align(), offset))
+}
+
+fn allocated(size: usize) -> usize {
+    if !ENABLED.load(Ordering::SeqCst) { return 0; }
+    let epoch = EPOCH.load(Ordering::SeqCst);
+    let live = LIVE.fetch_add(size, Ordering::SeqCst) + size;
+    PEAK.fetch_max(live, Ordering::SeqCst);
+    LARGEST.fetch_max(size, Ordering::SeqCst);
+    epoch
+}
+
+fn released(header: Header) {
+    if header.epoch != 0 && header.epoch == EPOCH.load(Ordering::SeqCst) {
+        LIVE.fetch_sub(header.size, Ordering::SeqCst);
+    }
+}
+
+unsafe impl GlobalAlloc for TrackingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let Some((full, offset)) = extended(layout) else { return ptr::null_mut(); };
+        let base = unsafe { System.alloc(full) };
+        if base.is_null() { return base; }
+        unsafe { base.cast::<Header>().write(Header { size: layout.size(), epoch: allocated(layout.size()) }); }
+        unsafe { base.add(offset) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let Some((full, offset)) = extended(layout) else { return ptr::null_mut(); };
+        let base = unsafe { System.alloc_zeroed(full) };
+        if base.is_null() { return base; }
+        unsafe { base.cast::<Header>().write(Header { size: layout.size(), epoch: allocated(layout.size()) }); }
+        unsafe { base.add(offset) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        let (full, offset) = extended(layout).expect("deallocation uses an allocated layout");
+        let base = unsafe { pointer.sub(offset) };
+        let header = unsafe { base.cast::<Header>().read() };
+        released(header);
+        unsafe { System.dealloc(base, full); }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, old: Layout, size: usize) -> *mut u8 {
+        let Some((old_full, offset)) = extended(old) else { return ptr::null_mut(); };
+        let Ok(next) = Layout::from_size_align(size, old.align()) else { return ptr::null_mut(); };
+        let Some((next_full, next_offset)) = extended(next) else { return ptr::null_mut(); };
+        let base = unsafe { pointer.sub(offset) };
+        let header = unsafe { base.cast::<Header>().read() };
+        let next_base = unsafe { System.realloc(base, old_full, next_full.size()) };
+        if next_base.is_null() { return next_base; }
+        released(header);
+        unsafe { next_base.cast::<Header>().write(Header { size, epoch: allocated(size) }); }
+        debug_assert_eq!(offset, next_offset);
+        unsafe { next_base.add(next_offset) }
+    }
+}
+
+fn measure<T>(action: impl FnOnce() -> T) -> (T, usize, usize) {
+    struct Stop;
+    impl Drop for Stop { fn drop(&mut self) { ENABLED.store(false, Ordering::SeqCst); } }
+    EPOCH.fetch_add(1, Ordering::SeqCst);
+    LIVE.store(0, Ordering::SeqCst);
+    PEAK.store(0, Ordering::SeqCst);
+    LARGEST.store(0, Ordering::SeqCst);
+    ENABLED.store(true, Ordering::SeqCst);
+    let stop = Stop;
+    let result = action();
+    drop(stop);
+    (result, PEAK.load(Ordering::SeqCst), LARGEST.load(Ordering::SeqCst))
+}
+
+#[test]
+fn opening_and_ranking_large_saved_buckets_never_allocate_the_corpus_or_shortlist() {
+    const ROWS: usize = 100_003;
+    const BUDGET: usize = 512 * 1024;
+    let path = std::env::temp_dir().join(format!("fvs-disk-lsh-budget-{}.bin", std::process::id()));
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+    let _remove = Remove(path.clone());
+    let corpus = SimilarityIndex::new(Array2::ones((ROWS, 1)), SimilarityMeasure::CosineSimilarity);
+    let index = CosineLshIndex::from_index(&corpus, 8, 1, 77).unwrap();
+    index.save(&path).unwrap();
+    drop(index);
+    drop(corpus);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    pool.install(|| { rayon::join(|| 1, || 2); });
+    // Corpus construction, Rayon initialization and query inputs precede
+    // tracking. Allocation-generation tags exclude their later frees too.
+    let query = array![1.0];
+    let queries = array![[1.0], [-1.0], [0.0]];
+    let (disk, open_peak, open_largest) = pool.install(|| measure(|| CosineLshFileIndex::open(&path).unwrap()));
+    assert!(open_peak < BUDGET, "open retained {open_peak} bytes; budget {BUDGET}");
+    assert!(open_largest < BUDGET, "open requested {open_largest} bytes at once");
+    let (matches, query_peak, query_largest) = pool.install(|| measure(|| {
+        disk.top_k(&query, 11, 1, None, None).unwrap()
+    }));
+    assert!(query_peak < BUDGET, "query retained {query_peak} bytes; budget {BUDGET}");
+    assert!(query_largest < BUDGET, "query requested {query_largest} bytes at once");
+    assert_eq!(matches.iter().map(|hit| hit.index).collect::<Vec<_>>(), (0..11).collect::<Vec<_>>());
+    assert!(matches.iter().all(|hit| hit.score.to_bits() == 1.0f64.to_bits()));
+    let (batch, batch_peak, _) = pool.install(|| measure(|| {
+        disk.top_k_many(&queries, 11, 2, None, None).unwrap()
+    }));
+    assert!(batch_peak < BUDGET, "batch retained {batch_peak} bytes; budget {BUDGET}");
+    assert_eq!(batch[0], matches);
+    assert_eq!(batch[1].iter().map(|hit| hit.index).collect::<Vec<_>>(), (0..11).collect::<Vec<_>>());
+    assert!(batch[1].iter().all(|hit| hit.score.to_bits() == (-1.0f64).to_bits()));
+    assert!(batch[2].is_empty());
+}

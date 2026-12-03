@@ -14,10 +14,10 @@ use std::path::Path;
 // all-undefined corpora can retain planes from an earlier generation. Writers
 // continue emitting version 1 unless that extra state is needed. The embedded
 // corpus determines posting counts; header counts never preallocate bodies.
-const MAGIC: &[u8; 8] = b"FVSLSH\0\0";
-const VERSION: u32 = 1;
-const VERSION_WITH_PLANE_FLAGS: u32 = 2;
-const HAS_PLANES: u32 = 1;
+pub(super) const MAGIC: &[u8; 8] = b"FVSLSH\0\0";
+pub(super) const VERSION: u32 = 1;
+pub(super) const VERSION_WITH_PLANE_FLAGS: u32 = 2;
+pub(super) const HAS_PLANES: u32 = 1;
 const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -50,7 +50,7 @@ impl<W: Write> Write for Encoder<W> {
     fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
 }
 
-struct Decoder<R: Read> {
+pub(super) struct Decoder<R: Read> {
     inner: BufReader<R>,
     hash: u64,
 }
@@ -64,17 +64,21 @@ impl<R: Read> Read for Decoder<R> {
 }
 
 impl<R: Read> Decoder<R> {
-    fn read_array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+    pub(super) fn new(reader: R) -> Self {
+        Self { inner: BufReader::new(reader), hash: HASH_OFFSET }
+    }
+
+    pub(super) fn read_array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
         let mut bytes = [0; N];
         self.read_exact(&mut bytes)?;
         Ok(bytes)
     }
 
-    fn number(&mut self) -> io::Result<u64> {
+    pub(super) fn number(&mut self) -> io::Result<u64> {
         Ok(u64::from_le_bytes(self.read_array()?))
     }
 
-    fn planes(&mut self, mut count: usize) -> io::Result<Vec<f64>> {
+    pub(super) fn planes(&mut self, mut count: usize) -> io::Result<Vec<f64>> {
         let mut planes = Vec::new();
         let mut buffer = [0u8; 8192];
         while count != 0 {
@@ -91,6 +95,19 @@ impl<R: Read> Decoder<R> {
             count -= chunk;
         }
         Ok(planes)
+    }
+
+    pub(super) fn finish(mut self) -> io::Result<()> {
+        let mut checksum = [0; 8];
+        self.inner.read_exact(&mut checksum)?;
+        if u64::from_le_bytes(checksum) != self.hash {
+            return Err(invalid("LSH index checksum mismatch"));
+        }
+        let mut trailing = [0];
+        if self.inner.read(&mut trailing)? != 0 {
+            return Err(invalid("trailing bytes after LSH index snapshot"));
+        }
+        Ok(())
     }
 }
 
@@ -148,7 +165,7 @@ impl CosineLshIndex {
     /// the loaded index plus bounded I/O buffers without a second corpus copy.
     /// Signature validation costs O(tables * bits * dimensions * valid rows).
     pub fn read_from(reader: impl Read) -> io::Result<Self> {
-        let mut reader = Decoder { inner: BufReader::new(reader), hash: HASH_OFFSET };
+        let mut reader = Decoder::new(reader);
         if &reader.read_array::<8>()? != MAGIC { return Err(invalid("invalid LSH index magic")); }
         let version = u32::from_le_bytes(reader.read_array()?);
         if version != VERSION && version != VERSION_WITH_PLANE_FLAGS {
@@ -226,15 +243,7 @@ impl CosineLshIndex {
             restored.try_reserve(1).map_err(allocation)?;
             restored.push(table);
         }
-        let mut checksum = [0; 8];
-        reader.inner.read_exact(&mut checksum)?;
-        if u64::from_le_bytes(checksum) != reader.hash {
-            return Err(invalid("LSH index checksum mismatch"));
-        }
-        let mut trailing = [0];
-        if reader.inner.read(&mut trailing)? != 0 {
-            return Err(invalid("trailing bytes after LSH index snapshot"));
-        }
+        reader.finish()?;
         Ok(Self { index, tables: std::sync::Arc::new(restored), bits, seed })
     }
 

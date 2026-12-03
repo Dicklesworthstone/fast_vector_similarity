@@ -549,7 +549,7 @@ impl<R: Read> Decoder<R> {
     }
 }
 
-fn validate_prepared(measure: SimilarityMeasure, row: &[f64], norm: f64) -> io::Result<()> {
+pub(crate) fn validate_prepared(measure: SimilarityMeasure, row: &[f64], norm: f64) -> io::Result<()> {
     // Undefined Rust rows keep original coordinates and a NaN norm.
     if norm.is_nan() {
         let invalid_row = row.is_empty() || row.iter().any(|value| !value.is_finite())

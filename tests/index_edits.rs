@@ -187,10 +187,13 @@ fn exact_saved_row_records_and_strided_prepared_inputs_are_preserved() {
 #[test]
 fn seeded_appended_ids_and_replacements_match_rebuild_and_streaming_above_sample_cap() {
     const DIMENSIONS: usize = 1037;
-    let rows = Array2::from_shape_fn((6, DIMENSIONS), |(r, c)| {
+    let mut rows = Array2::from_shape_fn((6, DIMENSIONS), |(r, c)| {
         ((c * (r + 3) + c * c + r * 17) % 53) as f64 + (c as f64 * 0.013).sin()
     });
     let query = Array1::from_shape_fn(DIMENSIONS, |c| ((c * 17 + c / 13) % 47) as f64);
+    // A dependent marginal keeps JSD above its zero clamp, so distinct
+    // seeded shuffles exercise stored global row streams as intended.
+    rows.row_mut(0).assign(&query);
     for measure in [SimilarityMeasure::ApproximateDistanceCorrelation, SimilarityMeasure::JensenShannonDependencyMeasure] {
         let first = SimilarityIndex::new(rows.slice(s![..2, ..]).to_owned(), measure);
         let second = SimilarityIndex::new(rows.slice(s![2.., ..]).to_owned(), measure);

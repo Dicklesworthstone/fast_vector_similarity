@@ -1694,6 +1694,69 @@ and `os.PathLike` paths are accepted. LSH snapshots use a separate `FVSLSH`
 format: restore them with `CosineLshIndex`, while ordinary `.fvs` prepared-corpus
 snapshots continue to use `CosineIndex` or `SimilarityIndex`.
 
+#### Searching one saved ANN index larger than memory
+
+`CosineLshFileIndex` searches an existing `.fvslsh` snapshot while keeping its
+embedding corpus and bucket postings on disk. It opens the same version 1/2
+format written by `CosineLshIndex.save`; no conversion or rebuilt index is
+needed. Keep the object open to reuse validation and saved hyperplanes across
+many searches:
+
+```python
+with fvs.CosineLshFileIndex.open("embeddings.fvslsh") as disk:
+    neighbors = disk.top_k(query, 10, probes_per_table=16, min_score=0.6)
+    batch = disk.top_k_many(queries, 10, probes_per_table=16)
+    corpus_rows = len(disk)
+```
+
+Single and many-query results match loading the same file into a
+`CosineLshIndex`, including score bits, inclusive thresholds, ties favoring
+lower original IDs, undefined rows, and the actual saved planes. The
+`candidate_indices`, `candidate_indices_by_query`, `exclude_index`, and
+`exclude_indices` options have the same meanings as the in-memory query APIs.
+Each candidate ID in the retrieved bucket union is scored once. Sparse
+metadata filters search the smaller side of each bucket intersection.
+
+Resident index storage follows `tables * bits * dimensions` for the saved
+hyperplanes and a small table directory. Each active query adds a fixed-size
+posting-page cache, one decoded candidate row, a union cursor per nonempty
+probed bucket, the probe frontier, and its bounded top-k heap. It does not
+retain the complete corpus, postings, or candidate union. Returned batches
+still require up to `queries * k` matches; supplied query matrices and metadata
+selections are additional. Query work depends on retrieved candidates and
+disk access, so frequently queried small indexes may be faster in memory.
+
+Opening performs full validation before returning: the embedded prepared
+corpus, actual hyperplanes, every posting's signature and original row,
+both checksums, declared lengths, and exact EOF. This costs
+`O(tables * bits * dimensions * valid_rows)` computation and makes a positioned
+corpus-row read for each posting. Opening can therefore be expensive for a
+large index; reuse the handle or group queries into batches. The corpus scan
+uses bounded blocks, and posting validation needs no corpus-sized bitmap.
+
+Treat the opened file's contents as immutable. The handle pins the original
+file, so an atomic `save` replacement leaves existing readers on their original
+generation. Length, modification time, and saved header/checksum tokens are
+checked before and after query calls, including zero-work calls. These checks
+detect ordinary in-place changes and touched malformed records; they do not
+promise detection of deliberately concealed edits that preserve metadata and
+tokens. Queries do not recompute the complete file checksum. The implementation
+uses checked reads rather than unsafe memory mapping.
+
+Python accepts string, bytes, and path-like paths, and releases the GIL for
+opening and searches. The context manager or `close()` releases the file;
+`closed` reports its state. Header properties remain readable after closure,
+and further searches raise `ValueError`. Concurrent read-only queries may share
+an open object. Close it after outstanding queries complete. As with other
+ANN APIs, probing only some buckets can miss true neighbors; exhaustive
+coverage is possible with `2**bits` probes when `bits <= 16`.
+
+Rust exposes `CosineLshFileIndex::open`, `top_k`, `top_k_filtered`,
+`top_k_many`, `top_k_many_filtered`, and `top_k_many_with_options`, returning
+`io::Result`. Invalid query arguments use `InvalidInput`; malformed snapshots
+or detected changes use `InvalidData` or an I/O error. Dropping the object
+releases the pinned file.
+
 #### Adding embeddings without rehashing the existing corpus
 
 `with_appended` creates a new LSH index containing the old rows followed by new
