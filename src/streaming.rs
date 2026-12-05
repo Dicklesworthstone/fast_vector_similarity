@@ -159,8 +159,8 @@ impl CandidateBlock<'_> {
 /// [`Self::add_lsh_index`] and [`Self::add_lsh_file`]. Exact block methods retain
 /// the guarantees above; LSH methods rank only retrieved shard candidates and
 /// merge their exact cosine scores into the same global result. Shards may use
-/// independent hyperplanes and configurations. Loading a saved LSH shard holds
-/// that complete shard in memory for the call, then releases it.
+/// independent hyperplanes and configurations. Saved shards keep postings and
+/// embeddings on disk while searches use the saved planes and bounded buffers.
 pub struct StreamingTopK {
     scorer: QueryScorer<'static>,
     dimensions: usize,
@@ -468,7 +468,8 @@ impl StreamingTopK {
 /// [`Self::add_lsh_file`] for approximate retrieval over independent ANN shards.
 /// These methods merge exact scores for each shard's retrieved candidates;
 /// they do not promise exhaustive coverage unless every bucket is probed.
-/// A saved LSH shard is loaded in full for one append and is not retained.
+/// File-backed appends read postings and embeddings in bounded buffers and
+/// stage up to k matches per query before advancing the stream.
 pub struct StreamingTopKMany {
     scorers: Vec<QueryScorer<'static>>,
     dimensions: usize,

@@ -132,4 +132,20 @@ fn building_opening_and_ranking_stay_bounded_for_large_saved_buckets() {
     assert_eq!(batch[1].iter().map(|hit| hit.index).collect::<Vec<_>>(), (0..11).collect::<Vec<_>>());
     assert!(batch[1].iter().all(|hit| hit.score.to_bits() == (-1.0f64).to_bits()));
     assert!(batch[2].is_empty());
+
+    let mut stream = fast_vector_similarity::StreamingTopK::new(
+        query, 11, SimilarityMeasure::CosineSimilarity, None,
+    );
+    let ((), single_peak, _) = pool.install(|| measure(|| stream.add_lsh_file(&path, 1).unwrap()));
+    assert!(single_peak < BUDGET, "single shard append retained {single_peak} bytes");
+    assert_eq!(stream.matches(), matches);
+    assert_eq!(stream.rows_seen(), ROWS);
+
+    let mut streams = fast_vector_similarity::StreamingTopKMany::new(
+        queries, 11, SimilarityMeasure::CosineSimilarity, None,
+    );
+    let ((), many_peak, _) = pool.install(|| measure(|| streams.add_lsh_file(&path, 2).unwrap()));
+    assert!(many_peak < BUDGET, "batch shard append retained {many_peak} bytes");
+    assert_eq!(streams.matches(), batch);
+    assert_eq!(streams.rows_seen(), ROWS);
 }

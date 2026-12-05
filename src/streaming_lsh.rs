@@ -5,18 +5,21 @@ use crate::{
     CosineLshIndex, SearchError, SearchOptions, SimilarityMeasure, StreamingSearchError,
     StreamingTopK, StreamingTopKMany,
 };
+use crate::search::QueryScorer;
+use crate::{CosineLshFileIndex, SimilarityMatch};
 use rayon::prelude::*;
 use std::{io, path::Path};
 
 fn validate_shard(
-    index: &CosineLshIndex,
+    shard_dimensions: usize,
+    maximum: usize,
     dimensions: usize,
     measure: SimilarityMeasure,
     probes: usize,
 ) -> Result<(), StreamingSearchError> {
-    if index.dimensions() != dimensions {
+    if shard_dimensions != dimensions {
         return Err(StreamingSearchError::BlockDimensionMismatch {
-            expected: dimensions, actual: index.dimensions(),
+            expected: dimensions, actual: shard_dimensions,
         });
     }
     if measure != SimilarityMeasure::CosineSimilarity {
@@ -24,11 +27,17 @@ fn validate_shard(
             expected: measure, actual: SimilarityMeasure::CosineSimilarity,
         });
     }
-    let maximum = index.max_probes_per_table();
     if probes == 0 || probes > maximum {
         return Err(StreamingSearchError::InvalidLshProbeCount { probes, maximum });
     }
     Ok(())
+}
+
+fn merge_shard_matches(
+    previous: &[SimilarityMatch], mut incoming: Vec<SimilarityMatch>, offset: usize, k: usize,
+) -> Vec<SimilarityMatch> {
+    for entry in &mut incoming { entry.index += offset; }
+    merge_best(previous, &incoming, k)
 }
 
 impl StreamingTopK {
@@ -68,23 +77,22 @@ impl StreamingTopK {
         probes_per_table: usize,
         options: SearchOptions<'_>,
     ) -> Result<(), StreamingSearchError> {
-        validate_shard(index, self.dimensions, self.measure, probes_per_table)?;
+        validate_shard(index.dimensions(), index.max_probes_per_table(),
+            self.dimensions, self.measure, probes_per_table)?;
         options.validate(index.len()).map_err(StreamingSearchError::InvalidFilter)?;
         let next_rows = validate_row_count(index.len(), self.rows_seen)?;
-        let mut matches = index.top_k_cosine_scorer(
+        let matches = index.top_k_cosine_scorer(
             &self.scorer, self.k, probes_per_table, options, None, true,
         );
-        for entry in &mut matches { entry.index += self.rows_seen; }
-        let best = merge_best(&self.best, &matches, self.k);
-        self.best = best;
+        self.best = merge_shard_matches(&self.best, matches, self.rows_seen, self.k);
         self.rows_seen = next_rows;
         Ok(())
     }
 
-    /// Load, validate, search, and release one saved LSH shard.
+    /// Validate and search one saved LSH shard with bounded memory.
     ///
-    /// The complete shard is resident during this call; the combined corpus
-    /// need not fit in memory. Hyperplanes and postings are restored exactly.
+    /// The saved planes stay in memory while postings and corpus rows are read
+    /// from one pinned file. Even a single shard may exceed available RAM.
     /// Checksum, structure, and trailing EOF validation complete before any
     /// stream mutation, including for k = 0 or an undefined query. Invalid
     /// schema, filters, or probes report `io::ErrorKind::InvalidInput`; any
@@ -107,8 +115,21 @@ impl StreamingTopK {
         probes_per_table: usize,
         options: SearchOptions<'_>,
     ) -> io::Result<()> {
-        let index = CosineLshIndex::load(path)?;
-        self.add_lsh_index_filtered(&index, probes_per_table, options).map_err(snapshot_input)
+        let index = CosineLshFileIndex::open(path)?;
+        self.add_open_lsh_file_filtered(&index, probes_per_table, options)
+    }
+
+    /// Search an already validated, pinned LSH shard with shard-local filters.
+    pub fn add_open_lsh_file_filtered(
+        &mut self, index: &CosineLshFileIndex, probes_per_table: usize, options: SearchOptions<'_>,
+    ) -> io::Result<()> {
+        validate_shard(index.dimensions(), index.max_probes_per_table(),
+            self.dimensions, self.measure, probes_per_table).map_err(snapshot_input)?;
+        let next_rows = validate_row_count(index.len(), self.rows_seen).map_err(snapshot_input)?;
+        let matches = index.top_k_cosine_scorer(&self.scorer, self.k, probes_per_table, options, None)?;
+        self.best = merge_shard_matches(&self.best, matches, self.rows_seen, self.k);
+        self.rows_seen = next_rows;
+        Ok(())
     }
 }
 
@@ -187,10 +208,26 @@ impl StreamingTopKMany {
         options: ShardOptions<'_, '_>,
         exclude_indices: Option<&[Option<usize>]>,
     ) -> Result<(), StreamingSearchError> {
-        validate_shard(index, self.dimensions, self.measure, probes)?;
+        validate_shard(index.dimensions(), index.max_probes_per_table(),
+            self.dimensions, self.measure, probes)?;
+        let next_rows = self.validate_lsh_options(index.len(), options, exclude_indices)?;
+        let parallel_candidates = self.len() == 1;
+        let best = self.stage_lsh_matches(index.len(), exclude_indices, |query, scorer, excluded| {
+            Ok::<_, StreamingSearchError>(index.top_k_cosine_scorer(
+                scorer, self.k, probes, options.for_query(query), excluded, parallel_candidates,
+            ))
+        })?;
+        self.best = best;
+        self.rows_seen = next_rows;
+        Ok(())
+    }
+
+    fn validate_lsh_options(
+        &self, shard_rows: usize, options: ShardOptions<'_, '_>, exclude_indices: Option<&[Option<usize>]>,
+    ) -> Result<usize, StreamingSearchError> {
         match options {
             ShardOptions::Shared(option) => {
-                option.validate(index.len()).map_err(StreamingSearchError::InvalidFilter)?;
+                option.validate(shard_rows).map_err(StreamingSearchError::InvalidFilter)?;
                 if let Some(excluded) = exclude_indices {
                     if excluded.len() != self.len() {
                         return Err(StreamingSearchError::InvalidFilter(
@@ -202,30 +239,28 @@ impl StreamingTopKMany {
                 }
             }
             ShardOptions::PerQuery(options) =>
-                self.validate_query_options(index.len(), options, exclude_indices)?,
+                self.validate_query_options(shard_rows, options, exclude_indices)?,
         }
-        let next_rows = validate_row_count(index.len(), self.rows_seen)?;
-        let offset = self.rows_seen;
-        let parallel_candidates = self.len() == 1;
-        let best = self.scorers.par_iter().zip(&self.best).enumerate()
-            .map(|(query, (scorer, previous))| {
-                let excluded = exclude_indices.and_then(|ids| ids[query])
-                    .and_then(|global| global.checked_sub(offset))
-                    .filter(|&local| local < index.len());
-                let mut matches = index.top_k_cosine_scorer(
-                    scorer, self.k, probes, options.for_query(query), excluded, parallel_candidates,
-                );
-                for entry in &mut matches { entry.index += offset; }
-                merge_best(previous, &matches, self.k)
-            }).collect();
-        self.best = best;
-        self.rows_seen = next_rows;
-        Ok(())
+        validate_row_count(shard_rows, self.rows_seen)
     }
 
-    /// Load one complete saved LSH shard, search all queries, then release it.
+    fn stage_lsh_matches<E: Send>(
+        &self, shard_rows: usize, exclude_indices: Option<&[Option<usize>]>,
+        rank: impl Fn(usize, &QueryScorer<'_>, Option<usize>) -> Result<Vec<SimilarityMatch>, E> + Sync,
+    ) -> Result<Vec<Vec<SimilarityMatch>>, E> {
+        self.scorers.par_iter().zip(&self.best).enumerate()
+            .map(|(query, (scorer, previous))| {
+                let excluded = exclude_indices.and_then(|ids| ids[query])
+                    .and_then(|global| global.checked_sub(self.rows_seen))
+                    .filter(|&local| local < shard_rows);
+                let matches = rank(query, scorer, excluded)?;
+                Ok(merge_shard_matches(previous, matches, self.rows_seen, self.k))
+            }).collect()
+    }
+
+    /// Search every query against one pinned, disk-backed LSH shard.
     ///
-    /// The combined corpus may exceed memory, but this shard must fit. The
+    /// Postings and corpus rows stay on disk throughout the append. The
     /// snapshot's full format, checksum, and EOF are validated even with k = 0
     /// or no queries. Errors leave every query's matches and progress unchanged.
     pub fn add_lsh_file(
@@ -244,9 +279,8 @@ impl StreamingTopKMany {
         options: SearchOptions<'_>,
         exclude_indices: Option<&[Option<usize>]>,
     ) -> io::Result<()> {
-        let index = CosineLshIndex::load(path)?;
-        self.add_lsh_index_filtered(&index, probes_per_table, options, exclude_indices)
-            .map_err(snapshot_input)
+        let index = CosineLshFileIndex::open(path)?;
+        self.add_open_lsh_file_filtered(&index, probes_per_table, options, exclude_indices)
     }
 
     /// Load an LSH shard with distinct local filters and global exclusions.
@@ -257,9 +291,42 @@ impl StreamingTopKMany {
         options: &[SearchOptions<'_>],
         exclude_indices: Option<&[Option<usize>]>,
     ) -> io::Result<()> {
-        let index = CosineLshIndex::load(path)?;
-        self.add_lsh_index_with_options(&index, probes_per_table, options, exclude_indices)
-            .map_err(snapshot_input)
+        let index = CosineLshFileIndex::open(path)?;
+        self.add_open_lsh_file_with_options(&index, probes_per_table, options, exclude_indices)
+    }
+
+    /// Append an already validated disk-backed index using shared local filters.
+    pub fn add_open_lsh_file_filtered(
+        &mut self, index: &CosineLshFileIndex, probes: usize,
+        options: SearchOptions<'_>, exclude_indices: Option<&[Option<usize>]>,
+    ) -> io::Result<()> {
+        self.add_open_lsh_inner(index, probes, ShardOptions::Shared(options), exclude_indices)
+    }
+
+    /// Append an already validated disk-backed index with per-query local filters.
+    pub fn add_open_lsh_file_with_options(
+        &mut self, index: &CosineLshFileIndex, probes: usize,
+        options: &[SearchOptions<'_>], exclude_indices: Option<&[Option<usize>]>,
+    ) -> io::Result<()> {
+        self.add_open_lsh_inner(index, probes, ShardOptions::PerQuery(options), exclude_indices)
+    }
+
+    fn add_open_lsh_inner(
+        &mut self, index: &CosineLshFileIndex, probes: usize,
+        options: ShardOptions<'_, '_>, exclude_indices: Option<&[Option<usize>]>,
+    ) -> io::Result<()> {
+        validate_shard(index.dimensions(), index.max_probes_per_table(),
+            self.dimensions, self.measure, probes).map_err(snapshot_input)?;
+        let next_rows = self.validate_lsh_options(index.len(), options, exclude_indices)
+            .map_err(snapshot_input)?;
+        index.check_source()?;
+        let best = self.stage_lsh_matches(index.len(), exclude_indices, |query, scorer, excluded| {
+            index.rank_scorer(scorer, self.k, probes, options.for_query(query), excluded)
+        })?;
+        index.check_source()?;
+        self.best = best;
+        self.rows_seen = next_rows;
+        Ok(())
     }
 }
 

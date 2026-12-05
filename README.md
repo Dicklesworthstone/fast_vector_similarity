@@ -1896,15 +1896,14 @@ single = fvs.StreamingTopK(query, 20)
 single.add_lsh_index(lookup, probes_per_table=16)
 ```
 
-The combined corpus need not fit in memory. Each `add_lsh_file` loads and
-fully validates one complete `.fvslsh` snapshot, searches it for every owned
-query, and releases it. That individual shard must fit in memory. Already
-loaded indexes are borrowed by `add_lsh_index` without being retained or
-copied. Query coordinates and norms are reused, and ranking streams bucket
-postings without materializing their complete candidate union. Persistent
-accumulator storage follows the prepared queries and their retained `k`
-matches; active work additionally needs the current shard and worker-local
-probe/ranking storage.
+Each `add_lsh_file(path, ...)` opens and validates a shard, searches it
+for every query in the accumulator, and releases the file. The shard's
+embeddings and postings stay on disk. Pass an open `CosineLshFileIndex`
+to the same Python method to reuse validation across accumulators.
+`add_lsh_index` continues to accept in-memory indexes. Both paths reuse the
+queries' prepared coordinates and norms. File searches use bounded reads,
+worker-local probe and ranking buffers, and up to `k` staged matches per
+query. A shard's results are merged only after every query succeeds.
 
 Every accepted shard continues the same global row numbering as exact
 `add_block`, `add_index`, and `add_file` calls. These methods may be interleaved
@@ -1929,7 +1928,7 @@ sharding can change approximate recall. Probing every bucket in every shard
 (possible with at most 16 bits per table) recovers exhaustive cosine results
 over the same eligible rows. For saved shards, loading still validates every
 posting against its stored embedding and planes, so batch queries together
-to share that load/validation cost or reuse a loaded index.
+to share that validation cost or reuse an open file handle.
 
 Rust provides `add_lsh_index`/`add_lsh_file` and their `_filtered` variants on
 both accumulators. `StreamingTopKMany` also provides

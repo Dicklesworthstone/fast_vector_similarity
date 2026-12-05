@@ -186,6 +186,34 @@ class StreamingLshTests(unittest.TestCase):
                         self.assertEqual(stream.matches(), before)
                         self.assertEqual(stream.rows_seen, len(shard))
 
+    def test_open_handle_pins_generation_and_rejects_changed_or_closed_sources(self):
+        original = lookup([[1.0, 0.0]], dimensions=2, bits=1)
+        replacement = lookup([[-1.0, 0.0]], dimensions=2, bits=1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "shard.fvslsh"
+            original.save(path)
+            one = fvs.StreamingTopK([1.0, 0.0], 2)
+            many = fvs.StreamingTopKMany([[1.0, 0.0]], 2)
+            with fvs.CosineLshFileIndex.open(path) as disk:
+                replacement.save(path)
+                one.add_lsh_file(disk, probes_per_table=2)
+                many.add_lsh_file(disk, probes_per_table=2, candidate_indices_by_query=[[0]])
+            for stream in (one, many):
+                with self.assertRaises(ValueError):
+                    stream.add_lsh_file(disk)
+                self.assertEqual(stream.rows_seen, 1)
+            self.assertEqual(one.matches(), [(0, 1.0)])
+            self.assertEqual(many.matches(), [[(0, 1.0)]])
+            with fvs.CosineLshFileIndex.open(path) as changed:
+                with path.open("ab") as writer:
+                    writer.write(b"x")
+                empty = fvs.StreamingTopKMany([], 0, dimensions=2)
+                for stream in (one, many, empty):
+                    before = stream.matches(), stream.rows_seen
+                    with self.assertRaises(ValueError):
+                        stream.add_lsh_file(changed)
+                    self.assertEqual((stream.matches(), stream.rows_seen), before)
+
     def test_file_identity_is_pinned_before_python_filter_conversion(self):
         original = lookup([[1.0, 0.0]], dimensions=2, bits=1)
         replacement = lookup([[-1.0, 0.0]], dimensions=2, bits=1)

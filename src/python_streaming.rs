@@ -1,9 +1,10 @@
 //! Native Python top-k accumulation over exact blocks or approximate LSH shards.
 
 use crate::{
-    python_index, python_stats, CosineLshIndex, SearchOptions, SimilarityMeasure, StreamingTopK, StreamingTopKMany,
+    python_index, python_stats, CosineLshFileIndex, SearchOptions, SimilarityMeasure, StreamingTopK, StreamingTopKMany,
 };
 use crate::python_cosine_lsh::PyCosineLshIndex;
+use crate::python_cosine_lsh_file::PyCosineLshFileIndex;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use crate::index::persistence::SnapshotReader;
@@ -40,6 +41,19 @@ fn lsh_index(value: &PyAny) -> PyResult<PyRef<'_, PyCosineLshIndex>> {
         .map_err(|_| PyValueError::new_err("index must be a CosineLshIndex"))
 }
 
+fn with_open_lsh_file(
+    py: Python<'_>, path: &PyAny, append: impl FnOnce(&CosineLshFileIndex) -> PyResult<()>,
+) -> PyResult<()> {
+    if let Ok(handle) = path.downcast::<pyo3::PyCell<PyCosineLshFileIndex>>() {
+        let handle = handle.try_borrow()?;
+        return append(handle.require_open()?);
+    }
+    let path = python_index::snapshot_path(py, path)?;
+    let index = py.allow_threads(|| CosineLshFileIndex::open(path))
+        .map_err(python_index::snapshot_error)?;
+    append(&index)
+}
+
 /// Keep the best k original row IDs while scanning a corpus in successive blocks.
 ///
 /// The query and each supplied block are copied from finite real-number
@@ -51,8 +65,7 @@ fn lsh_index(value: &PyAny) -> PyResult<PyRef<'_, PyCosineLshIndex>> {
 /// execute concurrently.
 /// Cosine streams also accept add_lsh_index/add_lsh_file for approximate shard
 /// retrieval. Exact block methods keep exhaustive coverage; LSH methods merge
-/// exact scores only for retrieved candidates. Each saved LSH shard is loaded
-/// in full for one call and released afterward.
+/// exact scores only for retrieved candidates. Saved shard embeddings and postings stay on disk.
 #[pyclass(name = "StreamingTopK", module = "fast_vector_similarity")]
 pub(crate) struct PyStreamingTopK {
     inner: StreamingTopK,
@@ -197,9 +210,8 @@ impl PyStreamingTopK {
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
-    /// Load, search, and release one complete saved cosine LSH shard.
-    ///
-    /// The active shard must fit in memory; earlier shards are not retained.
+    /// Search a saved cosine LSH shard with bounded memory. Pass a path or
+    /// an open CosineLshFileIndex to reuse its validation across calls.
     /// Actual saved planes and postings are fully validated before mutation,
     /// including checksum and EOF even for k=0 or an undefined query. Corrupt
     /// files and invalid probes, dimensions, or shard-local filters leave both
@@ -215,17 +227,16 @@ impl PyStreamingTopK {
         min_score: Option<&PyAny>,
     ) -> PyResult<()> {
         let probes = lsh_probes(probes_per_table)?;
-        let path = python_index::snapshot_path(py, path)?;
-        let index = py.allow_threads(|| CosineLshIndex::load(path))
-            .map_err(python_index::snapshot_error)?;
-        let selection = python_index::candidate_filter(candidate_indices, index.len())?;
-        let options = SearchOptions {
-            selection: selection.as_ref().map(python_index::CandidateFilter::selection),
-            exclude_index: python_index::optional_index(exclude_index, "exclude_index")?,
-            min_score: python_index::minimum_score(min_score)?,
-        };
-        py.allow_threads(|| self.inner.add_lsh_index_filtered(&index, probes, options))
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+        with_open_lsh_file(py, path, |index| {
+            let selection = python_index::candidate_filter(candidate_indices, index.len())?;
+            let options = SearchOptions {
+                selection: selection.as_ref().map(python_index::CandidateFilter::selection),
+                exclude_index: python_index::optional_index(exclude_index, "exclude_index")?,
+                min_score: python_index::minimum_score(min_score)?,
+            };
+            py.allow_threads(|| self.inner.add_open_lsh_file_filtered(index, probes, options))
+                .map_err(streaming_snapshot_error)
+        })
     }
 
 
@@ -308,8 +319,7 @@ impl PyStreamingTopK {
 /// may run concurrently.
 /// Cosine streams may interleave exact blocks with approximate LSH shards via
 /// add_lsh_index/add_lsh_file. They rank retrieved candidates with exact cosine
-/// scores; exhaustive coverage requires probing every bucket. A saved LSH
-/// shard is loaded in full for one append and is not retained.
+/// scores; exhaustive coverage requires probing every bucket. Saved LSH shards keep embeddings and postings on disk.
 #[pyclass(name = "StreamingTopKMany", module = "fast_vector_similarity")]
 pub(crate) struct PyStreamingTopKMany {
     inner: StreamingTopKMany,
@@ -474,13 +484,12 @@ impl PyStreamingTopKMany {
         )?.map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
-    /// Fully load and validate one saved LSH shard, then search every query.
+    /// Search a saved LSH shard with bounded memory for every query.
     ///
-    /// One whole shard is resident during the call and released afterward;
-    /// the combined corpus need not fit in memory. Filters address this shard,
+    /// Supply a path or reuse an open CosineLshFileIndex. Filters address this shard,
     /// except exclude_indices which retains global stream numbering. Saved
-    /// hyperplanes/postings are reused exactly. Every byte is validated even
-    /// with no queries or k=0. File or input errors leave all results and
+    /// hyperplanes/postings are reused exactly. Opening validates the complete
+    /// file, including with no queries or k=0. File or input errors leave all results and
     /// progress unchanged. Loading and scoring release the GIL.
     #[pyo3(signature = (path, *, probes_per_table=None, candidate_indices=None, exclude_index=None, exclude_indices=None, min_score=None, candidate_indices_by_query=None))]
     fn add_lsh_file(
@@ -495,18 +504,17 @@ impl PyStreamingTopKMany {
         candidate_indices_by_query: Option<&PyAny>,
     ) -> PyResult<()> {
         let probes = lsh_probes(probes_per_table)?;
-        let path = python_index::snapshot_path(py, path)?;
-        let index = py.allow_threads(|| CosineLshIndex::load(path))
-            .map_err(python_index::snapshot_error)?;
-        python_index::with_batch_options(
-            py, index.len(), self.inner.len(), candidate_indices, candidate_indices_by_query,
-            exclude_index, exclude_indices, min_score, |filters, excluded| match filters {
-                python_index::BatchOptions::Shared(options) =>
-                    self.inner.add_lsh_index_filtered(&index, probes, options, excluded),
-                python_index::BatchOptions::PerQuery(options) =>
-                    self.inner.add_lsh_index_with_options(&index, probes, options, excluded),
-            },
-        )?.map_err(|error| PyValueError::new_err(error.to_string()))
+        with_open_lsh_file(py, path, |index| {
+            python_index::with_batch_options(
+                py, index.len(), self.inner.len(), candidate_indices, candidate_indices_by_query,
+                exclude_index, exclude_indices, min_score, |filters, excluded| match filters {
+                    python_index::BatchOptions::Shared(options) =>
+                        self.inner.add_open_lsh_file_filtered(index, probes, options, excluded),
+                    python_index::BatchOptions::PerQuery(options) =>
+                        self.inner.add_open_lsh_file_with_options(index, probes, options, excluded),
+                },
+            )?.map_err(streaming_snapshot_error)
+        })
     }
 
 
