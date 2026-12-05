@@ -1694,6 +1694,31 @@ and `os.PathLike` paths are accepted. LSH snapshots use a separate `FVSLSH`
 format: restore them with `CosineLshIndex`, while ordinary `.fvs` prepared-corpus
 snapshots continue to use `CosineIndex` or `SimilarityIndex`.
 
+#### Building an ANN index larger than memory
+
+Use `CosineLshFileIndex.build_from_file` to turn a saved prepared cosine corpus
+into an angular index. You can create the input incrementally with
+`SimilarityIndexWriter`. The builder preserves original row IDs and produces
+the same bytes as constructing and saving a `CosineLshIndex` with the same
+tables, bits and seed.
+
+```python
+fvs.CosineLshFileIndex.build_from_file(
+    "embeddings.fvs", "embeddings.fvslsh",
+    tables=8, bits=12, seed=42, block_rows=1024,
+)
+with fvs.CosineLshFileIndex.open("embeddings.fvslsh") as disk:
+    neighbors = disk.top_k(query, 10, probes_per_table=16)
+```
+
+The builder reads and validates the source once. It hashes rows in blocks,
+sorts runs of postings, and merges those runs on disk. Memory scales with
+the hyperplanes, one block of prepared rows, and up to `block_rows` postings
+per table. Allow space alongside the destination for the completed snapshot
+and temporary postings proportional to the valid row count times the table
+count. A successful build atomically publishes the completed file. Rust exposes
+`CosineLshFileIndex::build_from_file(source, destination, tables, bits, seed, block_rows)`.
+
 #### Searching one saved ANN index larger than memory
 
 `CosineLshFileIndex` searches an existing `.fvslsh` snapshot while keeping its
@@ -1729,8 +1754,8 @@ disk access, so frequently queried small indexes may be faster in memory.
 Opening performs full validation before returning: the embedded prepared
 corpus, actual hyperplanes, every posting's signature and original row,
 both checksums, declared lengths, and exact EOF. This costs
-`O(tables * bits * dimensions * valid_rows)` computation and makes a positioned
-corpus-row read for each posting. Opening can therefore be expensive for a
+`O(tables * bits * dimensions * valid_rows)` computation. Validation groups
+adjacent corpus rows into bounded reads. Opening can therefore be expensive for a
 large index; reuse the handle or group queries into batches. The corpus scan
 uses bounded blocks, and posting validation needs no corpus-sized bitmap.
 

@@ -33,6 +33,30 @@ def rechecksum(data):
 
 
 class CosineLshFileTests(unittest.TestCase):
+    def test_build_from_prepared_file_matches_in_memory_and_preserves_destination(self):
+        rows = fixture()
+        memory = fvs.CosineIndex(rows)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.fvs"
+            destination = Path(directory) / "disk.fvslsh"
+            memory.save(source)
+            fvs.CosineLshFileIndex.build_from_file(
+                os.fsencode(source), destination, tables=3, bits=5, seed=42, block_rows=2,
+            )
+            oracle = fvs.CosineLshIndex(memory, tables=3, bits=5, seed=42)
+            self.assertEqual(destination.read_bytes(), oracle.to_bytes())
+            with fvs.CosineLshFileIndex.open(destination) as disk:
+                self.assertEqual(disk.top_k(rows[0], 10), oracle.top_k(rows[0], 10))
+            for invalid in (0, -1, True, 1.5):
+                with self.assertRaises(ValueError):
+                    fvs.CosineLshFileIndex.build_from_file(source, destination, block_rows=invalid)
+            with self.assertRaises(FileNotFoundError):
+                fvs.CosineLshFileIndex.build_from_file(source.with_suffix(".missing"), destination)
+            source.write_bytes(source.read_bytes()[:-1])
+            with self.assertRaises(ValueError):
+                fvs.CosineLshFileIndex.build_from_file(source, destination)
+            self.assertEqual(destination.read_bytes(), oracle.to_bytes())
+
     def test_scalar_batch_and_filters_match_saved_in_memory_index_bitwise(self):
         rows = fixture()
         queries = rows[[2, 0, 5, 19]]

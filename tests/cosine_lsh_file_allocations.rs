@@ -1,5 +1,5 @@
-//! Peak-allocation regression for disk-backed opening and duplicate-heavy ranking.
-use fast_vector_similarity::{CosineLshFileIndex, CosineLshIndex, SimilarityIndex, SimilarityMeasure};
+//! Peak-allocation regression for disk-backed construction, opening and duplicate-heavy ranking.
+use fast_vector_similarity::{CosineLshFileIndex, SimilarityIndex, SimilarityMeasure};
 use ndarray::{array, Array2};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ptr;
@@ -91,7 +91,7 @@ fn measure<T>(action: impl FnOnce() -> T) -> (T, usize, usize) {
 }
 
 #[test]
-fn opening_and_ranking_large_saved_buckets_never_allocate_the_corpus_or_shortlist() {
+fn building_opening_and_ranking_stay_bounded_for_large_saved_buckets() {
     const ROWS: usize = 100_003;
     const BUDGET: usize = 512 * 1024;
     let path = std::env::temp_dir().join(format!("fvs-disk-lsh-budget-{}.bin", std::process::id()));
@@ -99,9 +99,9 @@ fn opening_and_ranking_large_saved_buckets_never_allocate_the_corpus_or_shortlis
     impl Drop for Remove { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
     let _remove = Remove(path.clone());
     let corpus = SimilarityIndex::new(Array2::ones((ROWS, 1)), SimilarityMeasure::CosineSimilarity);
-    let index = CosineLshIndex::from_index(&corpus, 8, 1, 77).unwrap();
-    index.save(&path).unwrap();
-    drop(index);
+    let source = path.with_extension("fvs");
+    let _remove_source = Remove(source.clone());
+    corpus.save(&source).unwrap();
     drop(corpus);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
     pool.install(|| { rayon::join(|| 1, || 2); });
@@ -109,6 +109,11 @@ fn opening_and_ranking_large_saved_buckets_never_allocate_the_corpus_or_shortlis
     // tracking. Allocation-generation tags exclude their later frees too.
     let query = array![1.0];
     let queries = array![[1.0], [-1.0], [0.0]];
+    let ((), build_peak, build_largest) = pool.install(|| measure(|| {
+        CosineLshFileIndex::build_from_file(&source, &path, 8, 1, 77, 128).unwrap()
+    }));
+    assert!(build_peak < BUDGET, "build retained {build_peak} bytes; budget {BUDGET}");
+    assert!(build_largest < BUDGET, "build requested {build_largest} bytes at once");
     let (disk, open_peak, open_largest) = pool.install(|| measure(|| CosineLshFileIndex::open(&path).unwrap()));
     assert!(open_peak < BUDGET, "open retained {open_peak} bytes; budget {BUDGET}");
     assert!(open_largest < BUDGET, "open requested {open_largest} bytes at once");

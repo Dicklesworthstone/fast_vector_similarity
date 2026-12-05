@@ -48,7 +48,7 @@ impl PyCosineLshFileIndex {
         }
     }
 
-    fn require_open(&self) -> PyResult<&CosineLshFileIndex> {
+    pub(crate) fn require_open(&self) -> PyResult<&CosineLshFileIndex> {
         self.inner.as_ref().ok_or_else(|| PyValueError::new_err("saved angular index is closed"))
     }
 }
@@ -58,6 +58,26 @@ impl PyCosineLshFileIndex {
     #[new]
     fn new(py: Python<'_>, path: &PyAny) -> PyResult<Self> {
         Self::open(py, path)
+    }
+
+    /// Build a self-contained .fvslsh snapshot from a saved prepared cosine .fvs
+    /// corpus. block_rows bounds the row blocks and posting sort runs. Temporary
+    /// runs sit beside destination, which is replaced atomically on success.
+    #[staticmethod]
+    #[pyo3(signature = (source, destination, *, tables=None, bits=None, seed=None, block_rows=None))]
+    fn build_from_file(
+        py: Python<'_>, source: &PyAny, destination: &PyAny, tables: Option<&PyAny>,
+        bits: Option<&PyAny>, seed: Option<&PyAny>, block_rows: Option<&PyAny>,
+    ) -> PyResult<()> {
+        let source = python_index::snapshot_path(py, source)?;
+        let destination = python_index::snapshot_path(py, destination)?;
+        let tables = size(tables, "tables", 8)?;
+        let bits = size(bits, "bits", 12)?;
+        let seed = crate::python_stats::seed(seed)?.unwrap_or(0);
+        let block_rows = size(block_rows, "block_rows", 1024)?;
+        py.allow_threads(|| CosineLshFileIndex::build_from_file(
+            source, destination, tables, bits, seed, block_rows,
+        )).map_err(error)
     }
 
     /// Validate and open an existing v1 or v2 .fvslsh snapshot. This does not

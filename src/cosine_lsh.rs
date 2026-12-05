@@ -25,6 +25,9 @@ mod persistence;
 mod file;
 pub use file::CosineLshFileIndex;
 
+#[path = "cosine_lsh_build_file.rs"]
+mod build_file;
+
 #[path = "cosine_lsh_prepared.rs"]
 mod prepared;
 
@@ -136,8 +139,7 @@ struct Table {
 }
 
 impl Table {
-    fn build(candidates: &Array2<f64>, norms: &[f64], bits: usize, seed: u64) -> Self {
-        let dimensions = candidates.ncols();
+    fn with_planes(dimensions: usize, bits: usize, seed: u64) -> Self {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut planes = vec![0.0; bits * dimensions];
         // Box-Muller generates two independent standard normal coordinates per draw.
@@ -158,7 +160,11 @@ impl Table {
                 for x in plane { *x /= norm; }
             }
         }
-        let mut table = Self { planes, postings: Vec::new() };
+        Self { planes, postings: Vec::new() }
+    }
+
+    fn build(candidates: &Array2<f64>, norms: &[f64], bits: usize, seed: u64) -> Self {
+        let mut table = Self::with_planes(candidates.ncols(), bits, seed);
         for (row, &norm) in norms.iter().enumerate() {
             if norm.is_finite() && norm > 0.0 {
                 let signature = table.signature(candidates.row(row), |_, _| {});
@@ -291,6 +297,20 @@ impl Table {
     }
 }
 
+fn validate_configuration(
+    measure: SimilarityMeasure, dimensions: usize, tables: usize, bits: usize,
+) -> Result<(), CosineLshError> {
+    if measure != SimilarityMeasure::CosineSimilarity {
+        return Err(CosineLshError::RequiresCosine(measure));
+    }
+    if !(1..=MAX_TABLES).contains(&tables) { return Err(CosineLshError::InvalidTableCount(tables)); }
+    if !(1..=MAX_BITS).contains(&bits) { return Err(CosineLshError::InvalidBitCount(bits)); }
+    if dimensions > MAX_COEFFICIENTS / (tables * bits) {
+        return Err(CosineLshError::TooManyCoefficients);
+    }
+    Ok(())
+}
+
 /// An immutable random-hyperplane LSH index for cosine nearest-neighbor search.
 ///
 /// Independent tables hash each finite, nonzero corpus row by its side of each
@@ -317,14 +337,7 @@ impl CosineLshIndex {
     /// (64 MiB) are allowed, and postings need one entry per valid row per table.
     /// Reusing the same seed and settings replays the same angular buckets.
     pub fn from_index(index: &SimilarityIndex, tables: usize, bits: usize, seed: u64) -> Result<Self, CosineLshError> {
-        if index.measure() != SimilarityMeasure::CosineSimilarity {
-            return Err(CosineLshError::RequiresCosine(index.measure()));
-        }
-        if !(1..=MAX_TABLES).contains(&tables) { return Err(CosineLshError::InvalidTableCount(tables)); }
-        if !(1..=MAX_BITS).contains(&bits) { return Err(CosineLshError::InvalidBitCount(bits)); }
-        if index.dimensions() > MAX_COEFFICIENTS / (tables * bits) {
-            return Err(CosineLshError::TooManyCoefficients);
-        }
+        validate_configuration(index.measure(), index.dimensions(), tables, bits)?;
 
         let Corpus::Coordinates { candidates, prepared_norms: Some(norms) } = index.corpus.as_ref()
             else { unreachable!("cosine indexes own scaled coordinates and cached norms") };

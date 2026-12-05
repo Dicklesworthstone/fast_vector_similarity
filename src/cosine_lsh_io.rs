@@ -35,9 +35,32 @@ fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
-struct Encoder<W: Write> {
+pub(super) struct Encoder<W: Write> {
     inner: BufWriter<W>,
     hash: u64,
+}
+
+impl<W: Write> Encoder<W> {
+    pub(super) fn start(
+        output: W, tables: usize, bits: usize, seed: u64, corpus_bytes: u64, retained_planes: bool,
+    ) -> io::Result<Self> {
+        let version = if retained_planes { VERSION_WITH_PLANE_FLAGS } else { VERSION };
+        let flags = if retained_planes { HAS_PLANES } else { 0 };
+        let mut writer = Encoder { inner: BufWriter::new(output), hash: HASH_OFFSET };
+        writer.write_all(MAGIC)?;
+        writer.write_all(&version.to_le_bytes())?;
+        writer.write_all(&flags.to_le_bytes())?;
+        writer.write_all(&(tables as u64).to_le_bytes())?;
+        writer.write_all(&(bits as u64).to_le_bytes())?;
+        writer.write_all(&seed.to_le_bytes())?;
+        writer.write_all(&corpus_bytes.to_le_bytes())?;
+        Ok(writer)
+    }
+
+    pub(super) fn finish(mut self) -> io::Result<()> {
+        self.inner.write_all(&self.hash.to_le_bytes())?;
+        self.flush()
+    }
 }
 
 impl<W: Write> Write for Encoder<W> {
@@ -132,16 +155,8 @@ impl CosineLshIndex {
         // remain byte-for-byte v1; only retained planes with zero valid rows
         // need v2's explicit presence flag.
         let retained_planes = self.tables[0].postings.is_empty() && !self.tables[0].planes.is_empty();
-        let version = if retained_planes { VERSION_WITH_PLANE_FLAGS } else { VERSION };
-        let flags = if retained_planes { HAS_PLANES } else { 0 };
-        let mut writer = Encoder { inner: BufWriter::new(writer), hash: HASH_OFFSET };
-        writer.write_all(MAGIC)?;
-        writer.write_all(&version.to_le_bytes())?;
-        writer.write_all(&flags.to_le_bytes())?;
-        writer.write_all(&(self.tables.len() as u64).to_le_bytes())?;
-        writer.write_all(&(self.bits as u64).to_le_bytes())?;
-        writer.write_all(&self.seed.to_le_bytes())?;
-        writer.write_all(&corpus_bytes.to_le_bytes())?;
+        let mut writer = Encoder::start(writer, self.tables.len(), self.bits, self.seed,
+            corpus_bytes, retained_planes)?;
         self.index.write_to(&mut writer)?;
         for table in self.tables.iter() {
             for &coefficient in &table.planes {
@@ -152,8 +167,7 @@ impl CosineLshIndex {
                 writer.write_all(&(row as u64).to_le_bytes())?;
             }
         }
-        writer.inner.write_all(&writer.hash.to_le_bytes())?;
-        writer.flush()
+        writer.finish()
     }
 
     /// Restore an angular index without re-preparing the corpus, drawing
