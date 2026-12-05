@@ -10,9 +10,14 @@ use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::{File, Metadata};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+#[cfg(not(unix))]
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 const LSH_HEADER_BYTES: u64 = 48;
@@ -33,38 +38,63 @@ fn allocation(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::OutOfMemory, error.to_string())
 }
 
-// Logical cursors never rely on a cloned descriptor's shared seek position.
-// Locks cover just the seek/read operation, not decoding or scoring. This
-// portable adapter also avoids mmap's unsafe truncated-file lifetime contract.
-#[derive(Clone)]
+// All reads use the same pinned descriptor. Unix pread leaves the seek
+// position alone, so independent queries can issue concurrent reads.
 struct Source {
-    file: Arc<Mutex<File>>,
+    #[cfg(unix)]
+    file: File,
+    #[cfg(not(unix))]
+    file: Mutex<File>,
     length: u64,
 }
 
 impl Source {
+    fn new(file: File, length: u64) -> Self {
+        Self {
+            #[cfg(unix)]
+            file,
+            #[cfg(not(unix))]
+            file: Mutex::new(file),
+            length,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn locked(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {
+        self.file.lock().map_err(|_| invalid("LSH file lock is poisoned"))
+    }
+
     fn metadata(&self) -> io::Result<Metadata> {
-        self.file.lock().map_err(|_| invalid("LSH file lock is poisoned"))?.metadata()
+        #[cfg(unix)]
+        { self.file.metadata() }
+        #[cfg(not(unix))]
+        { self.locked()?.metadata() }
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        { self.file.read_at(output, offset) }
+        #[cfg(not(unix))]
+        {
+            let mut file = self.locked()?;
+            file.seek(SeekFrom::Start(offset))?;
+            file.read(output)
+        }
     }
 
     fn read_exact_at(&self, offset: u64, output: &mut [u8]) -> io::Result<()> {
-        let end = offset.checked_add(output.len() as u64)
+        offset.checked_add(output.len() as u64)
             .filter(|&end| end <= self.length)
             .ok_or_else(|| invalid("LSH read offset is outside the validated snapshot"))?;
-        debug_assert!(end >= offset);
-        let mut file = self.file.lock().map_err(|_| invalid("LSH file lock is poisoned"))?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(output)
+        Cursor { source: self, position: offset }.read_exact(output)
     }
 }
 
-struct Cursor { source: Source, position: u64 }
+struct Cursor<'a> { source: &'a Source, position: u64 }
 
-impl Read for Cursor {
+impl Read for Cursor<'_> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        let mut file = self.source.file.lock().map_err(|_| invalid("LSH file lock is poisoned"))?;
-        file.seek(SeekFrom::Start(self.position))?;
-        let count = file.read(output)?;
+        let count = self.source.read_at(self.position, output)?;
         self.position = self.position.checked_add(count as u64)
             .ok_or_else(|| invalid("LSH read offset overflows"))?;
         Ok(count)
@@ -104,7 +134,13 @@ struct FileTable {
     postings_offset: u64,
 }
 
-struct RowBuffer { bytes: Vec<u8>, values: Vec<f64> }
+// Coalesce physically adjacent rows into a bounded read. Only requested rows
+// enter the buffer, even when metadata filters leave gaps in a dense bucket.
+struct RowBuffer {
+    row_bytes: usize,
+    bytes: Vec<u8>,
+    values: Vec<f64>,
+}
 
 impl RowBuffer {
     fn new(dimensions: usize) -> io::Result<Self> {
@@ -117,16 +153,31 @@ impl RowBuffer {
         let mut values = Vec::new();
         values.try_reserve_exact(dimensions).map_err(allocation)?;
         values.resize(dimensions, 0.0);
-        Ok(Self { bytes, values })
+        Ok(Self { row_bytes: length, bytes, values })
     }
 
-    fn read(&mut self, source: &Source, row: usize) -> io::Result<f64> {
-        let offset = (row as u64).checked_mul(self.bytes.len() as u64)
+    fn max_run(&self) -> usize {
+        (VALIDATION_BYTES / self.row_bytes).max(1)
+    }
+
+    fn read_run(&mut self, source: &Source, first: usize, count: usize) -> io::Result<()> {
+        debug_assert!(count > 0 && count <= self.max_run());
+        let length = count * self.row_bytes;
+        if self.bytes.len() < length {
+            self.bytes.try_reserve_exact(length - self.bytes.len()).map_err(allocation)?;
+            self.bytes.resize(length, 0);
+        }
+        let offset = (first as u64).checked_mul(self.row_bytes as u64)
             .and_then(|bytes| CORPUS_OFFSET.checked_add(bytes))
             .ok_or_else(|| invalid("LSH corpus row offset overflows"))?;
-        source.read_exact_at(offset, &mut self.bytes)?;
-        let norm = f64::from_bits(u64::from_le_bytes(self.bytes[..8].try_into().expect("norm bytes")));
-        for (value, bytes) in self.values.iter_mut().zip(self.bytes[8..].chunks_exact(8)) {
+        source.read_exact_at(offset, &mut self.bytes[..length])
+    }
+
+    fn decode(&mut self, position: usize) -> io::Result<f64> {
+        let start = position * self.row_bytes;
+        let row = &self.bytes[start..start + self.row_bytes];
+        let norm = f64::from_bits(u64::from_le_bytes(row[..8].try_into().expect("norm bytes")));
+        for (value, bytes) in self.values.iter_mut().zip(row[8..].chunks_exact(8)) {
             *value = f64::from_bits(u64::from_le_bytes(bytes.try_into().expect("coordinate bytes")));
         }
         persistence::validate_prepared(SimilarityMeasure::CosineSimilarity, &self.values, norm)?;
@@ -135,6 +186,18 @@ impl RowBuffer {
         }
         Ok(norm)
     }
+
+    fn validate_postings(&mut self, source: &Source, table: &Table, signature: u64,
+                         start: usize, count: usize) -> io::Result<()> {
+        self.read_run(source, start, count)?;
+        for position in 0..count {
+            self.decode(position)?;
+            if table.signature(ArrayView1::from(self.values.as_slice()), |_, _| {}) != signature {
+                return Err(invalid("LSH posting signature does not match its corpus row"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Reusable cosine ANN queries with embeddings and bucket postings kept on disk.
@@ -142,10 +205,10 @@ impl RowBuffer {
 /// [`Self::open`] accepts the same version 1/2 snapshots as
 /// [`super::CosineLshIndex::load`]. It validates the complete embedded corpus,
 /// actual planes, each posting's signature, both checksums, and exact EOF before
-/// returning. Validation scans the file and makes a positioned corpus-row read
-/// for every posting, costing O(tables * bits * dimensions * valid rows) work
-/// and O(tables * valid rows) row reads. Reuse the opened object across queries
-/// to amortize this one-time cost. No corpus-sized row map or bitmap is built.
+/// returning. Validation scans the file and verifies every posting against its
+/// saved row, coalescing adjacent row IDs into bounded reads. This costs
+/// O(tables * bits * dimensions * valid rows) work and at most one row read per
+/// posting. Reuse the opened object across queries to amortize this cost. No corpus-sized row map or bitmap is built.
 ///
 /// Only actual hyperplanes, table offsets and a pinned file handle persist in
 /// memory. Each active query uses a bounded posting-page cache, one decoded
@@ -183,10 +246,10 @@ impl CosineLshFileIndex {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let file = File::open(path)?;
         let metadata = file.metadata()?;
-        let source = Source { file: Arc::new(Mutex::new(file)), length: metadata.len() };
+        let source = Source::new(file, metadata.len());
         let mut header = [0; CORPUS_OFFSET as usize];
         source.read_exact_at(0, &mut header)?;
-        let mut reader = Decoder::new(Cursor { source: source.clone(), position: 0 });
+        let mut reader = Decoder::new(Cursor { source: &source, position: 0 });
         if &reader.read_array::<8>()? != MAGIC { return Err(invalid("invalid LSH index magic")); }
         let version = u32::from_le_bytes(reader.read_array()?);
         if version != VERSION && version != VERSION_WITH_PLANE_FLAGS {
@@ -281,6 +344,7 @@ impl CosineLshFileIndex {
             let angular = Table { planes, postings: Vec::new() };
             let postings_offset = corpus_end + table_number as u64 * table_bytes + plane_bytes;
             let mut previous = None;
+            let mut run_length = 0;
             for _ in 0..valid_rows {
                 let signature = reader.number()?;
                 let row = usize::try_from(reader.number()?).map_err(|_| invalid("LSH posting row overflows"))?;
@@ -290,11 +354,18 @@ impl CosineLshFileIndex {
                     return Err(invalid("LSH postings are not strictly ordered"));
                 }
                 let row_buffer = row_buffer.as_mut().expect("valid postings have a row buffer");
-                row_buffer.read(&source, row)?;
-                if angular.signature(ArrayView1::from(row_buffer.values.as_slice()), |_, _| {}) != signature {
-                    return Err(invalid("LSH posting signature does not match its corpus row"));
+                if let Some((key, last)) = previous {
+                    if signature != key || row != last + 1 || run_length == row_buffer.max_run() {
+                        row_buffer.validate_postings(&source, &angular, key, last + 1 - run_length, run_length)?;
+                        run_length = 0;
+                    }
                 }
+                run_length += 1;
                 previous = Some(posting);
+            }
+            if let Some((key, last)) = previous {
+                row_buffer.as_mut().expect("valid postings have a row buffer")
+                    .validate_postings(&source, &angular, key, last + 1 - run_length, run_length)?;
             }
             // Each valid row has exactly one signature. Strict pair ordering
             // plus recomputation and the valid-row count proves full coverage
@@ -315,6 +386,10 @@ impl CosineLshFileIndex {
     pub fn seed(&self) -> u64 { self.seed }
     pub fn max_probes_per_table(&self) -> usize {
         1_usize.checked_shl(self.bits as u32).unwrap_or(usize::MAX).min(MAX_PROBES_PER_TABLE)
+    }
+
+    pub(crate) fn check_source(&self) -> io::Result<()> {
+        self.identity.check(&self.source)
     }
 
     fn validate_query(&self, dimensions: usize, probes: usize) -> io::Result<()> {
@@ -376,12 +451,12 @@ impl CosineLshFileIndex {
         self.validate_query(queries.ncols(), probes_per_table)?;
         options.validate(self.rows).map_err(input)?;
         validate_many_exclusions(exclude_indices, queries.nrows(), self.rows).map_err(input)?;
-        self.identity.check(&self.source)?;
+        self.check_source()?;
         let matches = queries.axis_iter(Axis(0)).into_par_iter().enumerate()
             .map(|(row, query)| self.rank_row(query, k, probes_per_table, options,
                 exclude_indices.and_then(|ids| ids[row])))
             .collect::<io::Result<Vec<_>>>()?;
-        self.identity.check(&self.source)?;
+        self.check_source()?;
         Ok(matches)
     }
 
@@ -400,12 +475,12 @@ impl CosineLshFileIndex {
         }
         for option in options { option.validate(self.rows).map_err(input)?; }
         validate_many_exclusions(exclude_indices, queries.nrows(), self.rows).map_err(input)?;
-        self.identity.check(&self.source)?;
+        self.check_source()?;
         let matches = options.par_iter().enumerate().map(|(row, &option)| {
             self.rank_row(queries.row(row), k, probes_per_table, option,
                 exclude_indices.and_then(|ids| ids[row]))
         }).collect::<io::Result<Vec<_>>>()?;
-        self.identity.check(&self.source)?;
+        self.check_source()?;
         Ok(matches)
     }
 
@@ -421,9 +496,9 @@ impl CosineLshFileIndex {
         self.validate_query(dimensions, probes)?;
         options.validate(self.rows).map_err(input)?;
         validate_many_exclusions(Some(&[query_exclusion]), 1, self.rows).map_err(input)?;
-        self.identity.check(&self.source)?;
+        self.check_source()?;
         let matches = self.rank_scorer(scorer, k, probes, options, query_exclusion)?;
-        self.identity.check(&self.source)?;
+        self.check_source()?;
         Ok(matches)
     }
 
@@ -438,7 +513,9 @@ impl CosineLshFileIndex {
         self.rank_scorer(&scorer, k, probes, options, query_exclusion)
     }
 
-    fn rank_scorer(
+    /// Caller checks probe/option validity and brackets staged work with
+    /// check_source so a failed read or identity check discards the batch.
+    pub(crate) fn rank_scorer(
         &self, scorer: &QueryScorer<'_>, k: usize, probes: usize,
         options: SearchOptions<'_>, query_exclusion: Option<usize>,
     ) -> io::Result<Vec<SimilarityMatch>> {
@@ -446,17 +523,28 @@ impl CosineLshFileIndex {
         if k == 0 || self.valid_rows == 0 { return Ok(Vec::new()); }
         let Some(query) = scorer.cosine_coordinates() else { return Ok(Vec::new()); };
         let mut candidates = BucketUnion::new(self, query, probes, options, query_exclusion)?;
-        let mut row = None;
+        let Some(mut first) = candidates.next_row()? else { return Ok(Vec::new()); };
+        let mut row = RowBuffer::new(self.dimensions)?;
         let mut best = BinaryHeap::new();
-        while let Some(index) = candidates.next_row()? {
-            if row.is_none() { row = Some(RowBuffer::new(self.dimensions)?); }
-            let row = row.as_mut().expect("retrieved rows initialize the buffer");
-            let norm = row.read(&self.source, index)?;
-            let score = scorer.score(index, ArrayView1::from(row.values.as_slice()), Some(norm));
-            if score.is_finite() && options.min_score.map_or(true, |minimum| score >= minimum) {
-                if best.len() < k { best.try_reserve(1).map_err(allocation)?; }
-                retain_best(&mut best, RankedMatch(SimilarityMatch { index, score }), k);
+        loop {
+            let mut count = 1;
+            let mut next = candidates.next_row()?;
+            while count < row.max_run() && next == Some(first + count) {
+                count += 1;
+                next = candidates.next_row()?;
             }
+            row.read_run(&self.source, first, count)?;
+            for position in 0..count {
+                let index = first + position;
+                let norm = row.decode(position)?;
+                let score = scorer.score(index, ArrayView1::from(row.values.as_slice()), Some(norm));
+                if score.is_finite() && options.min_score.map_or(true, |minimum| score >= minimum) {
+                    if best.len() < k { best.try_reserve(1).map_err(allocation)?; }
+                    retain_best(&mut best, RankedMatch(SimilarityMatch { index, score }), k);
+                }
+            }
+            let Some(start) = next else { break; };
+            first = start;
         }
         Ok(sorted_matches(best))
     }

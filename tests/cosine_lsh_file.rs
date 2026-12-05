@@ -323,3 +323,28 @@ fn concurrent_queries_share_a_pinned_descriptor_without_sharing_seek_positions()
         for job in jobs { same_rows(&job.join().unwrap(), &expected); }
     });
 }
+
+#[test]
+fn contiguous_reads_validate_each_selected_row_across_block_boundaries() {
+    // With two coordinates, 3000 contiguous 24-byte rows span multiple reads.
+    let rows = Array2::from_shape_fn((3000, 2), |(_, col)| if col == 0 { 1.0 } else { 0.0 });
+    let saved = bytes(&angular(rows, 1, 1, 42));
+    let file = TempFile::new(&saved);
+    let disk = CosineLshFileIndex::open(&file.0).unwrap();
+    let modified = std::fs::metadata(&file.0).unwrap().modified().unwrap();
+
+    // Keep the metadata/identity tokens intact, so detection depends on
+    // decoding the selected row rather than the cheap identity checks.
+    use std::io::{Seek, SeekFrom};
+    let mut output = std::fs::OpenOptions::new().write(true).open(&file.0).unwrap();
+    let damaged = 2800;
+    output.seek(SeekFrom::Start(88 + 24 * damaged as u64)).unwrap();
+    output.write_all(&2.0f64.to_le_bytes()).unwrap();
+    output.set_modified(modified).unwrap();
+    drop(output);
+
+    let query = array![1.0, 0.0];
+    let matches = disk.top_k(&query, 1, 1, None, Some(damaged)).unwrap();
+    assert_eq!(matches[0].index, 0);
+    assert_eq!(disk.top_k(&query, 1, 1, None, None).unwrap_err().kind(), io::ErrorKind::InvalidData);
+}
