@@ -2,6 +2,7 @@
 
 use super::persistence::{Decoder, HAS_PLANES, MAGIC, VERSION, VERSION_WITH_PLANE_FLAGS};
 use super::{CosineLshError, Table, MAX_BITS, MAX_COEFFICIENTS, MAX_PROBES_PER_TABLE, MAX_TABLES};
+use crate::cosine::PreparedCosine;
 use crate::index::{persistence, Corpus};
 use crate::search::{retain_best, sorted_matches, validate_dimensions, validate_many_exclusions, QueryScorer, RankedMatch};
 use crate::{SearchError, SearchOptions, SimilarityMatch, SimilarityMeasure};
@@ -181,7 +182,12 @@ impl RowBuffer {
             *value = f64::from_bits(u64::from_le_bytes(bytes.try_into().expect("coordinate bytes")));
         }
         persistence::validate_prepared(SimilarityMeasure::CosineSimilarity, &self.values, norm)?;
-        if !norm.is_finite() || norm <= 0.0 {
+        Ok(norm)
+    }
+
+    fn decode_posting(&mut self, position: usize) -> io::Result<f64> {
+        let norm = self.decode(position)?;
+        if norm.is_nan() {
             return Err(invalid("LSH posting refers to an undefined corpus row"));
         }
         Ok(norm)
@@ -191,7 +197,7 @@ impl RowBuffer {
                          start: usize, count: usize) -> io::Result<()> {
         self.read_run(source, start, count)?;
         for position in 0..count {
-            self.decode(position)?;
+            self.decode_posting(position)?;
             if table.signature(ArrayView1::from(self.values.as_slice()), |_, _| {}) != signature {
                 return Err(invalid("LSH posting signature does not match its corpus row"));
             }
@@ -484,6 +490,55 @@ impl CosineLshFileIndex {
         Ok(matches)
     }
 
+    /// Compute approximate cosine graph rows from a half-open range of stored query IDs.
+    ///
+    /// Each row probes the whole pinned corpus and excludes its own ID. Undefined
+    /// and removed rows yield empty lists. Retrieved pairs use the lower original
+    /// ID first, preserving exact pairwise score bits and inclusive thresholds.
+    /// Range partitions reproduce the corresponding in-memory graph rows. Each
+    /// worker holds one query row, bounded candidate buffers and its ranking heap.
+    /// The returned lists require up to `rows.len() * min(k, self.len() - 1)` matches.
+    pub fn pairwise_top_k_rows(
+        &self, k: usize, probes_per_table: usize, min_score: Option<f64>,
+        rows: std::ops::Range<usize>,
+    ) -> io::Result<Vec<Vec<SimilarityMatch>>> {
+        self.validate_query(self.dimensions, probes_per_table)?;
+        let options = SearchOptions { min_score, ..SearchOptions::default() };
+        options.validate(self.rows).map_err(input)?;
+        if rows.start > rows.end || rows.end > self.rows {
+            return Err(input(CosineLshError::InvalidRowRange {
+                start: rows.start, stop: rows.end, rows: self.rows,
+            }));
+        }
+        self.check_source()?;
+        let k = k.min(self.valid_rows.saturating_sub(1));
+        let matches = if k == 0 {
+            vec![Vec::new(); rows.len()]
+        } else {
+            rows.into_par_iter().map(|query_id| {
+                let mut query = RowBuffer::new(self.dimensions)?;
+                query.read_run(&self.source, query_id, 1)?;
+                let norm = query.decode(0)?;
+                let coordinates = ArrayView1::from(query.values.as_slice());
+                let Some(prepared) = PreparedCosine::from_prepared(coordinates, norm)
+                    else { return Ok(Vec::new()); };
+                self.rank_candidates(coordinates, k, probes_per_table, options, Some(query_id),
+                    |candidate_id, values, candidate_norm| {
+                        if candidate_id < query_id {
+                            // The order of the two norm divisions affects rounding.
+                            let lower = PreparedCosine::from_prepared(ArrayView1::from(values), candidate_norm)
+                                .expect("postings contain only validated finite positive norms");
+                            lower.score_prepared(query.values.iter().copied(), norm)
+                        } else {
+                            prepared.score_prepared(values.iter().copied(), candidate_norm)
+                        }
+                    })
+            }).collect::<io::Result<Vec<_>>>()?
+        };
+        self.check_source()?;
+        Ok(matches)
+    }
+
     // Callers establish cosine metric and dimensions even for undefined
     // cached queries. This entry point reuses that preparation and performs
     // its own probe/filter/exclusion and pinned-source checks, so streaming
@@ -522,6 +577,16 @@ impl CosineLshFileIndex {
         let k = k.min(options.candidate_count(self.rows));
         if k == 0 || self.valid_rows == 0 { return Ok(Vec::new()); }
         let Some(query) = scorer.cosine_coordinates() else { return Ok(Vec::new()); };
+        self.rank_candidates(query, k, probes, options, query_exclusion, |index, values, norm| {
+            scorer.score(index, ArrayView1::from(values), Some(norm))
+        })
+    }
+
+    fn rank_candidates(
+        &self, query: ArrayView1<'_, f64>, k: usize, probes: usize,
+        options: SearchOptions<'_>, query_exclusion: Option<usize>,
+        score_pair: impl Fn(usize, &[f64], f64) -> f64,
+    ) -> io::Result<Vec<SimilarityMatch>> {
         let mut candidates = BucketUnion::new(self, query, probes, options, query_exclusion)?;
         let Some(mut first) = candidates.next_row()? else { return Ok(Vec::new()); };
         let mut row = RowBuffer::new(self.dimensions)?;
@@ -536,8 +601,8 @@ impl CosineLshFileIndex {
             row.read_run(&self.source, first, count)?;
             for position in 0..count {
                 let index = first + position;
-                let norm = row.decode(position)?;
-                let score = scorer.score(index, ArrayView1::from(row.values.as_slice()), Some(norm));
+                let norm = row.decode_posting(position)?;
+                let score = score_pair(index, &row.values, norm);
                 if score.is_finite() && options.min_score.map_or(true, |minimum| score >= minimum) {
                     if best.len() < k { best.try_reserve(1).map_err(allocation)?; }
                     retain_best(&mut best, RankedMatch(SimilarityMatch { index, score }), k);

@@ -1782,6 +1782,28 @@ Rust exposes `CosineLshFileIndex::open`, `top_k`, `top_k_filtered`,
 or detected changes use `InvalidData` or an I/O error. Dropping the object
 releases the pinned file.
 
+#### Exporting neighbor graph rows from a saved ANN index
+
+`pairwise_top_k_rows` uses the saved embeddings as queries. Request a
+half-open range of row IDs to bound the number of neighbor lists returned.
+Every selected row searches the full index. A row excludes its own ID, and
+a duplicate vector at another ID remains eligible.
+
+```python
+with fvs.CosineLshFileIndex.open("embeddings.fvslsh") as disk:
+    for start in range(0, len(disk), 128):
+        stop = min(start + 128, len(disk))
+        rows = disk.pairwise_top_k_rows(start, stop, 10, probes_per_table=16)
+        for row_id, neighbors in enumerate(rows, start):
+            write_neighbors(row_id, neighbors)
+```
+
+Here `write_neighbors` is your output callback. To resume, start the loop
+at the first unwritten row using the same snapshot and search settings.
+Scores, ties, and inclusive thresholds match the corresponding rows of
+`CosineLshIndex.pairwise_top_k`. Undefined rows produce empty lists.
+Rust exposes `pairwise_top_k_rows(k, probes_per_table, min_score, start..stop)`.
+
 #### Adding embeddings without rehashing the existing corpus
 
 `with_appended` creates a new LSH index containing the old rows followed by new

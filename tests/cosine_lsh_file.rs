@@ -271,7 +271,7 @@ fn query_validation_still_applies_to_empty_zero_k_and_undefined_paths() {
 #[test]
 fn atomic_path_replacement_and_unlink_keep_the_original_file_identity() {
     let original = angular(array![[1.0, 0.0], [0.0, 1.0]], 2, 2, 7);
-    let replacement = angular(array![[-1.0, 0.0], [0.0, -1.0]], 2, 2, 81);
+    let replacement = angular(array![[-1.0, 0.0], [-1.0, 0.0]], 2, 2, 81);
     let file = TempFile::new(&bytes(&original));
     let disk = CosineLshFileIndex::open(&file.0).unwrap();
     replacement.save(&file.0).unwrap();
@@ -280,6 +280,8 @@ fn atomic_path_replacement_and_unlink_keep_the_original_file_identity() {
     let query = array![1.0, 0.0];
     same(&disk.top_k(&query, 7, 4, None, None).unwrap(), &original.top_k(&query, 7, 4, None, None).unwrap());
     same(&next.top_k(&query, 7, 4, None, None).unwrap(), &replacement.top_k(&query, 7, 4, None, None).unwrap());
+    same_rows(&disk.pairwise_top_k_rows(1, 4, None, 1..2).unwrap(),
+        &original.pairwise_top_k_rows(1, 4, None, 1..2).unwrap());
 }
 
 #[test]
@@ -302,6 +304,8 @@ fn in_place_edits_and_checksum_token_changes_are_rejected_even_without_scoring()
         }
         drop(output);
         for k in [0, 3] {
+            assert!(disk.pairwise_top_k_rows(k, 1, None, 1..2).is_err());
+            assert!(disk.pairwise_top_k_rows(k, 1, None, 1..1).is_err());
             assert!(disk.top_k(&array![0.0, 0.0], k, 1, None, None).is_err());
             assert!(disk.top_k_many(&Array2::zeros((0, 2)), k, 1, None, None).is_err());
             assert!(disk.top_k_many_with_options(&Array2::zeros((0, 2)), k, 1, &[], None).is_err());
@@ -347,4 +351,60 @@ fn contiguous_reads_validate_each_selected_row_across_block_boundaries() {
     let matches = disk.top_k(&query, 1, 1, None, Some(damaged)).unwrap();
     assert_eq!(matches[0].index, 0);
     assert_eq!(disk.top_k(&query, 1, 1, None, None).unwrap_err().kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn graph_partitions_preserve_original_ids_and_loaded_score_bits() {
+    let mut rows = Array2::from_shape_fn((31, 7), |(r, c)| {
+        ((r * 17 + c * c + r * c * 3) % 43) as f64 - 21.0
+    });
+    for id in [1, 7, 16] {
+        rows.row_mut(id).fill(0.0);
+        rows[(id, 0)] = 1.0;
+    }
+    rows.row_mut(21).fill(0.0);
+    rows[(22, 0)] = f64::NAN;
+    let index = angular(rows, 3, 4, 50).without_rows(&[20]).unwrap();
+    let path = TempFile::new(&bytes(&index));
+    let disk = CosineLshFileIndex::open(&path.0).unwrap();
+    for probes in [1, 5, 16] {
+        for (k, minimum) in [(0, None), (1, Some(1.0)), (8, Some(-0.1)), (usize::MAX, None)] {
+            let complete = index.pairwise_top_k(k, probes, minimum).unwrap();
+            for range in [0..13, 13..27, 27..31, 31..31] {
+                let local = disk.pairwise_top_k_rows(k, probes, minimum, range.clone()).unwrap();
+                same_rows(&local, &complete[range]);
+            }
+        }
+    }
+    let only = disk.pairwise_top_k_rows(2, 16, Some(1.0), 16..17).unwrap();
+    assert_eq!(only[0].iter().map(|m| m.index).collect::<Vec<_>>(), [1, 7]);
+    assert!(disk.pairwise_top_k_rows(10, 16, None, 20..23).unwrap().iter().all(Vec::is_empty));
+    for (probes, minimum, range) in [
+        (0, None, 0..0), (17, None, 31..31), (1, Some(f64::NAN), 1..1),
+        (1, None, 32..32), (1, None, std::ops::Range { start: 2, end: 1 }),
+    ] {
+        assert_eq!(disk.pairwise_top_k_rows(0, probes, minimum, range).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
+fn disk_graph_threshold_keeps_lower_id_first_rounding() {
+    let rows = Array2::from_shape_fn((31, 7), |(r, c)| {
+        ((r * 17 + c * c + r * c * 3) % 43) as f64 - 21.0
+    });
+    let exact = SimilarityIndex::new(rows, SimilarityMeasure::CosineSimilarity);
+    let directed = exact.scores_index(&exact, None).unwrap();
+    let canonical = exact.pairwise_similarity(Some(0));
+    let (higher, lower) = (0..exact.len()).flat_map(|hi| (0..hi).map(move |lo| (hi, lo)))
+        .find(|&(hi, lo)| canonical[(hi, lo)] > directed[(hi, lo)])
+        .expect("fixture contains an edge at a norm-division rounding boundary");
+    let minimum = Some(canonical[(higher, lower)]);
+    let index = CosineLshIndex::from_index(&exact, 2, 4, 51).unwrap();
+    let path = TempFile::new(&bytes(&index));
+    let disk = CosineLshFileIndex::open(&path.0).unwrap();
+    let graph = disk.pairwise_top_k_rows(usize::MAX, 16, minimum, higher..higher + 1).unwrap();
+    let expected = exact.pairwise_top_k(usize::MAX, None, minimum).unwrap();
+    same(&graph[0], &expected[higher]);
+    assert!(graph[0].iter().any(|m| m.index == lower));
 }

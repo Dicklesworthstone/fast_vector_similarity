@@ -133,6 +133,13 @@ fn building_opening_and_ranking_stay_bounded_for_large_saved_buckets() {
     assert!(batch[1].iter().all(|hit| hit.score.to_bits() == (-1.0f64).to_bits()));
     assert!(batch[2].is_empty());
 
+    let (graph, graph_peak, _) = pool.install(|| measure(|| {
+        disk.pairwise_top_k_rows(11, 1, None, ROWS - 1..ROWS).unwrap()
+    }));
+    assert!(graph_peak < BUDGET, "graph row retained {graph_peak} bytes; budget {BUDGET}");
+    assert_eq!(graph.len(), 1);
+    assert_eq!(graph[0], matches);
+
     let mut stream = fast_vector_similarity::StreamingTopK::new(
         query, 11, SimilarityMeasure::CosineSimilarity, None,
     );

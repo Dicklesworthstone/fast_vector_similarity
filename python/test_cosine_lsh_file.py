@@ -97,6 +97,28 @@ class CosineLshFileTests(unittest.TestCase):
                                      original.top_k(rows[0], 73, probes_per_table=16, min_score=boundary))
                 self.assertTrue(disk.closed)
 
+    def test_graph_ranges_recover_original_row_ids_and_canonical_scores(self):
+        rows = fixture()
+        memory = fvs.CosineLshIndex(fvs.CosineIndex(rows), tables=3, bits=4, seed=19)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "graph.fvslsh"
+            memory.save(path)
+            with fvs.CosineLshFileIndex.open(path) as disk:
+                for probes in (1, 16):
+                    options = dict(probes_per_table=probes, min_score=0.0)
+                    expected = memory.pairwise_top_k(5, **options)
+                    actual = []
+                    for start in range(0, len(disk), 11):
+                        stop = min(start + 11, len(disk))
+                        actual.extend(disk.pairwise_top_k_rows(start, stop, 5, **options))
+                    self.assertEqual(ranked_bits(actual), ranked_bits(expected))
+                self.assertEqual(disk.pairwise_top_k_rows(17, 17), [])
+                for start, stop in ((-1, 0), (3, 2), (0, len(disk) + 1), (True, 5)):
+                    with self.assertRaises(ValueError):
+                        disk.pairwise_top_k_rows(start, stop, 0)
+            with self.assertRaises(ValueError):
+                disk.pairwise_top_k_rows(0, 0)
+
     def test_source_layouts_and_concurrent_queries_share_one_pinned_file(self):
         rows = fixture()
         original = fvs.CosineLshIndex(fvs.CosineIndex(rows), tables=5, bits=5, seed=8)

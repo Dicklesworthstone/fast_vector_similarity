@@ -147,6 +147,24 @@ impl PyCosineLshFileIndex {
             .map(python_index::matches).map_err(error)
     }
 
+    /// Query the saved corpus against itself for rows [start_row, stop_row).
+    /// Each query searches the full index and excludes its own row ID.
+    /// Scores and ties match the same slice of CosineLshIndex.pairwise_top_k.
+    #[pyo3(signature = (start_row, stop_row, k=None, *, probes_per_table=None, min_score=None))]
+    fn pairwise_top_k_rows(
+        &self, py: Python<'_>, start_row: &PyAny, stop_row: &PyAny, k: Option<&PyAny>,
+        probes_per_table: Option<&PyAny>, min_score: Option<&PyAny>,
+    ) -> PyResult<Vec<Vec<(usize, f64)>>> {
+        let index = self.require_open()?;
+        let start = python_index::nonnegative_size(start_row, "start_row")?;
+        let stop = python_index::nonnegative_size(stop_row, "stop_row")?;
+        let k = size(k, "k", 10)?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        let minimum = python_index::minimum_score(min_score)?;
+        py.allow_threads(|| index.pairwise_top_k_rows(k, probes, minimum, start..stop))
+            .map(|rows| rows.into_iter().map(python_index::matches).collect()).map_err(error)
+    }
+
     /// Search a query batch with shared or per-query metadata filters. Queries
     /// retain input order; exclude_indices contains original corpus IDs. Each
     /// active query has bounded I/O buffers and a top-k heap, with O(queries*k)
