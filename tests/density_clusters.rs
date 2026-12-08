@@ -1,4 +1,4 @@
-use fast_vector_similarity::{dbscan_file, SimilarityIndex, SimilarityMeasure};
+use fast_vector_similarity::{dbscan_file, dbscan_file_many, SimilarityIndex, SimilarityMeasure};
 use ndarray::{array, Array2};
 use std::{fs, io, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
 
@@ -69,6 +69,8 @@ fn ambiguous_borders_choose_the_component_with_the_smallest_core_id() {
     for block in [1, 2, 3, 12] {
         assert_eq!(dbscan_file(&file.0, 0.1, 4, Some(0), block).unwrap(),
             [0, 1, 1, 1, 0, 0, 0, 1, 0, -1]);
+        assert_eq!(dbscan_file_many(&file.0, &[0.1, 2.0, 0.1], 4, Some(0), block).unwrap(),
+            [vec![0, 1, 1, 1, 0, 0, 0, 1, 0, -1], vec![-1; 10], vec![0, 1, 1, 1, 0, 0, 0, 1, 0, -1]]);
         assert_eq!(dbscan_file(&file.0, 0.1, 1, None, block).unwrap(),
             [0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     }
@@ -103,7 +105,10 @@ fn sampled_metrics_replay_global_pair_seeds_across_scans() {
         SimilarityMeasure::JensenShannonDependencyMeasure] {
         let rows = Array2::from_shape_fn((5, 1013), |(r,c)| ((c*c + (r+4)*c + 17*r) % (101+2*r)) as f64);
         let dense = file.save(rows, measure).pairwise_similarity(Some(u64::MAX));
-        for threshold in [dense[(0, 3)], dense[(1, 4)]] {
+        let cutoffs = [dense[(0, 3)], dense[(1, 4)]];
+        let expected: Vec<_> = cutoffs.iter().map(|&t| dense_dbscan(&dense, t, 3)).collect();
+        assert_eq!(dbscan_file_many(&file.0, &cutoffs, 3, Some(u64::MAX), 3).unwrap(), expected);
+        for threshold in cutoffs {
             assert!(threshold.is_finite());
             let expected = dense_dbscan(&dense, threshold, 3);
             for block in [1, 3] {
@@ -151,4 +156,39 @@ fn oversized_header_does_not_reserve_labels_before_checksum_validation() {
     bytes[end..].copy_from_slice(&hash.to_le_bytes());
     fs::write(&file.0, bytes).unwrap();
     assert_eq!(dbscan_file(&file.0, 0., 1, None, 128).unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+}
+
+#[test]
+fn cutoff_sweep_matches_dense_for_every_metric_and_preserves_input_order() {
+    let path = TempFile::new();
+    for metric in SimilarityMeasure::ALL {
+        let rows = Array2::from_shape_fn((8, 31), |(r, c)| {
+            if r == 7 { 0. } else { ((r * c + 3 * c * c + r) % 17) as f64 }
+        });
+        let dense = path.save(rows, metric).pairwise_similarity(Some(41));
+        let cutoffs = [1.1, -0.5, 0.45, -0.5, 0.0];
+        for samples in [1, 3, 9] {
+            let expected: Vec<_> = cutoffs.iter()
+                .map(|&minimum| dense_dbscan(&dense, minimum, samples)).collect();
+            for block in [2, 9] {
+                assert_eq!(dbscan_file_many(&path.0, &cutoffs, samples, Some(41), block).unwrap(),
+                    expected, "{metric:?}, samples={samples}, block={block}");
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_sweep_fails_before_open_and_impossible_density_still_validates() {
+    let path = TempFile::new();
+    for cutoffs in [&[][..], &[0., f64::NAN], &[f64::INFINITY]] {
+        assert_eq!(dbscan_file_many(&path.0, cutoffs, 3, None, 8).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput);
+    }
+    path.save(Array2::zeros((2, 3)), SimilarityMeasure::CosineSimilarity);
+    let mut bytes = fs::read(&path.0).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path.0, bytes).unwrap();
+    assert_eq!(dbscan_file_many(&path.0, &[1., 0.5], 3, None, 8).unwrap_err().kind(),
+        io::ErrorKind::InvalidData);
 }

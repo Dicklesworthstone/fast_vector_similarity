@@ -24,7 +24,7 @@ pub use score_file::{ScoreFileTiles, ScoreFileTopK};
 
 #[path = "density_clusters.rs"]
 mod density_clusters;
-pub use density_clusters::dbscan_file;
+pub use density_clusters::{dbscan_file, dbscan_file_many};
 
 #[path = "silhouette.rs"]
 mod silhouette;

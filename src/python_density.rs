@@ -30,3 +30,22 @@ pub(crate) fn dbscan_file(
     let path = python_index::snapshot_path(py, path)?;
     py.allow_threads(|| crate::dbscan_file(path, threshold, min_samples.0, seed, rows)).map_err(score_error)
 }
+
+/// Run exact DBSCAN for several similarity cutoffs with shared score tiles.
+/// min_scores must be a nonempty sequence of finite numbers. Each returned
+/// list follows original row order, and the lists follow the cutoff order.
+/// All cutoffs share the same pair scores, including for sampled measures.
+#[pyfunction]
+#[pyo3(signature = (path, min_scores, min_samples=MinSamples(5), *, seed=None, block_rows=None))]
+#[pyo3(text_signature = "(path, min_scores, min_samples=5, *, seed=None, block_rows=None)")]
+pub(crate) fn dbscan_file_many(
+    py: Python<'_>, path: &PyAny, min_scores: &PyAny, min_samples: MinSamples,
+    seed: Option<&PyAny>, block_rows: Option<&PyAny>,
+) -> PyResult<Vec<Vec<isize>>> {
+    let cutoffs = python_index::vector(py, min_scores, "min_scores")?.into_raw_vec();
+    let rows = self::block_rows(block_rows, "block_rows")?;
+    let seed = python_stats::seed(seed)?;
+    let path = python_index::snapshot_path(py, path)?;
+    py.allow_threads(|| crate::dbscan_file_many(path, &cutoffs, min_samples.0, seed, rows))
+        .map_err(score_error)
+}

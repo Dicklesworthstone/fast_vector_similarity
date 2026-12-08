@@ -1211,6 +1211,12 @@ the pinned snapshot to resolve core membership and border assignments without
 storing all matching edges. Reuse a seed for repeatable sampled similarities.
 Rust exposes `dbscan_file` with the same threshold and labeling rules.
 
+To compare several cutoffs, pass them together to `dbscan_file_many`.
+For example, `fvs.dbscan_file_many("embeddings.fvs", [0.85, 0.9, 0.95], 5, seed=42)`
+returns three label lists in cutoff order. All cutoffs share one seed and at
+most three scoring passes. Each cutoff keeps its own clustering state, so
+memory for that state and the labels scales with rows times cutoffs.
+
 ### Evaluating a clustering from a saved index
 
 `silhouette_score_file` gives the mean silhouette for cluster labels in snapshot
