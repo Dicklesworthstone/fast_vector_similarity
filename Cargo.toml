@@ -5,12 +5,16 @@ edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[features]
+default = ["python"]
+python = ["dep:pyo3"]
+
 [dependencies]
 ndarray = { version = "0.15.6", features = ["rayon"] }
 rayon = "1.7.0"
 rand = "0.8.5"
 serde_json = { version = "1.0.105", features = ["float_roundtrip"] }
-pyo3 = { version = "0.19.2", features = ["extension-module"] }
+pyo3 = { version = "0.19.2", optional = true, features = ["extension-module"] }
 
 [lib]
 crate-type = ["cdylib", "rlib"]

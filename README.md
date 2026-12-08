@@ -70,7 +70,15 @@ including reproducible single-query and many-query scoring and ranking.
 
 ### Rust
 
-Add the library to your Rust project by including it in your `Cargo.toml` file.
+For a Rust-only dependency, disable the default `python` feature in your
+`Cargo.toml`. All Rust metrics, search indexes, and file APIs are available
+with this configuration. The default build also includes the PyO3 bindings
+used by maturin.
+
+```toml
+[dependencies]
+fast_vector_similarity = { git = "https://github.com/Dicklesworthstone/fast_vector_similarity", default-features = false }
+```
 
 ### Python
 
