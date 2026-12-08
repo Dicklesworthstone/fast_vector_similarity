@@ -4,7 +4,7 @@ use super::{
     create_temporary, hash_bytes, index_payload, write_header, write_records, Encoder, HASH_OFFSET,
     HEADER_BYTES,
 };
-use crate::{SimilarityIndex, SimilarityMeasure};
+use crate::{SimilarityIndex, SimilarityIndexReader, SimilarityMeasure};
 use ndarray::Array2;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -129,6 +129,42 @@ impl SimilarityIndexWriter {
         self.rows = rows;
         self.payload = payload;
         Ok(())
+    }
+
+    /// Append a complete saved shard in bounded prepared blocks. The source
+    /// snapshot is opened once and must remain immutable while it is read.
+    /// A late source error (including checksum or trailing data) rolls back
+    /// the entire shard. Earlier appends remain available for a retry.
+    /// An output or rollback I/O failure abandons the unpublished writer.
+    pub fn add_file(&mut self, path: impl AsRef<Path>, chunk_rows: usize) -> io::Result<()> {
+        self.ensure_open()?;
+        let mut reader = SimilarityIndexReader::open(path, chunk_rows)?;
+        let total = self.validate_append(reader.total_rows(), reader.dimensions(), reader.measure())?;
+        // These representations have no per-row bytes at zero width. A valid
+        // snapshot can describe billions of such rows with just its header.
+        if self.dimensions == 0 && matches!(self.measure,
+            SimilarityMeasure::KendallTau | SimilarityMeasure::DistanceCorrelation |
+            SimilarityMeasure::ApproximateDistanceCorrelation | SimilarityMeasure::HoeffdingD)
+        {
+            reader.finish()?;
+            self.rows = total;
+            return Ok(());
+        }
+
+        let (prior_rows, prior_payload) = (self.rows, self.payload);
+        let result = reader.try_for_each(|chunk| self.add_index(&chunk?.1));
+        if result.is_err() && !self.is_closed() && self.rows != prior_rows {
+            // add_index flushes its buffer before advancing these counters.
+            let offset = HEADER_BYTES + prior_payload;
+            let file = self.file.as_mut().expect("open writer has a file");
+            if let Err(error) = file.set_len(offset).and_then(|()| file.seek(SeekFrom::Start(offset))) {
+                self.poison();
+                return Err(error);
+            }
+            self.rows = prior_rows;
+            self.payload = prior_payload;
+        }
+        result
     }
 
     /// Complete and atomically publish the snapshot.

@@ -2292,6 +2292,19 @@ the resulting bytes match a snapshot saved from one complete index. The output
 uses the existing format and works with `load`, `read_from`, and streamed
 `add_file` searches.
 
+Use `writer.add_file(path, chunk_rows=4096)` to combine saved shards or extend
+a saved corpus. Each shard is decoded in bounded blocks and checked through its
+checksum and end of file. A bad shard rolls back that entire call, so you can
+retry it while keeping earlier accepted rows. Rust provides the same operation
+as `SimilarityIndexWriter::add_file(path, chunk_rows)`.
+
+```python
+with fvs.SimilarityIndexWriter("combined.fvs", dimensions=768) as writer:
+    for shard in ordered_shard_paths:
+        writer.add_file(shard, chunk_rows=512)
+    writer.add_block(latest_embeddings)
+```
+
 The writer holds bounded I/O buffers plus the current block and its preparation;
 it retains no previous blocks. Because the final row count and histogram payload
 size may be unknown initially, `finish()` fills the final header and makes one

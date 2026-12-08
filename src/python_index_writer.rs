@@ -85,6 +85,16 @@ impl PySimilarityIndexWriter {
             .map_err(writer_error)
     }
 
+    /// Append one complete saved shard. A malformed shard consumes no rows
+    /// and may be retried without replaying previously accepted inputs.
+    #[pyo3(signature = (path, chunk_rows=None))]
+    fn add_file(&mut self, py: Python<'_>, path: &PyAny, chunk_rows: Option<&PyAny>) -> PyResult<()> {
+        require_open(&self.inner)?;
+        let chunk_rows = python_index::optional_index(chunk_rows, "chunk_rows")?.unwrap_or(4096);
+        let path = python_index::snapshot_path(py, path)?;
+        py.allow_threads(|| self.inner.add_file(path, chunk_rows)).map_err(writer_error)
+    }
+
     /// Finalize counts and checksum, sync, and atomically publish the file.
     ///
     /// Finalization makes a bounded sequential pass over the temporary file;

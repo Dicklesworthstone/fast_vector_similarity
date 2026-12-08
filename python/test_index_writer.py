@@ -36,6 +36,49 @@ def fixture(rows=13, dimensions=31):
 
 
 class IndexWriterTests(unittest.TestCase):
+    def test_add_file_is_transactional_and_preserves_every_representation(self):
+        rows = fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "merged.fvs"
+            shard = Path(directory) / "incoming.fvs"
+            for measure in MEASURES:
+                with self.subTest(measure=measure):
+                    expected = fvs.SimilarityIndex(rows, measure)
+                    saved = fvs.SimilarityIndex(rows[2:], measure).to_bytes()
+                    with fvs.SimilarityIndexWriter(output, 31, measure) as writer:
+                        writer.add_block(rows[:2])
+                        # Both errors occur after several chunks were written.
+                        for invalid in (saved[:-1], saved + b"trailing"):
+                            shard.write_bytes(invalid)
+                            with self.assertRaises(ValueError):
+                                writer.add_file(shard, chunk_rows=2)
+                            self.assertEqual(writer.rows_written, 2)
+                            self.assertFalse(writer.closed)
+                        shard.write_bytes(saved)
+                        writer.add_file(os.fsencode(shard), chunk_rows=2)
+                    self.assertEqual(output.read_bytes(), expected.to_bytes())
+
+    def test_add_file_validates_empty_and_zero_width_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "merged.fvs"
+            shard = Path(directory) / "incoming.fvs"
+            for measure in MEASURES:
+                with self.subTest(measure=measure):
+                    expected = fvs.SimilarityIndex([[], [], []], measure)
+                    expected.save(shard)
+                    with fvs.SimilarityIndexWriter(output, 0, measure) as writer:
+                        writer.add_file(shard, chunk_rows=1)
+                        self.assertEqual(writer.rows_written, 3)
+                        fvs.SimilarityIndex([], measure, dimensions=2).save(shard)
+                        with self.assertRaises(ValueError):
+                            writer.add_file(shard)
+                        fvs.SimilarityIndex([], measure, dimensions=0).save(shard)
+                        shard.write_bytes(shard.read_bytes()[:-1])
+                        with self.assertRaises(ValueError):
+                            writer.add_file(shard)
+                        self.assertEqual(writer.rows_written, 3)
+                    self.assertEqual(output.read_bytes(), expected.to_bytes())
+
     def test_every_metric_mixes_raw_and_restored_blocks_into_identical_snapshot(self):
         rows = fixture()
         queries = [rows[0], rows[8], rows[4]]
