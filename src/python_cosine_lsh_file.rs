@@ -123,6 +123,29 @@ impl PyCosineLshFileIndex {
         false
     }
 
+    /// Return the probed original row IDs as a reusable CandidateSelection.
+    #[pyo3(signature = (query, *, probes_per_table=None))]
+    fn candidates(&self, py: Python<'_>, query: &PyAny, probes_per_table: Option<&PyAny>)
+        -> PyResult<python_index::PyCandidateSelection> {
+        let index = self.require_open()?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        let query = python_index::vector(py, query, "query")?;
+        py.allow_threads(|| index.candidates(&query, probes))
+            .map(python_index::PyCandidateSelection::from_inner).map_err(error)
+    }
+
+    /// Return one reusable CandidateSelection per query, in input order.
+    #[pyo3(signature = (queries, *, probes_per_table=None))]
+    fn candidates_many(&self, py: Python<'_>, queries: &PyAny, probes_per_table: Option<&PyAny>)
+        -> PyResult<Vec<python_index::PyCandidateSelection>> {
+        let index = self.require_open()?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        let queries = python_index::matrix(py, queries, "queries", Some(self.dimensions))?;
+        py.allow_threads(|| index.candidates_many(&queries, probes))
+            .map(|rows| rows.into_iter().map(python_index::PyCandidateSelection::from_inner).collect())
+            .map_err(error)
+    }
+
     /// Return exact cosine scores for the approximate retrieved set, ordered
     /// by descending score and then original row ID. Candidate filters apply
     /// before bounded ranking. No full corpus or candidate union is loaded.

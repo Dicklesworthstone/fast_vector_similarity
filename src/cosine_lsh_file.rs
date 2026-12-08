@@ -5,7 +5,7 @@ use super::{CosineLshError, Table, MAX_BITS, MAX_COEFFICIENTS, MAX_PROBES_PER_TA
 use crate::cosine::PreparedCosine;
 use crate::index::{persistence, Corpus};
 use crate::search::{retain_best, sorted_matches, validate_dimensions, validate_many_exclusions, QueryScorer, RankedMatch};
-use crate::{SearchError, SearchOptions, SimilarityMatch, SimilarityMeasure};
+use crate::{CandidateSelection, SearchError, SearchOptions, SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2, ArrayView1, Axis};
 use rayon::prelude::*;
 use std::cmp::Reverse;
@@ -407,6 +407,48 @@ impl CosineLshFileIndex {
             return Err(input(CosineLshError::InvalidProbeCount { probes, maximum }));
         }
         Ok(())
+    }
+
+    /// Return the sorted, unique corpus IDs in the probed buckets. This reads
+    /// postings from the pinned index without reading or scoring candidate
+    /// vectors. An undefined query yields an empty selection. Output storage
+    /// is proportional to the number of retrieved IDs.
+    pub fn candidates(&self, query: &Array1<f64>, probes_per_table: usize) -> io::Result<CandidateSelection> {
+        self.validate_query(query.len(), probes_per_table)?;
+        self.check_source()?;
+        let selected = self.candidates_for_row(query.view(), probes_per_table)?;
+        self.check_source()?;
+        Ok(selected)
+    }
+
+    /// Retrieve a selection for each query in input order. Limit the input
+    /// batch when the combined shortlists are large. The complete batch is
+    /// returned only after all posting reads and the source check succeed.
+    pub fn candidates_many(
+        &self, queries: &Array2<f64>, probes_per_table: usize,
+    ) -> io::Result<Vec<CandidateSelection>> {
+        self.validate_query(queries.ncols(), probes_per_table)?;
+        self.check_source()?;
+        let selections = queries.axis_iter(Axis(0)).into_par_iter()
+            .map(|row| self.candidates_for_row(row, probes_per_table))
+            .collect::<io::Result<Vec<_>>>()?;
+        self.check_source()?;
+        Ok(selections)
+    }
+
+    fn candidates_for_row(&self, query: ArrayView1<'_, f64>, probes: usize) -> io::Result<CandidateSelection> {
+        let mut ids = Vec::new();
+        if self.valid_rows != 0 {
+            let scorer = QueryScorer::from_owned(query.to_owned(), SimilarityMeasure::CosineSimilarity, None);
+            if let Some(scaled) = scorer.cosine_coordinates() {
+                let mut postings = BucketUnion::new(self, scaled, probes, SearchOptions::default(), None)?;
+                while let Some(row) = postings.next_row()? {
+                    ids.try_reserve(1).map_err(allocation)?;
+                    ids.push(row);
+                }
+            }
+        }
+        CandidateSelection::new(self.len(), ids).map_err(input)
     }
 
     /// Rank retrieved original rows by their exact saved cosine scores.

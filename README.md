@@ -1795,6 +1795,37 @@ Rust exposes `CosineLshFileIndex::open`, `top_k`, `top_k_filtered`,
 or detected changes use `InvalidData` or an I/O error. Dropping the object
 releases the pinned file.
 
+#### Reranking against a second saved index
+
+When the scoring corpus also exceeds memory, use `CosineLshFileIndex.candidates`
+or `candidates_many` to retrieve original candidate IDs from disk. Pass the
+resulting selections to `ScoreFileTopK` to rank those IDs with any supported
+measure. The angular index and the target candidate snapshot must have
+identical row IDs and order. The target query and candidate snapshots must use
+the same target measure.
+
+```python
+# query_batch contains the raw embeddings for the contiguous saved query
+# rows beginning at start. Both prepared .fvs files here use Pearson.
+with fvs.CosineLshFileIndex("embeddings.fvslsh") as angular:
+    selections = angular.candidates_many(query_batch, probes_per_table=8)
+with fvs.ScoreFileTopK(
+    "pearson_queries.fvs", "pearson_candidates.fvs", 10, seed=42,
+    start_row=start, stop_row=start + len(query_batch),
+    candidate_indices_by_query=selections,
+) as search:
+    for first_query, matches in search:
+        stage_results(first_query, matches)
+```
+
+The angular search reads posting IDs without scoring the corpus vectors.
+Each returned selection owns its sorted, unique IDs and remains usable after
+closing the angular file. Memory for the results grows with the total IDs in
+one query batch. The scoring pass reads the saved target corpus sequentially,
+validates both target snapshots, and evaluates only shortlisted pairs. A
+smaller probe budget can leave true target-metric neighbors outside the lists.
+Rust exposes the same `candidates` and `candidates_many` methods.
+
 #### Exporting neighbor graph rows from a saved ANN index
 
 `pairwise_top_k_rows` uses the saved embeddings as queries. Request a
