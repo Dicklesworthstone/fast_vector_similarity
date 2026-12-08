@@ -1310,9 +1310,11 @@ in-place changes. Input memory stays bounded by the source block size, plus
 O(n + m + block_rows × cluster_count) label, selection, and accumulation
 storage and metric preparation. Candidate data is reread for each source block
 containing selected rows; storage bandwidth can therefore remain significant
-even when pair scoring is greatly reduced. Rust exposes
-`silhouette_samples_file_selected(path, labels, sample_indices, seed, block_rows)`;
-average its returned coefficients for a selected mean.
+even when pair scoring is greatly reduced. Rust returns the selected mean from
+`silhouette_score_file_selected(path, labels, sample_indices, seed, block_rows)`.
+It averages the distinct anchors' coefficients in requested order, including
+each repeated ID. Use `silhouette_samples_file_selected` with the same arguments
+to obtain one coefficient per requested occurrence.
 
 For model selection, pass the same `sample_indices` to `silhouette_scores_file`:
 

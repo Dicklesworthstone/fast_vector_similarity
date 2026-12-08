@@ -1,5 +1,6 @@
 use fast_vector_similarity::{
-    silhouette_samples_file, silhouette_samples_file_selected, SimilarityIndex, SimilarityMeasure,
+    silhouette_samples_file, silhouette_samples_file_selected, silhouette_score_file_selected,
+    SimilarityIndex, SimilarityMeasure,
 };
 use ndarray::{array, s, Array2};
 use std::io;
@@ -83,6 +84,25 @@ fn anchors_use_complete_cluster_populations_and_preserve_request_order_and_dupli
 }
 
 #[test]
+fn selected_scalar_mean_reduces_in_request_order_and_weights_duplicates() {
+    let rows = Array2::from_shape_fn((6, 41), |(r, c)| {
+        ((c * c + (r + 2) * c + 3 * r) % (31 + r)) as f64
+    });
+    let saved = SavedIndex::new(rows, SimilarityMeasure::PearsonCorrelation);
+    let labels = [0, 0, 1, 2, 2, 0];
+    let full = silhouette_samples_file(&saved.0, &labels, Some(219), 3).unwrap();
+    for rows in [&[5, 0, 2, 5][..], &[2][..], &[0, 5, 5, 2][..]] {
+        let expected = rows.iter().fold(0.0, |sum, &row| sum + full[row]) / rows.len() as f64;
+        for block_rows in [1, 2, 8] {
+            let mean = silhouette_score_file_selected(&saved.0, &labels, rows, Some(219), block_rows).unwrap();
+            assert_eq!(mean.to_bits(), expected.to_bits());
+        }
+    }
+    assert_eq!(silhouette_score_file_selected(&saved.0, &labels, &[], Some(219), 3)
+        .unwrap_err().kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
 fn singleton_clusters_zero_distances_and_worker_counts_keep_exact_coefficients() {
     let saved = SavedIndex::new(array![[1., 0.], [2., 0.], [3., 0.], [4., 0.], [5., 0.]], SimilarityMeasure::CosineSimilarity);
     let labels = [0, 0, 1, 2, 2];
@@ -146,6 +166,8 @@ fn unselected_rows_and_empty_selections_still_require_complete_snapshot_validati
         corrupt[last] ^= 1;
         std::fs::write(&saved.0, &corrupt).unwrap();
         assert_eq!(silhouette_samples_file_selected(&saved.0, &labels, selected, Some(4), 2)
+            .unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(silhouette_score_file_selected(&saved.0, &labels, selected, Some(4), 2)
             .unwrap_err().kind(), io::ErrorKind::InvalidData);
         let mut trailing = bytes.clone();
         trailing.push(0);

@@ -34,6 +34,10 @@ class SampledSilhouetteTests(unittest.TestCase):
             self.save(metric)
             full = fvs.silhouette_samples_file(self.path, self.labels, block_rows=3, seed=219)
             expected = [full[i] for i in selected]
+            # Match the requested-order Rust reduction across Python versions.
+            expected_total = 0.0
+            for coefficient in expected:
+                expected_total += coefficient
             for block in (1, 2, 8):
                 with self.subTest(metric=metric, block=block):
                     actual = fvs.silhouette_samples_file(
@@ -41,7 +45,7 @@ class SampledSilhouetteTests(unittest.TestCase):
                     self.assertEqual([x.hex() for x in actual], [x.hex() for x in expected])
                     mean = fvs.silhouette_score_file(
                         self.path, self.labels, sample_indices=selected, block_rows=block, seed=219)
-                    self.assertEqual(mean, sum(expected) / len(expected))
+                    self.assertEqual(mean, expected_total / len(expected))
             self.assertEqual(fvs.silhouette_samples_file(
                 self.path, self.labels, seed=219, sample_indices=None), full)
             self.assertEqual(fvs.silhouette_score_file(

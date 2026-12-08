@@ -34,16 +34,28 @@ pub fn silhouette_samples_file_selected(
     path: impl AsRef<Path>, labels: &[usize], sample_indices: &[usize],
     seed: Option<u64>, block_rows: usize,
 ) -> io::Result<Vec<f64>> {
-    let (mut source, groups, selected) = prepare_selection(
-        path.as_ref(), [labels], sample_indices, block_rows,
-    )?;
-    let scores = selected_from_source(
-        &mut source, &groups, &selected, seed.unwrap_or_else(rand::random), block_rows,
-    )?;
+    let (selected, scores) = selected_coefficients(path.as_ref(), [labels], sample_indices, seed, block_rows)?;
     let mut output = Vec::new();
     output.try_reserve_exact(sample_indices.len()).map_err(allocation)?;
     output.extend(selected.positions.iter().map(|&row| scores[row]));
     Ok(output)
+}
+
+const EMPTY_MEAN: &str = "sample_indices must contain at least one row for a mean silhouette";
+
+/// Mean silhouette for selected original rows, comparing each distinct row with
+/// the complete corpus once. Repeated IDs count repeatedly in the requested
+/// summation order. Only one coefficient per distinct anchor is retained.
+/// An empty selection fails after validating the labels and complete snapshot.
+pub fn silhouette_score_file_selected(
+    path: impl AsRef<Path>, labels: &[usize], sample_indices: &[usize],
+    seed: Option<u64>, block_rows: usize,
+) -> io::Result<f64> {
+    let (selected, scores) = selected_coefficients(path.as_ref(), [labels], sample_indices, seed, block_rows)?;
+    if selected.positions.is_empty() {
+        return Err(label_error(EMPTY_MEAN));
+    }
+    Ok(selected.mean(&scores))
 }
 
 /// Compare clusterings using exact silhouettes for the same selected rows.
@@ -75,21 +87,15 @@ pub fn silhouette_scores_file_selected<L: AsRef<[usize]>>(
 ) -> io::Result<Vec<f64>> {
     validate_block_rows(block_rows)?;
     if sample_indices.is_empty() {
-        return Err(label_error("sample_indices must contain at least one row for a mean silhouette"));
+        return Err(label_error(EMPTY_MEAN));
     }
-    let (mut source, groups, selected) = prepare_selection(
-        path.as_ref(), labelings.iter().map(AsRef::as_ref), sample_indices, block_rows,
-    )?;
-    let scores = selected_from_source(
-        &mut source, &groups, &selected, seed.unwrap_or_else(rand::random), block_rows,
+    let (selected, scores) = selected_coefficients(
+        path.as_ref(), labelings.iter().map(AsRef::as_ref), sample_indices, seed, block_rows,
     )?;
     let mut means = Vec::new();
-    means.try_reserve_exact(groups.len()).map_err(allocation)?;
+    means.try_reserve_exact(labelings.len()).map_err(allocation)?;
     for coefficients in scores.chunks_exact(selected.rows.len()) {
-        // Sum in the caller's requested order, retaining duplicate weights and
-        // the exact single-labeling mean even for cancellation-sensitive data.
-        let sum: f64 = selected.positions.iter().map(|&row| coefficients[row]).sum();
-        means.push(sum / sample_indices.len() as f64);
+        means.push(selected.mean(coefficients));
     }
     Ok(means)
 }
@@ -102,6 +108,14 @@ struct Selection {
 }
 
 impl Selection {
+    // Replay the caller's order rather than multiplying each score by its
+    // frequency: even mathematically equivalent regrouping can round differently.
+    fn mean(&self, coefficients: &[f64]) -> f64 {
+        debug_assert!(!self.positions.is_empty());
+        let sum: f64 = self.positions.iter().map(|&row| coefficients[row]).sum();
+        sum / self.positions.len() as f64
+    }
+
     fn new(sample_indices: &[usize], rows: usize) -> io::Result<Self> {
         if let Some(&row) = sample_indices.iter().find(|&&row| row >= rows) {
             return Err(label_error(&format!("sample row index {row} is out of bounds for {rows} rows")));
@@ -118,6 +132,17 @@ impl Selection {
         }));
         Ok(Self { rows: selected, positions })
     }
+}
+
+fn selected_coefficients<'a>(
+    path: &Path, labelings: impl IntoIterator<Item = &'a [usize]>, sample_indices: &[usize],
+    seed: Option<u64>, block_rows: usize,
+) -> io::Result<(Selection, Vec<f64>)> {
+    let (mut source, groups, selected) = prepare_selection(path, labelings, sample_indices, block_rows)?;
+    let scores = selected_from_source(
+        &mut source, &groups, &selected, seed.unwrap_or_else(rand::random), block_rows,
+    )?;
+    Ok((selected, scores))
 }
 
 fn prepare_selection<'a>(

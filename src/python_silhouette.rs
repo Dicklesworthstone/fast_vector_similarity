@@ -96,14 +96,7 @@ pub(crate) fn silhouette_score_file(
         .map(|value| python_index::row_indices(value, "sample_indices")).transpose()?;
     evaluate(py, index_path, labels, block_rows, seed, |path, labels, seed, rows| {
         match selected {
-            Some(indices) => {
-                let scores = crate::silhouette_samples_file_selected(path, labels, &indices, seed, rows)?;
-                if scores.is_empty() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                        "sample_indices must contain at least one row for a mean silhouette"));
-                }
-                Ok(scores.iter().sum::<f64>() / scores.len() as f64)
-            }
+            Some(indices) => crate::silhouette_score_file_selected(path, labels, &indices, seed, rows),
             None => crate::silhouette_score_file(path, labels, seed, rows),
         }
     })
