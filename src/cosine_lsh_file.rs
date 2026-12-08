@@ -29,6 +29,8 @@ const VALIDATION_BYTES: usize = 64 * 1024;
 
 #[path = "cosine_lsh_file_buckets.rs"]
 mod buckets;
+#[path = "cosine_lsh_file_rerank.rs"]
+mod rerank;
 use buckets::BucketUnion;
 
 fn invalid(message: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
@@ -603,14 +605,21 @@ impl CosineLshFileIndex {
                 let index = first + position;
                 let norm = row.decode_posting(position)?;
                 let score = score_pair(index, &row.values, norm);
-                if score.is_finite() && options.min_score.map_or(true, |minimum| score >= minimum) {
-                    if best.len() < k { best.try_reserve(1).map_err(allocation)?; }
-                    retain_best(&mut best, RankedMatch(SimilarityMatch { index, score }), k);
-                }
+                retain_score(&mut best, k, options.min_score, index, score)?;
             }
             let Some(start) = next else { break; };
             first = start;
         }
         Ok(sorted_matches(best))
     }
+}
+
+fn retain_score(
+    best: &mut BinaryHeap<RankedMatch>, k: usize, minimum: Option<f64>, index: usize, score: f64,
+) -> io::Result<()> {
+    if score.is_finite() && minimum.map_or(true, |threshold| score >= threshold) {
+        if best.len() < k { best.try_reserve(1).map_err(allocation)?; }
+        retain_best(best, RankedMatch(SimilarityMatch { index, score }), k);
+    }
+    Ok(())
 }

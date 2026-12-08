@@ -1700,6 +1700,13 @@ and `os.PathLike` paths are accepted. LSH snapshots use a separate `FVSLSH`
 format: restore them with `CosineLshIndex`, while ordinary `.fvs` prepared-corpus
 snapshots continue to use `CosineIndex` or `SimilarityIndex`.
 
+An open `CosineLshFileIndex` also supports `top_k_reranked` and
+`top_k_reranked_many`. Pass an aligned, in-memory prepared scoring index
+with the same row order and dimensions. The file supplies candidate IDs from
+its angular buckets. The scoring index applies its own metric and threshold
+to those IDs. Only the scoring index needs to fit in RAM. Rows outside the
+retrieved buckets are omitted.
+
 #### Building an ANN index larger than memory
 
 Use `CosineLshFileIndex.build_from_file` to turn a saved prepared cosine corpus
