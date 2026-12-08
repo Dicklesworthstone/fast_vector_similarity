@@ -12,6 +12,7 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 use std::{error::Error, fmt};
 
 const BATCH_STREAM: u64 = 0x4241_5443_485f_524f;
@@ -86,11 +87,12 @@ impl Error for SearchError {}
 /// An empty selection means no candidates, unlike an absent selection. The
 /// recorded corpus length prevents accidental reuse with a different row count.
 /// Selections may be shared by concurrent searches and by different indexes
-/// with the same row numbering and length.
+/// with the same row numbering and length. Cloning a selection shares its
+/// immutable row IDs and takes constant time and space.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CandidateSelection {
     corpus_len: usize,
-    indices: Vec<usize>,
+    indices: Arc<Vec<usize>>,
 }
 
 impl CandidateSelection {
@@ -110,7 +112,7 @@ impl CandidateSelection {
         indices.dedup();
         Ok(Self {
             corpus_len,
-            indices,
+            indices: Arc::new(indices),
         })
     }
 

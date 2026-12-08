@@ -65,3 +65,16 @@ class FileShortlists(unittest.TestCase):
         self.assertTrue(scan.closed)
         self.assertFalse(scan.validated)
         self.assertEqual(list(scan), [])
+
+    def test_repeated_native_selection_outlives_its_python_owner(self):
+        index = fvs.SimilarityIndex(self.rows, "cosine_similarity")
+        index.save(self.path)
+        shared = fvs.CandidateSelection([6, 0, 3], corpus_size=len(self.rows))
+        lists = [shared, shared, [], shared]
+        expected = [index.top_k(query, 2, candidate_indices=selection)
+                    for query, selection in zip(self.rows[1:5], lists)]
+        with fvs.ScoreFileTopK(self.path, self.path, 2, start_row=1, stop_row=5,
+                               query_block_rows=2, candidate_block_rows=2,
+                               candidate_indices_by_query=lists) as scan:
+            del lists, shared
+            self.assertEqual([row for _, batch in scan for row in batch], expected)

@@ -520,3 +520,14 @@ fn query_specific_filters_validate_every_row_before_empty_results() {
     assert!(index.top_k_many_with_options(&Array2::zeros((0, 3)), 0, None, &[], None).is_err());
     assert!(index.top_k_many_with_options(&Array2::zeros((0, 2)), 0, None, &[], None).unwrap().is_empty());
 }
+
+#[test]
+fn cloned_selections_share_immutable_ids_after_the_original_is_dropped() {
+    let selection = CandidateSelection::new(10, [8, 3, 8, 4]).unwrap();
+    let clone = selection.clone();
+    assert_eq!(selection.indices().as_ptr(), clone.indices().as_ptr());
+    drop(selection);
+    assert_eq!(clone.indices(), &[3, 4, 8]);
+    assert_eq!(clone, CandidateSelection::new(10, [3, 4, 8]).unwrap());
+    assert_ne!(clone, CandidateSelection::new(11, [3, 4, 8]).unwrap());
+}
