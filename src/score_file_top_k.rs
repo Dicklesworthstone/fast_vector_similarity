@@ -26,6 +26,7 @@ pub struct ScoreFileTopK {
     k: usize,
     min_score: Option<f64>,
     selection: Option<CandidateSelection>,
+    query_selections: Option<Vec<Option<CandidateSelection>>>,
     exclude_index: Option<usize>,
     exclude_self: bool,
 }
@@ -113,7 +114,7 @@ impl ScoreFileTopK {
         )?;
         let rows = super::super::pinned::query_row_range(rows, scan.query_rows())?;
         let mut search = Self {
-            scan, rows, k, min_score: None, selection: None, exclude_index: None, exclude_self: false,
+            scan, rows, k, min_score: None, selection: None, query_selections: None, exclude_index: None, exclude_self: false,
         };
         search.configure_filters(options, exclude_self)?;
         Ok(search)
@@ -137,6 +138,39 @@ impl ScoreFileTopK {
         self.min_score = options.min_score;
         self.exclude_self = exclude_self;
         Ok(())
+    }
+
+    /// Rerank a different set of global candidate IDs for each selected query.
+    ///
+    /// Pass one entry per row of the requested query range, in order. `None`
+    /// searches every candidate and an empty selection returns no matches.
+    /// Selections must refer to the complete candidate corpus. A common
+    /// exclusion, self exclusion and minimum score still apply. This consumes
+    /// the lists and requires a newly opened iterator without a common selection.
+    /// Only shortlisted pairs are scored, but complete files still validate.
+    pub fn with_query_selections(
+        mut self,
+        selections: Vec<Option<CandidateSelection>>,
+    ) -> io::Result<Self> {
+        if self.is_closed() || self.scan.next_query_offset != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "query selections require a newly opened iterator"));
+        }
+        if self.selection.is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "supply either shared or per-query candidate selections"));
+        }
+        if selections.len() != self.rows.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!(
+                "expected one candidate selection per selected query row ({}); got {}",
+                self.rows.len(), selections.len(),
+            )));
+        }
+        for selection in selections.iter().flatten() {
+            SearchOptions { selection: Some(selection), ..Default::default() }
+                .validate(self.candidate_rows())
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        }
+        self.query_selections = Some(selections);
+        Ok(self)
     }
 
     pub fn query_rows(&self) -> usize { self.scan.query_rows() }
@@ -172,7 +206,20 @@ impl ScoreFileTopK {
         let offset = scan.next_query_offset;
         let limit = scan.query_block_rows.min(self.rows.end - offset);
         let query = scan.read_query_block(limit)?;
-        let k = self.k.min(self.selection.as_ref().map_or(scan.candidate_rows, CandidateSelection::len));
+        let batch_options = self.query_selections.as_ref().map(|selections| {
+            let first = offset - self.rows.start;
+            selections[first..first + query.len()].iter().map(|selection| SearchOptions {
+                selection: selection.as_ref(),
+                exclude_index: self.exclude_index,
+                min_score: self.min_score,
+            }).collect::<Vec<_>>()
+        });
+        let eligible = match &batch_options {
+            Some(options) => options.iter().map(|opt| opt.candidate_count(scan.candidate_rows))
+                .max().unwrap_or(0),
+            None => self.selection.as_ref().map_or(scan.candidate_rows, CandidateSelection::len),
+        };
+        let k = self.k.min(eligible);
         let matches = if k == 0 || scan.dimensions == 0 {
             let mut result = Vec::new();
             result.try_reserve_exact(query.len()).map_err(super::super::allocation)?;
@@ -193,6 +240,10 @@ impl ScoreFileTopK {
             while scan.candidates.is_some() {
                 let candidate_offset = scan.candidate_offset;
                 let candidates = scan.read_candidate_block()?;
+                if let Some(options) = &batch_options {
+                    search.rank_file_chunk_with_options(&candidates, options, exclusions.as_deref());
+                    continue;
+                }
                 // Only the current chunk's selected IDs are copied. Appending
                 // even an empty selection preserves global IDs and RNG streams.
                 let selection = self.selection.as_ref().map(|selection| {

@@ -637,6 +637,25 @@ impl StreamingTopKMany {
         self.add_filtered_rows(CandidateBlock::Prepared(index), options, exclude_indices)
     }
 
+    // The pinned file scan validates options against the complete snapshot
+    // before decoding. Use whole-file IDs and avoid copying each query's
+    // shortlist into a new selection for every candidate block.
+    pub(crate) fn rank_file_chunk_with_options(
+        &mut self,
+        chunk: &SimilarityIndex,
+        options: &[SearchOptions<'_>],
+        exclusions: Option<&[Option<usize>]>,
+    ) {
+        debug_assert_eq!(options.len(), self.len());
+        debug_assert_eq!(chunk.measure(), self.measure);
+        debug_assert_eq!(chunk.dimensions(), self.dimensions);
+        rank_shortlist_chunk(
+            &mut self.best, &self.scorers, self.k, CandidateBlock::Prepared(chunk),
+            self.measure, 0, self.rows_seen, options, exclusions, None,
+        );
+        self.rows_seen += chunk.len();
+    }
+
     fn validate_query_options(
         &self,
         rows: usize,

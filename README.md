@@ -2347,6 +2347,15 @@ the saved row order, dimensions, undefined rows, and cached preparation. The
 offset identifies each batch's rows in the complete file. A returned index owns
 its data and remains usable after the reader closes.
 
+To rerank saved query rows against separate shortlists, pass
+`candidate_indices_by_query` to `ScoreFileTopK`. Each entry refers to one
+query in the selected `start_row:stop_row` range. For example, with
+`start_row=50, stop_row=53, candidate_indices_by_query=[[18, 7], [], None]`,
+query 50 searches candidate IDs 18 and 7, query 51 gets no matches, and
+query 52 searches all candidates. Candidate IDs refer to the entire saved
+corpus. Only eligible pairs are scored. Both files still undergo validation.
+Partition large shortlist sets by query range to bound their memory use.
+
 For exact top-k retrieval across two saved indexes, `ScoreFileTopK` reads
 a batch of queries, scans the candidate file, and emits
 `(first_query_row, match_lists)`. Each list holds up to `k` pairs of global

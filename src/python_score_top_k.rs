@@ -2,6 +2,7 @@
 
 use crate::python_score_file::{block_rows, score_error};
 use crate::{python_index, python_stats, ScoreFileTopK, SearchOptions};
+use crate::python_index::BatchOptions;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -17,6 +18,10 @@ use pyo3::prelude::*;
 /// vectors at other IDs remain eligible. These filters combine with min_score.
 ///
 /// Query rows in [start_row, stop_row) use their original IDs for self exclusion.
+/// candidate_indices_by_query accepts one shortlist for each selected query row,
+/// starting at start_row. Each entry can be a sequence of IDs, CandidateSelection,
+/// or None for all candidates. An empty shortlist yields no matches. Use this
+/// in place of candidate_indices to rerank query-specific candidate sets.
 /// Filters never bypass validation of the complete candidate snapshot.
 /// An omitted seed is chosen once and exposed as seed so a run can be replayed.
 /// Keep output provisional until both input checksums and exact EOF validate.
@@ -30,7 +35,7 @@ pub(crate) struct PyScoreFileTopK {
 #[pymethods]
 impl PyScoreFileTopK {
     #[new]
-    #[pyo3(signature = (query_path, candidate_path, k, *, seed=None, query_block_rows=None, candidate_block_rows=None, min_score=None, start_row=None, stop_row=None, candidate_indices=None, exclude_index=None, exclude_self=false))]
+    #[pyo3(signature = (query_path, candidate_path, k, *, seed=None, query_block_rows=None, candidate_block_rows=None, min_score=None, start_row=None, stop_row=None, candidate_indices=None, exclude_index=None, exclude_self=false, candidate_indices_by_query=None))]
     fn new(
         py: Python<'_>,
         query_path: &PyAny,
@@ -45,6 +50,7 @@ impl PyScoreFileTopK {
         candidate_indices: Option<&PyAny>,
         exclude_index: Option<&PyAny>,
         exclude_self: bool,
+        candidate_indices_by_query: Option<&PyAny>,
     ) -> PyResult<Self> {
         let k = python_index::nonnegative_size(k, "k")?;
         let seed = python_stats::seed(seed)?;
@@ -64,11 +70,25 @@ impl PyScoreFileTopK {
                 query_path, candidate_path, k, seed, query_rows, candidate_rows, min_score, start..,
             ),
         }).map_err(score_error)?;
-        let selection = python_index::candidate_filter(candidate_indices, inner.candidate_rows())?;
-        let options = SearchOptions {
-            selection: selection.as_ref().map(|filter| filter.selection()), exclude_index, min_score,
-        };
-        py.allow_threads(|| inner.configure_filters(options, exclude_self)).map_err(score_error)?;
+        let inner = python_index::with_batch_options(
+            py, inner.candidate_rows(), inner.row_stop() - inner.row_start(),
+            candidate_indices, candidate_indices_by_query, None, None, None,
+            move |filters, _| {
+                let shared = match filters {
+                    BatchOptions::Shared(options) => options.selection,
+                    BatchOptions::PerQuery(_) => None,
+                };
+                inner.configure_filters(
+                    SearchOptions { selection: shared, exclude_index, min_score }, exclude_self,
+                )?;
+                match filters {
+                    BatchOptions::Shared(_) => Ok(inner),
+                    BatchOptions::PerQuery(options) => inner.with_query_selections(
+                        options.iter().map(|option| option.selection.cloned()).collect(),
+                    ),
+                }
+            },
+        )?.map_err(score_error)?;
         Ok(Self { inner })
     }
 
