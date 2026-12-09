@@ -49,3 +49,49 @@ pub(crate) fn connected_components_file(
     py.allow_threads(|| crate::connected_components_file(path, minimum, seed, rows))
         .map_err(score_error)
 }
+
+/// Immutable single-linkage forest built from a saved similarity index.
+#[pyclass(name = "SingleLinkageForest", module = "fast_vector_similarity", frozen)]
+pub(crate) struct PySingleLinkageForest {
+    inner: crate::SingleLinkageForest,
+}
+
+#[pymethods]
+impl PySingleLinkageForest {
+    /// Row count including isolated rows.
+    #[getter]
+    fn total_rows(&self) -> usize { self.inner.total_rows() }
+
+    /// Actual pairwise seed used during construction.
+    #[getter]
+    fn seed(&self) -> u64 { self.inner.seed() }
+
+    /// Forest edges as (row, column, similarity), ordered strongest first.
+    fn edges(&self) -> Vec<(usize, usize, f64)> {
+        self.inner.edges().iter().map(|e| (e.row, e.column, e.score)).collect()
+    }
+
+    /// Label the components linked at or above this finite score.
+    fn cut(&self, py: Python<'_>, min_score: &PyAny) -> PyResult<Vec<usize>> {
+        let score = python_index::minimum_score(Some(min_score))?
+            .ok_or_else(|| PyValueError::new_err("min_score must be a finite real number"))?;
+        py.allow_threads(|| self.inner.cut(score)).map_err(score_error)
+    }
+}
+
+/// Build a maximum spanning forest once, then cut it at any similarity score.
+/// Only finite distinct pairs participate. Ties favor smaller endpoint IDs.
+/// The snapshot can be removed after construction. Scores and cuts reproduce
+/// connected_components_file at the same seed and threshold.
+#[pyfunction]
+#[pyo3(signature = (index_path, *, seed=None, block_rows=None))]
+pub(crate) fn single_linkage_file(
+    py: Python<'_>, index_path: &PyAny, seed: Option<&PyAny>, block_rows: Option<&PyAny>,
+) -> PyResult<PySingleLinkageForest> {
+    let rows = self::block_rows(block_rows, "block_rows")?;
+    let seed = python_stats::seed(seed)?;
+    let path = python_index::snapshot_path(py, index_path)?;
+    py.allow_threads(|| crate::single_linkage_file(path, seed, rows))
+        .map(|inner| PySingleLinkageForest { inner })
+        .map_err(score_error)
+}

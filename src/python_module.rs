@@ -276,6 +276,8 @@ fn py_compute_batch_similarity_stats(py: Python, json_params: &str) -> PyResult<
 #[pymodule]
 fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(python_components::connected_components_file, m)?)?;
+    m.add_class::<python_components::PySingleLinkageForest>()?;
+    m.add_function(wrap_pyfunction!(python_components::single_linkage_file, m)?)?;
     m.add_function(wrap_pyfunction!(python_density::dbscan_file, m)?)?;
     m.add_function(wrap_pyfunction!(python_density::dbscan_file_many, m)?)?;
     m.add_class::<python_index::PyCandidateSelection>()?;

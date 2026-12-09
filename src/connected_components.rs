@@ -1,6 +1,6 @@
 //! Threshold graph components without retaining the complete corpus or graph.
 
-use super::{allocation, PairwiseFileEdges};
+use super::{allocation, PairwiseFileEdges, SimilarityEdge};
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
@@ -47,12 +47,12 @@ impl Components {
         Ok(node)
     }
 
-    fn connect(&mut self, row: usize, column: usize) -> io::Result<()> {
+    fn connect(&mut self, row: usize, column: usize) -> io::Result<bool> {
         let row = self.node(row)?;
         let column = self.node(column)?;
         let mut left = root(&mut self.nodes, row);
         let mut right = root(&mut self.nodes, column);
-        if left == right { return Ok(()); }
+        if left == right { return Ok(false); }
         // Keep tree balancing independent of the externally visible label.
         // Always attaching the larger original row ID to the smaller one
         // would allow long chains under an adversarial edge order.
@@ -65,7 +65,7 @@ impl Components {
         self.nodes[left].size = size;
         self.nodes[left].minimum = minimum;
         self.count -= 1;
-        Ok(())
+        Ok(true)
     }
 
     fn contains_every_row(&self, rows: usize) -> bool {
@@ -131,6 +131,103 @@ pub fn connected_components_file(
     }
     edges.finish()?;
     components.labels(rows)
+}
+
+/// Exact single-linkage clusters at every similarity cutoff in a saved corpus.
+/// The forest contains at most n-1 original pairs, ordered by decreasing
+/// similarity, then increasing (row, column). Undefined pairs are omitted.
+pub struct SingleLinkageForest {
+    rows: usize,
+    seed: u64,
+    edges: Vec<SimilarityEdge>,
+}
+
+impl SingleLinkageForest {
+    /// Number of original rows, including isolated rows.
+    pub fn total_rows(&self) -> usize { self.rows }
+
+    /// Seed used to score all pairs; an omitted seed is chosen once.
+    pub fn seed(&self) -> u64 { self.seed }
+
+    /// Canonical maximum spanning forest edges, strongest first.
+    pub fn edges(&self) -> &[SimilarityEdge] { &self.edges }
+
+    /// Label each row by the smallest ID in its inclusive threshold component.
+    /// This takes O(n) space and uses only the stored forest. Isolates label themselves.
+    pub fn cut(&self, min_score: f64) -> io::Result<Vec<usize>> {
+        if !min_score.is_finite() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "min_score must be finite"));
+        }
+        let mut components = Components::default();
+        for edge in &self.edges {
+            if edge.score < min_score { break; }
+            components.connect(edge.row, edge.column)?;
+        }
+        components.labels(self.rows)
+    }
+}
+
+// Discard cycle edges according to one total Kruskal order. Every rejected
+// edge already has a path of earlier edges between its endpoints. Adding
+// future edges cannot make that rejected edge necessary in this order.
+fn reduce_forest(edges: &mut Vec<SimilarityEdge>) -> io::Result<()> {
+    edges.sort_unstable_by(|a, b| {
+        // All input scores are finite. Numeric comparison treats signed zeros
+        // as equal, consistent with the inclusive threshold used by cut().
+        b.score.partial_cmp(&a.score).expect("finite edge scores")
+            .then_with(|| (a.row, a.column).cmp(&(b.row, b.column)))
+    });
+    let mut components = Components::default();
+    let mut retained = 0;
+    for position in 0..edges.len() {
+        let edge = edges[position];
+        if components.connect(edge.row, edge.column)? {
+            edges[retained] = edge;
+            retained += 1;
+        }
+    }
+    edges.truncate(retained);
+    Ok(())
+}
+
+/// Build the maximum spanning forest of the finite pairwise similarities.
+///
+/// This scores the canonical upper triangle using the same pair seeds as
+/// pairwise_similarity. Each time another batch of O(n) edges arrives,
+/// Kruskal reduction combines it with the retained forest. The final forest
+/// matches Kruskal over the full sorted graph, including deterministic ties,
+/// independent of tile sizes. Disconnected finite-score components remain
+/// separate at every cutoff. The saved file is pinned and validated before
+/// any result is returned; no file handle or candidate data is retained.
+///
+/// Pair scoring visits O(n²) cells. For E finite edges, sorting and filtering
+/// cost O(E log(n+1)) time, with O(n) auxiliary graph storage in addition to
+/// the bounded input blocks, score tile, and metric scratch.
+pub fn single_linkage_file(
+    path: impl AsRef<Path>,
+    seed: Option<u64>,
+    block_rows: usize,
+) -> io::Result<SingleLinkageForest> {
+    let mut scan = PairwiseFileEdges::open(path, f64::MIN, seed, block_rows, EDGE_CHUNK_SIZE)?;
+    let rows = scan.total_rows();
+    let seed = scan.seed();
+    let mut forest = Vec::new();
+    let mut added = 0usize;
+    for chunk in &mut scan {
+        let chunk = chunk?;
+        // Grow only from validated edge records, never allocate using a
+        // provisional row count from the snapshot header.
+        forest.try_reserve(chunk.len()).map_err(allocation)?;
+        added += chunk.len();
+        forest.extend(chunk);
+        if added >= rows {
+            reduce_forest(&mut forest)?;
+            added = 0;
+        }
+    }
+    scan.finish()?;
+    if added != 0 { reduce_forest(&mut forest)?; }
+    Ok(SingleLinkageForest { rows, seed, edges: forest })
 }
 
 #[cfg(test)]

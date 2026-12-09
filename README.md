@@ -928,6 +928,30 @@ with an `io::Result<Vec<usize>>` result and the same semantics.
 `dbscan_file(..., min_samples=1)` uses this same component scan, then remaps
 representative IDs to its usual consecutive cluster labels.
 
+#### Exploring single-linkage clusters across thresholds
+
+Build a single-linkage forest to try multiple similarity cutoffs on the same
+saved corpus. Each cut returns the smallest original row ID in each component,
+matching `connected_components_file` with the same seed. Rows with no finite
+neighbors remain isolated.
+
+```python
+forest = fvs.single_linkage_file("embeddings.fvs", seed=42, block_rows=128)
+loose = forest.cut(0.70)
+strict = forest.cut(0.93)
+# Each tuple gives the two original row IDs and the similarity joining them.
+links = forest.edges()
+```
+
+The build scores every distinct pair once in bounded tiles. It reduces batches
+of finite edges to a maximum spanning forest, retaining at most `n - 1` links
+at completion. Equal scores use ascending endpoint IDs, so the links reproduce
+across tile sizes. For `E` finite edges, forest construction adds
+O(E log(n + 1)) work and O(n) graph storage to pair scoring. After the
+snapshot validates, cuts use only the forest and require O(n) output and
+working storage. The source can then be closed or removed. Rust exposes
+`single_linkage_file(path, seed, block_rows)` and `SingleLinkageForest::cut`.
+
 #### Streaming complete similarity-threshold graphs
 
 `PairwiseFileEdges` emits **every** unordered pair whose finite similarity

@@ -52,7 +52,7 @@ pub use file_edges::{PairwiseFileEdges, SimilarityEdge};
 
 #[path = "connected_components.rs"]
 mod components;
-pub use components::connected_components_file;
+pub use components::{connected_components_file, single_linkage_file, SingleLinkageForest};
 
 #[path = "threshold_edges.rs"]
 mod threshold_edges;
