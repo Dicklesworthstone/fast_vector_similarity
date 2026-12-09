@@ -7,7 +7,7 @@ use pyo3::types::{PyBytes, PyDict, PyString};
 use std::io;
 use std::path::PathBuf;
 
-fn encode_labels(py: Python<'_>, labels: &PyAny) -> PyResult<Vec<usize>> {
+fn encode_labels<'py>(py: Python<'py>, labels: &PyAny) -> PyResult<(Vec<usize>, &'py PyDict)> {
     if labels.is_instance_of::<PyString>() || labels.is_instance_of::<PyBytes>() {
         return Err(PyValueError::new_err("labels must be a sequence of cluster labels"));
     }
@@ -46,7 +46,7 @@ fn encode_labels(py: Python<'_>, labels: &PyAny) -> PyResult<Vec<usize>> {
         };
         ids.push(id);
     }
-    Ok(ids)
+    Ok((ids, groups))
 }
 
 fn evaluate<T: Send>(
@@ -57,7 +57,7 @@ fn evaluate<T: Send>(
     let rows = block_rows(block_size, "block_rows")?;
     let seed = python_stats::seed(seed)?;
     let path = python_index::snapshot_path(py, index_path)?;
-    let ids = encode_labels(py, labels)?;
+    let (ids, _) = encode_labels(py, labels)?;
     py.allow_threads(|| compute(path, &ids, seed, rows)).map_err(score_error)
 }
 
@@ -121,9 +121,29 @@ pub(crate) fn silhouette_scores_file(
     let path = python_index::snapshot_path(py, index_path)?;
     let partitions = labelings.iter()
         .map_err(|_| PyValueError::new_err("labelings must contain one label sequence per clustering"))?
-        .map(|item| encode_labels(py, item?)).collect::<PyResult<Vec<_>>>()?;
+        .map(|item| encode_labels(py, item?).map(|(ids, _)| ids)).collect::<PyResult<Vec<_>>>()?;
     py.allow_threads(|| match selected {
         Some(indices) => crate::silhouette_scores_file_selected(path, &partitions, &indices, seed, rows),
         None => crate::silhouette_scores_file(path, &partitions, seed, rows),
     }).map_err(score_error)
+}
+
+/// Return a dictionary mapping each hashable cluster label to its medoid.
+/// The medoid minimizes total within-cluster distance; ties favor the lowest
+/// row ID. A singleton represents itself. Only within-cluster pairs are scored.
+#[pyfunction]
+#[pyo3(signature = (index_path, labels, *, seed=None, block_rows=None))]
+pub(crate) fn cluster_medoids_file(
+    py: Python<'_>, index_path: &PyAny, labels: &PyAny, seed: Option<&PyAny>, block_rows: Option<&PyAny>,
+) -> PyResult<PyObject> {
+    let rows = crate::python_score_file::block_rows(block_rows, "block_rows")?;
+    let seed = python_stats::seed(seed)?;
+    let path = python_index::snapshot_path(py, index_path)?;
+    let (ids, groups) = encode_labels(py, labels)?;
+    let medoids = py.allow_threads(|| crate::cluster_medoids_file(path, &ids, seed, rows)).map_err(score_error)?;
+    let result = PyDict::new(py);
+    for (label, id) in groups.iter() {
+        result.set_item(label, medoids[id.extract::<usize>()?])?;
+    }
+    Ok(result.into())
 }

@@ -53,7 +53,7 @@ pub use cosine_index::CosineIndex;
 pub use index::{CosineLshError, CosineLshFileIndex, CosineLshIndex, CosineLshTopKRows, IndexEditError, SimilarityIndex};
 pub use index::persistence::{
     connected_components_file, single_linkage_file, SingleLinkageForest,
-    dbscan_file, dbscan_file_many, PairwiseFileEdges, ScoreFileEdges, SimilarityEdge,
+    cluster_medoids_file, dbscan_file, dbscan_file_many, PairwiseFileEdges, ScoreFileEdges, SimilarityEdge,
     silhouette_samples_file, silhouette_samples_file_selected, silhouette_score_file_selected, silhouette_score_file, silhouette_scores_file, silhouette_scores_file_selected,
     write_pairwise_condensed_npy, write_pairwise_matrix_npy, write_score_matrix_npy,
     pairwise_top_k_file, PairwiseFileTiles, PairwiseFileTopK, ScoreFileTiles, ScoreFileTopK, SimilarityIndexReader, SimilarityIndexWriter,

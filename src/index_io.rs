@@ -26,6 +26,10 @@ pub use score_file::{ScoreFileTiles, ScoreFileTopK};
 mod density_clusters;
 pub use density_clusters::{dbscan_file, dbscan_file_many};
 
+#[path = "cluster_medoids.rs"]
+mod cluster_medoids;
+pub use cluster_medoids::cluster_medoids_file;
+
 #[path = "silhouette.rs"]
 mod silhouette;
 pub use silhouette::{silhouette_samples_file, silhouette_samples_file_selected, silhouette_score_file_selected,

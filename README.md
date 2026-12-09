@@ -1273,6 +1273,29 @@ returns three label lists in cutoff order. All cutoffs share one seed and at
 most three scoring passes. Each cutoff keeps its own clustering state, so
 memory for that state and the labels scales with rows times cutoffs.
 
+### Finding a representative row for each cluster
+
+A medoid is the row with the smallest sum of distances to all members of its
+cluster. This gives each cluster an actual observation as its representative,
+such as an original document for each topic:
+
+```python
+medoids = fvs.cluster_medoids_file("embeddings.fvs", topic_labels, seed=42)
+representative_documents = {topic: documents[row] for topic, row in medoids.items()}
+```
+
+Supply one hashable label per row. Every distinct label forms a group,
+including a DBSCAN noise label if present. Ties go to the smallest original
+row ID. A singleton represents itself. The calculation uses the saved metric
+and the same seeded distances as the dense pairwise matrix. It scores each
+distinct within-group pair once and skips comparisons across groups. An
+undefined within-group distance reports the offending row IDs.
+
+Rust returns the medoid IDs in first-appearance order from
+`cluster_medoids_file(path, &labels, seed, block_rows)`. Both APIs validate
+the complete snapshot and retain bounded coordinate blocks, one score tile,
+and linear row metadata. In the worst case each query block rereads the file.
+
 ### Evaluating a clustering from a saved index
 
 `silhouette_score_file` gives the mean silhouette for cluster labels in snapshot
