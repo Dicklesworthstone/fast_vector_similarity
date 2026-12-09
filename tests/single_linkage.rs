@@ -72,6 +72,36 @@ fn every_measure_matches_the_complete_graph_and_inclusive_thresholds() {
             assert_eq!(forest.total_rows(), corpus.nrows());
             assert_eq!(forest.seed(), 123);
             assert_eq!(forest.edges(), expected, "{measure:?}, block={block}");
+            // Replay the dense oracle with explicit membership lists. Cluster
+            // IDs, leaf counts and minimum-label cuts are independent of DSU.
+            let n = corpus.nrows();
+            let mut members: Vec<Vec<usize>> = (0..n).map(|row| vec![row]).collect();
+            let mut labels: Vec<_> = (0..n).collect();
+            let mut linkage = Vec::new();
+            assert_eq!(forest.cut_count(n).unwrap(), labels);
+            for (step, edge) in expected.iter().enumerate() {
+                let first = members.iter().position(|rows| rows.contains(&edge.row)).unwrap();
+                let second = members.iter().position(|rows| rows.contains(&edge.column)).unwrap();
+                let mut joined = std::mem::take(&mut members[first]);
+                joined.append(&mut members[second]);
+                let minimum = *joined.iter().min().unwrap();
+                for &row in &joined { labels[row] = minimum; }
+                linkage.extend_from_slice(&[
+                    first.min(second) as f64, first.max(second) as f64,
+                    (1.0 - edge.score).max(0.0), joined.len() as f64,
+                ]);
+                members.push(joined);
+                assert_eq!(forest.cut_count(n - step - 1).unwrap(), labels);
+            }
+            assert_eq!(forest.minimum_clusters(), n - expected.len());
+            if forest.minimum_clusters() == 1 {
+                let matrix = forest.linkage_matrix().unwrap();
+                assert_eq!(matrix.dim(), (n - 1, 4));
+                assert_eq!(matrix.into_raw_vec(), linkage);
+            } else {
+                assert_eq!(forest.linkage_matrix().unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+                assert!(forest.cut_count(forest.minimum_clusters() - 1).is_err());
+            }
             for cutoff in [-2.0, 0.0, 0.4, 1.0, 2.0].into_iter()
                 .chain(expected.iter().map(|edge| edge.score))
             {
@@ -117,6 +147,15 @@ fn empty_disconnected_or_invalid_sources_and_detached_cuts() {
         let forest = single_linkage_file(&snapshot.0, None, 2).unwrap();
         fs::remove_file(&snapshot.0).unwrap();
         assert!(forest.edges().is_empty());
+        assert_eq!(forest.minimum_clusters(), count);
+        assert_eq!(forest.cut_count(count).unwrap(), (0..count).collect::<Vec<_>>());
+        assert!(forest.cut_count(count + 1).is_err());
+        if count > 0 { assert!(forest.cut_count(count - 1).is_err()); }
+        if count <= 1 {
+            assert_eq!(forest.linkage_matrix().unwrap().dim(), (0, 4));
+        } else {
+            assert!(forest.linkage_matrix().is_err());
+        }
         assert_eq!(forest.cut(-1.).unwrap(), (0..count).collect::<Vec<_>>());
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] { assert!(forest.cut(bad).is_err()); }
     }

@@ -1,6 +1,7 @@
 //! Threshold graph components without retaining the complete corpus or graph.
 
 use super::{allocation, PairwiseFileEdges, SimilarityEdge};
+use ndarray::Array2;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
@@ -10,7 +11,7 @@ const EDGE_CHUNK_SIZE: usize = 4096;
 struct Node {
     parent: usize,
     size: usize,
-    minimum: usize,
+    label: usize,
 }
 
 #[derive(Default)]
@@ -41,18 +42,26 @@ impl Components {
         self.positions.try_reserve(1).map_err(allocation)?;
         self.nodes.try_reserve(1).map_err(allocation)?;
         let node = self.nodes.len();
-        self.nodes.push(Node { parent: node, size: 1, minimum: row });
+        self.nodes.push(Node { parent: node, size: 1, label: row });
         self.positions.insert(row, node);
         self.count += 1;
         Ok(node)
     }
 
     fn connect(&mut self, row: usize, column: usize) -> io::Result<bool> {
+        Ok(self.merge(row, column, usize::min)?.is_some())
+    }
+
+    // Flat cuts retain the smallest leaf ID. A hierarchy gives each new
+    // component its own ID and records the two labels consumed by the merge.
+    fn merge(
+        &mut self, row: usize, column: usize, label: impl FnOnce(usize, usize) -> usize,
+    ) -> io::Result<Option<(usize, usize, usize)>> {
         let row = self.node(row)?;
         let column = self.node(column)?;
         let mut left = root(&mut self.nodes, row);
         let mut right = root(&mut self.nodes, column);
-        if left == right { return Ok(false); }
+        if left == right { return Ok(None); }
         // Keep tree balancing independent of the externally visible label.
         // Always attaching the larger original row ID to the smaller one
         // would allow long chains under an adversarial edge order.
@@ -60,12 +69,12 @@ impl Components {
             std::mem::swap(&mut left, &mut right);
         }
         let size = self.nodes[left].size + self.nodes[right].size;
-        let minimum = self.nodes[left].minimum.min(self.nodes[right].minimum);
+        let children = (self.nodes[left].label, self.nodes[right].label);
         self.nodes[right].parent = left;
         self.nodes[left].size = size;
-        self.nodes[left].minimum = minimum;
+        self.nodes[left].label = label(children.0, children.1);
         self.count -= 1;
-        Ok(true)
+        Ok(Some((children.0, children.1, size)))
     }
 
     fn contains_every_row(&self, rows: usize) -> bool {
@@ -80,7 +89,7 @@ impl Components {
         labels.extend(0..rows);
         for (&row, &node) in &self.positions {
             let representative = root(&mut self.nodes, node);
-            labels[row] = self.nodes[representative].minimum;
+            labels[row] = self.nodes[representative].label;
         }
         Ok(labels)
     }
@@ -149,6 +158,9 @@ impl SingleLinkageForest {
     /// Seed used to score all pairs; an omitted seed is chosen once.
     pub fn seed(&self) -> u64 { self.seed }
 
+    /// Fewest clusters reachable using finite pair scores. An empty forest has zero.
+    pub fn minimum_clusters(&self) -> usize { self.rows - self.edges.len() }
+
     /// Canonical maximum spanning forest edges, strongest first.
     pub fn edges(&self) -> &[SimilarityEdge] { &self.edges }
 
@@ -158,12 +170,63 @@ impl SingleLinkageForest {
         if !min_score.is_finite() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "min_score must be finite"));
         }
+        let merges = self.edges.partition_point(|edge| edge.score >= min_score);
+        self.labels_after(merges)
+    }
+
+    /// Return exactly `clusters` components, each labeled by its smallest original
+    /// row ID. Accepts counts from minimum_clusters() through total_rows().
+    /// Equal-score merges follow the canonical endpoint order, so this can cut
+    /// a tied level that no single similarity threshold can separate.
+    pub fn cut_count(&self, clusters: usize) -> io::Result<Vec<usize>> {
+        if clusters < self.minimum_clusters() || clusters > self.rows {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!(
+                "clusters must be between {} and {} for this forest", self.minimum_clusters(), self.rows
+            )));
+        }
+        self.labels_after(self.rows - clusters)
+    }
+
+    fn labels_after(&self, merges: usize) -> io::Result<Vec<usize>> {
         let mut components = Components::default();
-        for edge in &self.edges {
-            if edge.score < min_score { break; }
+        for edge in &self.edges[..merges] {
             components.connect(edge.row, edge.column)?;
         }
         components.labels(self.rows)
+    }
+
+    /// Return the SciPy single-linkage matrix for a connected finite-score graph.
+    /// Each row i records two ascending child IDs, max(0, 1 - similarity), and
+    /// the number of original leaves in the merged cluster. Leaf IDs are the
+    /// original row IDs; the new cluster ID is total_rows() + i.
+    ///
+    /// For zero or one row the matrix has shape (0, 4). A disconnected forest
+    /// has no complete dendrogram and yields InvalidInput. Ties use the same
+    /// canonical merge order as cut_count(). No pair scores are recomputed.
+    pub fn linkage_matrix(&self) -> io::Result<Array2<f64>> {
+        if self.minimum_clusters() > 1 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!(
+                "linkage matrix requires a connected forest; found {} components", self.minimum_clusters()
+            )));
+        }
+        // Every leaf ID, internal ID and count must survive float64 conversion.
+        if self.rows.saturating_sub(1) as u128 > (1u128 << 52) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "cluster IDs exceed float64 precision"));
+        }
+        let cells = self.edges.len().checked_mul(4)
+            .ok_or_else(|| allocation("linkage matrix exceeds addressable memory"))?;
+        let mut values = Vec::new();
+        values.try_reserve_exact(cells).map_err(allocation)?;
+        let mut components = Components::default();
+        for (step, edge) in self.edges.iter().enumerate() {
+            let (left, right, size) = components.merge(edge.row, edge.column, |_, _| self.rows + step)?
+                .expect("each forest edge merges distinct components");
+            values.extend_from_slice(&[
+                left.min(right) as f64, left.max(right) as f64,
+                (1.0 - edge.score).max(0.0), size as f64,
+            ]);
+        }
+        Array2::from_shape_vec((self.edges.len(), 4), values).map_err(allocation)
     }
 }
 
@@ -252,7 +315,7 @@ mod tests {
         assert_eq!(groups.positions.len(), 2);
         let node = groups.positions[&usize::MAX];
         let representative = root(&mut groups.nodes, node);
-        assert_eq!(groups.nodes[representative].minimum, usize::MAX - 1);
+        assert_eq!(groups.nodes[representative].label, usize::MAX - 1);
         assert_eq!(groups.nodes[representative].size, 2);
     }
 }

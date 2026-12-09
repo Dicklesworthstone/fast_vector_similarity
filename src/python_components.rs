@@ -62,6 +62,10 @@ impl PySingleLinkageForest {
     #[getter]
     fn total_rows(&self) -> usize { self.inner.total_rows() }
 
+    /// Fewest clusters reachable through finite similarities, including isolated rows.
+    #[getter]
+    fn minimum_clusters(&self) -> usize { self.inner.minimum_clusters() }
+
     /// Actual pairwise seed used during construction.
     #[getter]
     fn seed(&self) -> u64 { self.inner.seed() }
@@ -76,6 +80,21 @@ impl PySingleLinkageForest {
         let score = python_index::minimum_score(Some(min_score))?
             .ok_or_else(|| PyValueError::new_err("min_score must be a finite real number"))?;
         py.allow_threads(|| self.inner.cut(score)).map_err(score_error)
+    }
+
+    /// Cut to exactly this many clusters (minimum_clusters through total_rows).
+    /// Equal-score links are applied in ascending original endpoint order.
+    fn cut_count(&self, py: Python<'_>, clusters: &PyAny) -> PyResult<Vec<usize>> {
+        let clusters = python_index::nonnegative_size(clusters, "clusters")?;
+        py.allow_threads(|| self.inner.cut_count(clusters)).map_err(score_error)
+    }
+
+    /// Return SciPy linkage rows [left child, right child, distance, leaf count].
+    /// Leaves use original IDs; row i creates cluster total_rows + i. An empty
+    /// or singleton forest gives []; disconnected forests raise ValueError.
+    fn linkage_matrix(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let matrix = py.allow_threads(|| self.inner.linkage_matrix()).map_err(score_error)?;
+        crate::python_pairwise::into_python(py, matrix)
     }
 }
 

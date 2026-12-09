@@ -949,8 +949,32 @@ at completion. Equal scores use ascending endpoint IDs, so the links reproduce
 across tile sizes. For `E` finite edges, forest construction adds
 O(E log(n + 1)) work and O(n) graph storage to pair scoring. After the
 snapshot validates, cuts use only the forest and require O(n) output and
-working storage. The source can then be closed or removed. Rust exposes
-`single_linkage_file(path, seed, block_rows)` and `SingleLinkageForest::cut`.
+working storage. The source can then be closed or removed.
+
+To compare a fixed number of clusters, call `forest.cut_count(k)` with
+`forest.minimum_clusters <= k <= forest.total_rows`. For example, if four
+identical rows tie at similarity 1, `cut_count(3)` returns `[0, 0, 2, 3]`.
+The canonical endpoint order determines which tied links merge first.
+Disconnected finite-score components set the lowest possible count.
+
+For a connected forest with at least two rows, pass its linkage matrix directly
+to SciPy to plot a dendrogram or inspect the merge tree:
+
+```python
+from scipy.cluster.hierarchy import dendrogram
+
+merges = forest.linkage_matrix()
+dendrogram(merges)
+```
+
+Each row gives the two child cluster IDs, the merge distance
+`max(0, 1 - similarity)`, and the number of leaves in the merged cluster.
+Original rows keep IDs `0..n-1`; merge `i` creates cluster `n+i`. A
+disconnected forest raises `ValueError` for this operation. Empty and singleton
+forests return an empty list. Rust exposes the same methods on
+`SingleLinkageForest`, with `linkage_matrix()` returning an
+`ndarray::Array2<f64>` with four columns. Both operations use O(n) working
+space and reuse the stored links without reading the snapshot.
 
 #### Streaming complete similarity-threshold graphs
 
