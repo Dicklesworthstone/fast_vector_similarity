@@ -1332,9 +1332,11 @@ All source records, checksums, and end-of-file are validated, even for an empty
 selection. Repeated scans retain the same opened file identity and reject
 in-place changes. Input memory stays bounded by the source block size, plus
 O(n + m + block_rows × cluster_count) label, selection, and accumulation
-storage and metric preparation. Candidate data is reread for each source block
-containing selected rows; storage bandwidth can therefore remain significant
-even when pair scoring is greatly reduced. Rust returns the selected mean from
+storage and metric preparation. The reader collects up to `block_rows` distinct
+selected rows per candidate scan, even when their IDs are far apart. With `m`
+distinct anchors and block size `b`, it makes `ceil(m / b)` candidate scans,
+plus the initial validation pass and a sequential read to collect anchors when
+`m > 0`. Rust returns the selected mean from
 `silhouette_score_file_selected(path, labels, sample_indices, seed, block_rows)`.
 It averages the distinct anchors' coefficients in requested order, including
 each repeated ID. Use `silhouette_samples_file_selected` with the same arguments

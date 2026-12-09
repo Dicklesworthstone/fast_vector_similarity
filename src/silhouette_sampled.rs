@@ -3,6 +3,7 @@
 use super::{label_error, Groups};
 use super::super::{allocation, file_tiles::validate_block_rows, pinned::PinnedSnapshot};
 use crate::pairwise::prepare_pairwise_queries;
+use crate::search::QueryScorer;
 use crate::SimilarityIndex;
 use rayon::prelude::*;
 use std::io;
@@ -18,9 +19,10 @@ use std::path::Path;
 /// no sampling itself and preserves the existing pairwise metric seed streams.
 ///
 /// With m distinct selected rows and n corpus rows, only O(m * n) distances are
-/// evaluated. Source blocks containing no selected rows perform no scoring.
-/// The candidate snapshot is rescanned for each source block that contains an
-/// anchor. With block size b, dimension d, and c clusters, working storage is
+/// evaluated. Up to b distinct anchors share a candidate pass regardless of
+/// their original positions, yielding ceil(m / b) candidate passes. One
+/// sequential anchor read and the initial validation pass are additional.
+/// With block size b, dimension d, and c clusters, working storage is
 /// O(n + sample_indices.len() + b * d + b * c), plus metric preparation. No
 /// complete distance matrix or complete selected-coordinate matrix is retained.
 ///
@@ -177,32 +179,51 @@ fn selected_from_source(
     if selected.rows.is_empty() { return Ok(output); }
 
     let mut queries = source.reader()?;
-    let mut row_offset = 0;
-    let mut next = 0;
-    while queries.remaining_rows() != 0 {
-        let query = queries.read_chunk(block_rows)?;
-        let stop = row_offset + query.len();
-        let first = next;
-        while next < selected.rows.len() && selected.rows[next] < stop { next += 1; }
-        if first != next {
-            let coefficients = evaluate_block(
-                source, groups, &query, row_offset, &selected.rows[first..next], seed, block_rows,
-            )?;
-            for (anchor, values) in coefficients.chunks_exact(groups.len()).enumerate() {
-                for (partition, &score) in values.iter().enumerate() {
-                    output[partition * selected.rows.len() + first + anchor] = score;
-                }
+    let mut next_row = 0;
+    for (batch_number, ids) in selected.rows.chunks(block_rows).enumerate() {
+        let mut anchors = Vec::new();
+        anchors.try_reserve_exact(ids.len()).map_err(allocation)?;
+        let mut remaining = ids;
+        while let Some(&first) = remaining.first() {
+            // Decode each contiguous selected run as one small prepared index.
+            // Gaps still contribute to source validation, but never consume an
+            // anchor slot. No concatenation or copying of prepared rows is needed.
+            PinnedSnapshot::skip_rows(&mut queries, first - next_row, block_rows)?;
+            let count = remaining.windows(2).take_while(|w| w[1] - w[0] == 1).count() + 1;
+            let index = queries.read_chunk(count)?;
+            let scorers = prepare_pairwise_queries(&index, first, seed);
+            for (local, scorer) in scorers.into_iter().enumerate() {
+                anchors.push(Anchor { original: first + local, local, index: index.clone(), scorer });
+            }
+            next_row = first + count;
+            remaining = &remaining[count..];
+        }
+        let coefficients = evaluate_block(source, groups, &anchors, seed, block_rows)?;
+        let first = batch_number * block_rows;
+        for (anchor, values) in coefficients.chunks_exact(groups.len()).enumerate() {
+            for (partition, &score) in values.iter().enumerate() {
+                output[partition * selected.rows.len() + first + anchor] = score;
             }
         }
-        row_offset = stop;
     }
-    source.validate_pass(queries)?;
+    // The last selected row may occur well before EOF. Check the remaining
+    // source records and checksum against the same pinned snapshot.
+    source.drain_pass(queries, block_rows)?;
     Ok(output)
 }
 
+struct Anchor {
+    original: usize,
+    local: usize,
+    // Clones share one run's immutable storage. The scorer handles upper
+    // triangle pairs; the index and local row handle lower triangle pairs.
+    index: SimilarityIndex,
+    scorer: QueryScorer<'static>,
+}
+
 fn evaluate_block(
-    source: &mut PinnedSnapshot, groups: &[Groups], queries: &SimilarityIndex,
-    row_offset: usize, selected_rows: &[usize], seed: u64, block_rows: usize,
+    source: &mut PinnedSnapshot, groups: &[Groups], anchors: &[Anchor],
+    seed: u64, block_rows: usize,
 ) -> io::Result<Vec<f64>> {
     // Lay out all partitions' cluster sums contiguously for each anchor. Rayon
     // owns disjoint anchor accumulators; each scored distance updates every
@@ -215,16 +236,15 @@ fn evaluate_block(
         cluster_count = cluster_count.checked_add(group.sizes.len())
             .ok_or_else(|| label_error("cluster accumulators exceed addressable memory"))?;
     }
-    let cells = selected_rows.len().checked_mul(cluster_count)
+    let cells = anchors.len().checked_mul(cluster_count)
         .ok_or_else(|| label_error("cluster accumulators exceed addressable memory"))?;
     let mut totals = Vec::new();
     totals.try_reserve_exact(cells).map_err(allocation)?;
     totals.resize(cells, 0.0);
-    // Reuse the established pairwise seed derivation and metric preparation.
-    // The bounded source block is prepared once, but only selected rows score.
-    let query_scorers = prepare_pairwise_queries(queries, row_offset, seed);
-    let largest_anchor = selected_rows[selected_rows.len() - 1];
+    let largest_anchor = anchors.last().expect("nonempty anchor batch").original;
     let mut reader = source.reader()?;
+    #[cfg(test)]
+    tests::CANDIDATE_PASSES.with(|passes| passes.set(passes.get() + 1));
     let mut column_offset = 0;
     while reader.remaining_rows() != 0 {
         let candidates = reader.read_chunk(block_rows)?;
@@ -233,19 +253,19 @@ fn evaluate_block(
         let candidate_scorers = (column_offset < largest_anchor)
             .then(|| prepare_pairwise_queries(&candidates, column_offset, seed));
         totals.par_chunks_mut(cluster_count).enumerate().try_for_each(|(anchor, sums)| {
-            let original = selected_rows[anchor];
-            let local = original - row_offset;
+            let anchor = &anchors[anchor];
+            let original = anchor.original;
             for candidate in 0..candidates.len() {
                 let candidate_id = column_offset + candidate;
                 let distance = if original == candidate_id {
                     0.0
                 } else {
                     let score = if original < candidate_id {
-                        candidates.score_with_row_id(&query_scorers[local], candidate, candidate_id)
+                        candidates.score_with_row_id(&anchor.scorer, candidate, candidate_id)
                     } else {
-                        queries.score_with_row_id(
+                        anchor.index.score_with_row_id(
                             &candidate_scorers.as_ref().expect("earlier rows have scorers")[candidate],
-                            local, original,
+                            anchor.local, original,
                         )
                     };
                     if score.is_finite() { (1.0 - score).max(0.0) } else { score }
@@ -266,13 +286,13 @@ fn evaluate_block(
         column_offset += candidates.len();
     }
     source.validate_pass(reader)?;
-    let cells = selected_rows.len().checked_mul(groups.len())
+    let cells = anchors.len().checked_mul(groups.len())
         .ok_or_else(|| label_error("selected silhouette scores exceed addressable memory"))?;
     let mut coefficients = Vec::new();
     coefficients.try_reserve_exact(cells).map_err(allocation)?;
-    for (sums, &row) in totals.chunks_exact(cluster_count).zip(selected_rows) {
+    for (sums, anchor) in totals.chunks_exact(cluster_count).zip(anchors) {
         for &(offset, group) in &layout {
-            coefficients.push(group.coefficient(row, &sums[offset..offset + group.sizes.len()]));
+            coefficients.push(group.coefficient(anchor.original, &sums[offset..offset + group.sizes.len()]));
         }
     }
     Ok(coefficients)
@@ -284,6 +304,37 @@ mod tests {
     use crate::SimilarityMeasure;
     use ndarray::array;
     use std::fs;
+
+    // Candidate readers are opened on the calling thread; worker tasks only
+    // compute scores. Per-thread counters isolate this test from parallel tests.
+    thread_local! {
+        pub(super) static CANDIDATE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn scattered_and_contiguous_anchors_share_candidate_passes() {
+        let path = std::env::temp_dir().join(format!("fvs-packed-silhouette-{}.fvs", rand::random::<u64>()));
+        let rows = ndarray::Array2::from_shape_fn((43, 23), |(r, c)| {
+            ((c * c + (r + 3) * c + 7 * r) % 31) as f64
+        });
+        let index = SimilarityIndex::new(rows, SimilarityMeasure::JensenShannonDependencyMeasure);
+        index.save(&path).unwrap();
+        let labels: Vec<usize> = (0..43).map(|row| row % 3).collect();
+        let seed = Some(2027);
+        let full = crate::silhouette_samples_file(&path, &labels, seed, 7).unwrap();
+        // Seven distinct IDs spread across seven three-row source blocks. The
+        // sorted run at 8,9 straddles two ordinary source blocks. Repetitions
+        // and the tail after row 37 test mapping and complete validation.
+        let ids = [37, 8, 1, 16, 9, 24, 31, 8, 37];
+        for (block, expected_passes) in [(1, 7), (3, 3), (8, 1)] {
+            CANDIDATE_PASSES.with(|passes| passes.set(0));
+            let actual = silhouette_samples_file_selected(&path, &labels, &ids, seed, block).unwrap();
+            assert_eq!(actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                       ids.map(|row| full[row].to_bits()));
+            assert_eq!(CANDIDATE_PASSES.with(|passes| passes.get()), expected_passes);
+        }
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn selected_evaluation_keeps_pinned_identity_and_rejects_in_place_rewrites() {
