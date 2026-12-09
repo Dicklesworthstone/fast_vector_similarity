@@ -1296,6 +1296,39 @@ Rust returns the medoid IDs in first-appearance order from
 the complete snapshot and retain bounded coordinate blocks, one score tile,
 and linear row metadata. In the worst case each query block rereads the file.
 
+### Fitting k-medoids on a saved index
+
+Start with one distinct original row ID per cluster, or pass `k=3` to sample
+three starting rows uniformly without replacement. The fit assigns each row
+to its nearest medoid, then chooses the member with the lowest total distance
+within each cluster. Assignments and updates alternate until they stabilize
+or reach `max_iterations` (default 100). The result depends on initialization.
+
+```python
+fit = fvs.k_medoids_file("embeddings.fvs", [17, 3, 52], seed=42, block_rows=128)
+representatives = [documents[row] for row in fit["medoids"]]
+assigned_representative = [representatives[slot] for slot in fit["labels"]]
+```
+
+Cluster slots preserve the order of the supplied medoids. Each medoid owns
+itself. For any other row, equal distances favor the lowest original medoid
+ID. Equal-cost updates keep the incumbent when possible. Other update ties
+favor the lowest original row ID. `inertia` sums distances to the returned
+medoids. `iterations` counts update rounds and `converged` reports a fixed
+point. Set `max_iterations=0` to evaluate the starting assignment. Reuse the
+returned `seed` to reproduce a stochastic metric.
+
+A fit validates one pinned snapshot across all iterations. Assignment requires
+finite distances from each non-medoid to every current medoid. Distances
+between medoids are skipped. Updates require finite within-cluster distances.
+With `n` rows, `k` medoids and block size `b`, assignment scores at most
+`n*k` pairs, scanning candidates once for each batch of up to `b` medoids.
+Updates score each distinct within-cluster pair once. Working storage is
+O(n + b*d + b²) plus metric scratch for vectors of dimension d. Rust exposes
+`k_medoids_file(path, &initial_medoids, max_iterations, seed, block_rows)` and
+the same fields on `KMedoidsResult`. Use `k_medoids_file_with_k` for seeded
+count-based initialization.
+
 ### Evaluating a clustering from a saved index
 
 `silhouette_score_file` gives the mean silhouette for cluster labels in snapshot

@@ -147,3 +147,38 @@ pub(crate) fn cluster_medoids_file(
     }
     Ok(result.into())
 }
+
+/// Fit k-medoids from distinct original row IDs or a count k. The default
+/// limit is 100 alternating update rounds. Use zero for initial assignment only.
+/// Returns a dict containing medoids, labels, inertia, iterations, converged,
+/// and seed. Each label indexes the corresponding entry of medoids.
+#[pyfunction]
+#[pyo3(signature = (index_path, initial_medoids=None, *, k=None, max_iterations=None, block_rows=None, seed=None))]
+pub(crate) fn k_medoids_file(
+    py: Python<'_>, index_path: &PyAny, initial_medoids: Option<&PyAny>, k: Option<&PyAny>,
+    max_iterations: Option<&PyAny>, block_rows: Option<&PyAny>, seed: Option<&PyAny>,
+) -> PyResult<PyObject> {
+    let rows = crate::python_score_file::block_rows(block_rows, "block_rows")?;
+    let iterations = max_iterations.map_or(Ok(100), |value| python_index::nonnegative_size(value, "max_iterations"))?;
+    let seed = python_stats::seed(seed)?;
+    let path = python_index::snapshot_path(py, index_path)?;
+    let fit = match (initial_medoids, k) {
+        (Some(ids), None) => {
+            let initial = python_index::row_indices(ids, "initial_medoids")?;
+            py.allow_threads(|| crate::k_medoids_file(path, &initial, iterations, seed, rows))
+        }
+        (None, Some(count)) => {
+            let count = python_index::nonnegative_size(count, "k")?;
+            py.allow_threads(|| crate::k_medoids_file_with_k(path, count, iterations, seed, rows))
+        }
+        _ => return Err(PyValueError::new_err("supply exactly one of initial_medoids and k")),
+    }.map_err(score_error)?;
+    let result = PyDict::new(py);
+    result.set_item("medoids", fit.medoids)?;
+    result.set_item("labels", fit.labels)?;
+    result.set_item("inertia", fit.inertia)?;
+    result.set_item("iterations", fit.iterations)?;
+    result.set_item("converged", fit.converged)?;
+    result.set_item("seed", fit.seed)?;
+    Ok(result.into())
+}

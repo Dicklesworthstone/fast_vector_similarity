@@ -3,8 +3,7 @@
 use super::{label_error, Groups};
 use super::super::{allocation, file_tiles::validate_block_rows, pinned::PinnedSnapshot};
 use crate::pairwise::prepare_pairwise_queries;
-use crate::search::QueryScorer;
-use crate::SimilarityIndex;
+use super::super::anchors::{read_anchors, Anchor};
 use rayon::prelude::*;
 use std::io;
 use std::path::Path;
@@ -179,25 +178,8 @@ fn selected_from_source(
     if selected.rows.is_empty() { return Ok(output); }
 
     let mut queries = source.reader()?;
-    let mut next_row = 0;
     for (batch_number, ids) in selected.rows.chunks(block_rows).enumerate() {
-        let mut anchors = Vec::new();
-        anchors.try_reserve_exact(ids.len()).map_err(allocation)?;
-        let mut remaining = ids;
-        while let Some(&first) = remaining.first() {
-            // Decode each contiguous selected run as one small prepared index.
-            // Gaps still contribute to source validation, but never consume an
-            // anchor slot. No concatenation or copying of prepared rows is needed.
-            PinnedSnapshot::skip_rows(&mut queries, first - next_row, block_rows)?;
-            let count = remaining.windows(2).take_while(|w| w[1] - w[0] == 1).count() + 1;
-            let index = queries.read_chunk(count)?;
-            let scorers = prepare_pairwise_queries(&index, first, seed);
-            for (local, scorer) in scorers.into_iter().enumerate() {
-                anchors.push(Anchor { original: first + local, local, index: index.clone(), scorer });
-            }
-            next_row = first + count;
-            remaining = &remaining[count..];
-        }
+        let anchors = read_anchors(&mut queries, ids, seed, block_rows)?;
         let coefficients = evaluate_block(source, groups, &anchors, seed, block_rows)?;
         let first = batch_number * block_rows;
         for (anchor, values) in coefficients.chunks_exact(groups.len()).enumerate() {
@@ -210,15 +192,6 @@ fn selected_from_source(
     // source records and checksum against the same pinned snapshot.
     source.drain_pass(queries, block_rows)?;
     Ok(output)
-}
-
-struct Anchor {
-    original: usize,
-    local: usize,
-    // Clones share one run's immutable storage. The scorer handles upper
-    // triangle pairs; the index and local row handle lower triangle pairs.
-    index: SimilarityIndex,
-    scorer: QueryScorer<'static>,
 }
 
 fn evaluate_block(
@@ -257,19 +230,7 @@ fn evaluate_block(
             let original = anchor.original;
             for candidate in 0..candidates.len() {
                 let candidate_id = column_offset + candidate;
-                let distance = if original == candidate_id {
-                    0.0
-                } else {
-                    let score = if original < candidate_id {
-                        candidates.score_with_row_id(&anchor.scorer, candidate, candidate_id)
-                    } else {
-                        anchor.index.score_with_row_id(
-                            &candidate_scorers.as_ref().expect("earlier rows have scorers")[candidate],
-                            anchor.local, original,
-                        )
-                    };
-                    if score.is_finite() { (1.0 - score).max(0.0) } else { score }
-                };
+                let distance = anchor.distance(&candidates, candidate, candidate_id, candidate_scorers.as_deref());
                 if !distance.is_finite() || distance < 0.0 {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
                         "invalid pairwise distance for rows {original} and {candidate_id}: {distance}"
@@ -301,7 +262,7 @@ fn evaluate_block(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SimilarityMeasure;
+    use crate::{SimilarityIndex, SimilarityMeasure};
     use ndarray::array;
     use std::fs;
 

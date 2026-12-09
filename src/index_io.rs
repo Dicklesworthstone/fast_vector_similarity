@@ -28,7 +28,10 @@ pub use density_clusters::{dbscan_file, dbscan_file_many};
 
 #[path = "cluster_medoids.rs"]
 mod cluster_medoids;
-pub use cluster_medoids::cluster_medoids_file;
+pub use cluster_medoids::{cluster_medoids_file, k_medoids_file, k_medoids_file_with_k, KMedoidsResult};
+
+#[path = "pairwise_anchors.rs"]
+mod anchors;
 
 #[path = "silhouette.rs"]
 mod silhouette;
