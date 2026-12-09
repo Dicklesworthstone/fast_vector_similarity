@@ -1857,7 +1857,29 @@ releases the pinned file.
 
 #### Reranking against a second saved index
 
-When the scoring corpus also exceeds memory, use `CosineLshFileIndex.candidates`
+With raw query embeddings, `top_k_reranked_file_many` probes the saved angular
+index and ranks the retrieved rows in one sequential pass over the scoring
+snapshot. The two files must represent the same corpus in the same row order
+and dimensions. The scoring snapshot can use any supported measure.
+
+```python
+with fvs.CosineLshFileIndex("embeddings.fvslsh") as angular:
+    matches = angular.top_k_reranked_file_many(
+        query_batch, "pearson_candidates.fvs", 10, probes_per_table=8,
+        chunk_rows=256, seed=42, min_score=0.5,
+    )
+```
+
+Each query keeps its bucket cursors, prepared scoring state and top matches.
+`chunk_rows` bounds decoded scoring rows. Only retrieved, eligible pairs are
+scored. Candidate IDs, tie order, per-query exclusions, metadata filters and
+fixed-seed scores match `top_k_reranked_many` with a resident scoring index.
+The entire scoring snapshot is validated before the batch returns, including
+for an empty query batch or a zero `k`. Use `top_k_reranked_file` for a single
+query. Rust exposes both methods with explicit `SearchOptions` and chunk size.
+
+To reuse candidate selections or score queries from a separate prepared query
+snapshot, call `CosineLshFileIndex.candidates`
 or `candidates_many` to retrieve original candidate IDs from disk. Pass the
 resulting selections to `ScoreFileTopK` to rank those IDs with any supported
 measure. The angular index and the target candidate snapshot must have

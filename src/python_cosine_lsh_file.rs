@@ -276,4 +276,60 @@ impl PyCosineLshFileIndex {
             },
         )?.map(|rows| rows.into_iter().map(python_index::matches).collect()).map_err(error)
     }
+
+    /// Rerank on-disk angular candidates by a second saved scoring index.
+    /// The scoring snapshot is streamed and validated in full before return.
+    #[pyo3(signature = (query, scoring_path, k=None, *, probes_per_table=None, seed=None, chunk_rows=None, min_score=None, exclude_index=None, candidate_indices=None))]
+    fn top_k_reranked_file(
+        &self, py: Python<'_>, query: &PyAny, scoring_path: &PyAny, k: Option<&PyAny>,
+        probes_per_table: Option<&PyAny>, seed: Option<&PyAny>, chunk_rows: Option<&PyAny>,
+        min_score: Option<&PyAny>, exclude_index: Option<&PyAny>, candidate_indices: Option<&PyAny>,
+    ) -> PyResult<Vec<(usize, f64)>> {
+        let index = self.require_open()?;
+        let query = python_index::vector(py, query, "query")?;
+        let path = python_index::snapshot_path(py, scoring_path)?;
+        let k = size(k, "k", 10)?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        let seed = crate::python_stats::seed(seed)?;
+        let chunk_rows = size(chunk_rows, "chunk_rows", 256)?;
+        let filter = python_index::candidate_filter(candidate_indices, self.rows)?;
+        let options = SearchOptions {
+            selection: filter.as_ref().map(CandidateFilter::selection),
+            min_score: python_index::minimum_score(min_score)?,
+            exclude_index: python_index::optional_index(exclude_index, "exclude_index")?,
+        };
+        py.allow_threads(|| index.top_k_reranked_file(&query, path, k, probes, seed, chunk_rows, options))
+            .map(python_index::matches).map_err(error)
+    }
+
+    /// Rerank a query batch in one sequential pass over a saved scoring index.
+    /// chunk_rows bounds decoded target rows. Bucket cursors and top-k heaps
+    /// are retained per input query. Both index files must have aligned rows.
+    #[pyo3(signature = (queries, scoring_path, k=None, *, probes_per_table=None, seed=None, chunk_rows=None, min_score=None, exclude_indices=None, candidate_indices=None, exclude_index=None, candidate_indices_by_query=None))]
+    fn top_k_reranked_file_many(
+        &self, py: Python<'_>, queries: &PyAny, scoring_path: &PyAny, k: Option<&PyAny>,
+        probes_per_table: Option<&PyAny>, seed: Option<&PyAny>, chunk_rows: Option<&PyAny>,
+        min_score: Option<&PyAny>, exclude_indices: Option<&PyAny>, candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>, candidate_indices_by_query: Option<&PyAny>,
+    ) -> PyResult<Vec<Vec<(usize, f64)>>> {
+        let index = self.require_open()?;
+        let queries = python_index::matrix(py, queries, "queries", Some(self.dimensions))?;
+        let path = python_index::snapshot_path(py, scoring_path)?;
+        let k = size(k, "k", 10)?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        let seed = crate::python_stats::seed(seed)?;
+        let chunk_rows = size(chunk_rows, "chunk_rows", 256)?;
+        python_index::with_batch_options(
+            py, self.rows, queries.nrows(), candidate_indices, candidate_indices_by_query,
+            exclude_index, exclude_indices, min_score, |filters, excluded| match filters {
+                BatchOptions::Shared(options) => index.top_k_reranked_file_many(
+                    &queries, path, k, probes, seed, chunk_rows, options, excluded,
+                ),
+                BatchOptions::PerQuery(options) => index.top_k_reranked_file_many_with_options(
+                    &queries, path, k, probes, seed, chunk_rows, options, excluded,
+                ),
+            },
+        )?.map(|rows| rows.into_iter().map(python_index::matches).collect()).map_err(error)
+    }
+
 }

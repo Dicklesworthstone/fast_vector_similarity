@@ -31,6 +31,8 @@ const VALIDATION_BYTES: usize = 64 * 1024;
 mod buckets;
 #[path = "cosine_lsh_file_rerank.rs"]
 mod rerank;
+#[path = "cosine_lsh_file_rerank_target.rs"]
+mod saved_rerank;
 use buckets::BucketUnion;
 
 fn invalid(message: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
