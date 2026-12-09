@@ -2417,6 +2417,36 @@ The writer takes ownership of raw blocks and borrows prepared indexes only
 during each append. Dropping an unfinished writer abandons its temporary file.
 
 
+#### Editing a saved index in bounded memory
+
+Use `SimilarityIndexWriter.add_file_edited` to update or remove rows in a
+saved index that is too large to load. For example, replace rows 20 and 2,
+remove row 11 and append a batch of new embeddings to the same file:
+
+```python
+with fvs.SimilarityIndexWriter("corpus.fvs", dimensions=768) as writer:
+    writer.add_file_edited(
+        "corpus.fvs", replacement_ids=[20, 2], replacements=new_vectors,
+        remove_ids=[11], chunk_rows=1024,
+    )
+    writer.add_block(extra_vectors)
+```
+
+The source stays readable at its old path until successful finalization.
+Each replacement may come from a matching prepared index (including cached
+ranks or histograms) or, in Python, from a raw matrix in the specified ID
+order. Removed rows become undefined slots, preserving every other row's
+ID, seed assignment and tie order. Edited IDs refer to positions within
+the source shard, even if prior blocks were appended to the writer. Duplicate
+removals are allowed. Replacements must be unique and disjoint from removals.
+
+The writer retains one decoded chunk at a time in addition to the edit list
+and replacement rows. A malformed source, including a checksum failure in
+the last chunk, rolls back the entire append and keeps earlier accepted
+blocks for retry. Use an exceptional context-manager exit or `abort()` to
+discard the whole pending file. Rust accepts prepared rows through
+`add_file_edited(path, chunk_rows, replacement_ids, Option<&SimilarityIndex>, remove_ids)`.
+
 ### Reading saved indexes in bounded batches
 
 `SimilarityIndexReader(path, chunk_rows=4096)` reads a saved index as successive

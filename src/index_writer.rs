@@ -137,9 +137,38 @@ impl SimilarityIndexWriter {
     /// the entire shard. Earlier appends remain available for a retry.
     /// An output or rollback I/O failure abandons the unpublished writer.
     pub fn add_file(&mut self, path: impl AsRef<Path>, chunk_rows: usize) -> io::Result<()> {
+        self.add_file_edited(path, chunk_rows, &[], None, &[])
+    }
+
+    /// Append a saved shard while replacing or removing original rows in one pass.
+    ///
+    /// Row IDs are local to this shard. Each replacement ID receives the
+    /// corresponding row of the prepared replacement index. Removal writes an
+    /// undefined slot without renumbering later rows. Repeated removal IDs
+    /// are harmless; duplicate replacement IDs and overlapping edits are errors.
+    /// Both the writer and replacement index must match the shard's schema.
+    ///
+    /// Only the edits, replacements and current input chunk need to be resident.
+    /// Unchanged rows retain their prepared state. As with add_file, invalid
+    /// inputs and late source errors leave previously appended data available
+    /// for retry; publication is atomic at finish, even for an in-place rewrite.
+    pub fn add_file_edited(
+        &mut self,
+        path: impl AsRef<Path>,
+        chunk_rows: usize,
+        replacement_ids: &[usize],
+        replacements: Option<&SimilarityIndex>,
+        remove_ids: &[usize],
+    ) -> io::Result<()> {
         self.ensure_open()?;
         let mut reader = SimilarityIndexReader::open(path, chunk_rows)?;
         let total = self.validate_append(reader.total_rows(), reader.dimensions(), reader.measure())?;
+        if let Some(index) = replacements {
+            if index.measure() != self.measure || index.dimensions() != self.dimensions {
+                return Err(input("replacement index must match source measure and dimensions"));
+            }
+        }
+        let edits = sorted_edits(reader.total_rows(), replacement_ids, replacements, remove_ids)?;
         // These representations have no per-row bytes at zero width. A valid
         // snapshot can describe billions of such rows with just its header.
         if self.dimensions == 0 && matches!(self.measure,
@@ -152,7 +181,15 @@ impl SimilarityIndexWriter {
         }
 
         let (prior_rows, prior_payload) = (self.rows, self.payload);
-        let result = reader.try_for_each(|chunk| self.add_index(&chunk?.1));
+        let mut pending = edits.as_slice();
+        let result = reader.try_for_each(|chunk| {
+            let (offset, mut block) = chunk?;
+            let end = offset + block.len();
+            let count = pending.partition_point(|&(id, _)| id < end);
+            block.edit_decoded_chunk(offset, &pending[..count], replacements);
+            pending = &pending[count..];
+            self.add_index(&block)
+        });
         if result.is_err() && !self.is_closed() && self.rows != prior_rows {
             // add_index flushes its buffer before advancing these counters.
             let offset = HEADER_BYTES + prior_payload;
@@ -331,6 +368,36 @@ impl Drop for SimilarityIndexWriter {
         drop(self.file.take());
         let _ = self.remove_temporary();
     }
+}
+
+// Sort once, retaining the correspondence to incoming rows. Chunk processing
+// then visits only the edits in that part of the shard.
+fn sorted_edits(
+    rows: usize,
+    replacement_ids: &[usize],
+    replacements: Option<&SimilarityIndex>,
+    remove_ids: &[usize],
+) -> io::Result<Vec<(usize, Option<usize>)>> {
+    if replacement_ids.len() != replacements.map_or(0, SimilarityIndex::len) {
+        return Err(input("replacement_ids must contain one ID per replacement row"));
+    }
+    let count = replacement_ids.len().checked_add(remove_ids.len())
+        .ok_or_else(|| input("too many row edits"))?;
+    let mut edits = Vec::new();
+    edits.try_reserve_exact(count).map_err(super::allocation)?;
+    edits.extend(replacement_ids.iter().enumerate().map(|(i, &id)| (id, Some(i))));
+    edits.extend(remove_ids.iter().map(|&id| (id, None)));
+    if edits.iter().any(|&(id, _)| id >= rows) {
+        return Err(input("edited row ID is out of bounds for the source shard"));
+    }
+    edits.sort_unstable_by_key(|&(id, _)| id);
+    for pair in edits.windows(2) {
+        if pair[0].0 == pair[1].0 && (pair[0].1.is_some() || pair[1].1.is_some()) {
+            return Err(input("replacement IDs must be distinct and disjoint from removal IDs"));
+        }
+    }
+    edits.dedup_by_key(|(id, _)| *id);
+    Ok(edits)
 }
 
 fn input(message: &str) -> io::Error {

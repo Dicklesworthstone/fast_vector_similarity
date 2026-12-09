@@ -386,3 +386,93 @@ fn temporary_files_stay_private_and_published_permissions_match_save() {
         0o640
     );
 }
+
+#[test]
+fn edit_saved_shards_preserving_every_prepared_representation() {
+    let directory = TestDir::new();
+    let path = directory.path("source.fvs");
+    let dest = directory.path("dest.fvs");
+    for measure in SimilarityMeasure::ALL {
+        let rows = corpus(9, 53);
+        let original = SimilarityIndex::new(rows.clone(), measure).without_rows(&[1]).unwrap();
+        let mut incoming = rows.slice(s![0..3, ..]).to_owned();
+        incoming.row_mut(1).assign(&rows.row(0)); // restore ID 1; tie with row 0
+        let replacements = SimilarityIndex::new(incoming, measure);
+        let ids = [8, 1, 4];
+        let edited = original.with_replaced_index(&ids, &replacements).unwrap()
+            .without_rows(&[2, 3, 2]).unwrap();
+        let prefix = SimilarityIndex::new(rows.slice(s![0..1, ..]).to_owned(), measure);
+        let expected = prefix.with_appended_index(&edited).unwrap();
+        original.save(&path).unwrap();
+        for chunk in [1, 3, 11] {
+            let mut writer = SimilarityIndexWriter::create(&dest, 53, measure).unwrap();
+            writer.add_index(&prefix).unwrap();
+            writer.add_file_edited(&path, chunk, &ids, Some(&replacements), &[2, 3, 2]).unwrap();
+            assert_eq!(writer.rows_written(), 10);
+            writer.finish().unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), bytes(&expected));
+            let loaded = SimilarityIndex::load(&dest).unwrap();
+            assert_eq!(loaded.top_k_many(&rows, 8, Some(42)), expected.top_k_many(&rows, 8, Some(42)));
+        }
+    }
+}
+
+#[test]
+fn malformed_edited_shards_rollback_and_same_path_publication_is_atomic() {
+    use SimilarityMeasure::*;
+    let dir = TestDir::new();
+    let path = dir.path("corpus.fvs");
+    let broken = dir.path("broken.fvs");
+    let source = SimilarityIndex::new(corpus(7, 18), NormalizedMutualInformation);
+    let replacements = SimilarityIndex::new(corpus(2, 18), NormalizedMutualInformation);
+    let wrong = SimilarityIndex::new(corpus(2, 18), SpearmanRho);
+    source.save(&path).unwrap();
+    let original = fs::read(&path).unwrap();
+    let mut corrupt = original.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&broken, corrupt).unwrap();
+    let mut writer = SimilarityIndexWriter::create(&path, 18, NormalizedMutualInformation).unwrap();
+    writer.add_index(&replacements).unwrap();
+    for (ids, incoming, remove) in [
+        (&[0, 7][..], Some(&replacements), &[][..]),
+        (&[2, 2], Some(&replacements), &[]),
+        (&[2, 4], Some(&replacements), &[4]),
+        (&[2], Some(&replacements), &[]),
+        (&[1], None, &[]),
+        (&[0, 6], Some(&wrong), &[]),
+        (&[], None, &[7]),
+    ] {
+        assert_eq!(writer.add_file_edited(&path, 1, ids, incoming, remove).unwrap_err().kind(),
+                   io::ErrorKind::InvalidInput);
+    }
+    assert!(writer.add_file_edited(&broken, 1, &[6, 1], Some(&replacements), &[3]).is_err());
+    assert!(!writer.is_closed());
+    assert_eq!(writer.rows_written(), 2);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    writer.add_file_edited(&path, 2, &[6, 1], Some(&replacements), &[3]).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original);
+    writer.finish().unwrap();
+    let edited = source.with_replaced_index(&[6, 1], &replacements).unwrap().without_rows(&[3]).unwrap();
+    assert_eq!(fs::read(path).unwrap(), bytes(&replacements.with_appended_index(&edited).unwrap()));
+}
+
+#[test]
+fn empty_and_zero_width_shards_validate_edits_even_without_row_records() {
+    let dir = TestDir::new();
+    let src = dir.path("empty.fvs");
+    let dest = dir.path("out.fvs");
+    for measure in SimilarityMeasure::ALL {
+        let mut writer = SimilarityIndexWriter::create(&dest, 0, measure).unwrap();
+        let empty = SimilarityIndex::new(Array2::zeros((0, 0)), measure);
+        empty.save(&src).unwrap();
+        writer.add_file_edited(&src, 1, &[], Some(&empty), &[]).unwrap();
+        assert!(writer.add_file_edited(&src, 1, &[], None, &[0]).is_err());
+        let zero = SimilarityIndex::new(Array2::zeros((5, 0)), measure);
+        let one = SimilarityIndex::new(Array2::zeros((1, 0)), measure);
+        zero.save(&src).unwrap();
+        assert!(writer.add_file_edited(&src, 1, &[0], Some(&one), &[0]).is_err());
+        writer.add_file_edited(&src, 1, &[4], Some(&one), &[0]).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), bytes(&zero.with_replaced_index(&[4], &one).unwrap().without_rows(&[0]).unwrap()));
+    }
+}

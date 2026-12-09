@@ -95,6 +95,49 @@ impl PySimilarityIndexWriter {
         py.allow_threads(|| self.inner.add_file(path, chunk_rows)).map_err(writer_error)
     }
 
+    /// Append a saved shard with replacements and removals at its original IDs.
+    /// replacements may be a prepared index or a finite matrix. IDs are local
+    /// to this input file even when earlier blocks have already been appended.
+    #[pyo3(signature = (path, *, replacement_ids=None, replacements=None, remove_ids=None, chunk_rows=None))]
+    fn add_file_edited(
+        &mut self,
+        py: Python<'_>,
+        path: &PyAny,
+        replacement_ids: Option<&PyAny>,
+        replacements: Option<&PyAny>,
+        remove_ids: Option<&PyAny>,
+        chunk_rows: Option<&PyAny>,
+    ) -> PyResult<()> {
+        require_open(&self.inner)?;
+        let path = python_index::snapshot_path(py, path)?;
+        let chunk_rows = python_index::optional_index(chunk_rows, "chunk_rows")?.unwrap_or(4096);
+        let replacement_ids = replacement_ids
+            .map(|ids| python_index::row_indices(ids, "replacement_ids"))
+            .transpose()?.unwrap_or_default();
+        let remove_ids = remove_ids
+            .map(|ids| python_index::row_indices(ids, "remove_ids"))
+            .transpose()?.unwrap_or_default();
+        let prepared;
+        let replacements = match replacements {
+            None => None,
+            Some(value) => match python_index::prepared_index(value) {
+                Ok(index) => Some(index),
+                Err(_) => {
+                    let raw = python_index::matrix(py, value, "replacements", Some(self.inner.dimensions()))?;
+                    if raw.nrows() != replacement_ids.len() {
+                        return Err(PyValueError::new_err("replacement_ids must contain one ID per replacement row"));
+                    }
+                    let measure = self.inner.measure();
+                    prepared = py.allow_threads(|| crate::SimilarityIndex::new(raw, measure));
+                    Some(&prepared)
+                }
+            },
+        };
+        py.allow_threads(|| self.inner.add_file_edited(
+            path, chunk_rows, &replacement_ids, replacements, &remove_ids,
+        )).map_err(writer_error)
+    }
+
     /// Finalize counts and checksum, sync, and atomically publish the file.
     ///
     /// Finalization makes a bounded sequential pass over the temporary file;

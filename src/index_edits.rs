@@ -239,51 +239,76 @@ impl SimilarityIndex {
         let edited = edit_ids(row_ids, self.len(), false)?;
         if edited.is_empty() { return Ok(self.clone()); }
         let mut corpus = copy_corpus(self.corpus.as_ref())?;
-        match &mut corpus {
-            Corpus::Coordinates { candidates, prepared_norms } => {
-                for &row in &edited {
-                    candidates.row_mut(row).fill(f64::NAN);
-                    if let Some(norms) = prepared_norms.as_mut() { norms[row] = f64::NAN; }
-                }
-            },
-            Corpus::Ranks { ranks, valid } => {
-                for &row in &edited {
-                    ranks.row_mut(row).fill(f64::NAN);
-                    if let Some(valid) = valid.as_mut() { valid[row] = false; }
-                }
-            },
-            Corpus::Histograms { rows, .. } => {
-                for &row in &edited { rows[row] = None; }
-            },
+        for row in edited {
+            clear_prepared_row(&mut corpus, row);
         }
         Ok(Self { corpus: Arc::new(corpus), measure: self.measure })
     }
 
     fn replace_prepared(&self, row_ids: &[usize], replacements: &Self) -> Result<Self, IndexEditError> {
         let mut corpus = copy_corpus(self.corpus.as_ref())?;
-        match (&mut corpus, replacements.corpus.as_ref()) {
-            (Corpus::Coordinates { candidates, prepared_norms },
-             Corpus::Coordinates { candidates: incoming, prepared_norms: incoming_norms }) => {
-                for (source, &target) in row_ids.iter().enumerate() {
-                    candidates.row_mut(target).assign(&incoming.row(source));
-                    if let (Some(norms), Some(incoming)) = (prepared_norms.as_mut(), incoming_norms) {
-                        norms[target] = incoming[source];
-                    }
-                }
-            },
-            (Corpus::Ranks { ranks, valid }, Corpus::Ranks { ranks: incoming, valid: incoming_valid }) => {
-                for (source, &target) in row_ids.iter().enumerate() {
-                    ranks.row_mut(target).assign(&incoming.row(source));
-                    if let (Some(valid), Some(incoming)) = (valid.as_mut(), incoming_valid) {
-                        valid[target] = incoming[source];
-                    }
-                }
-            },
-            (Corpus::Histograms { rows, .. }, Corpus::Histograms { rows: incoming, .. }) => {
-                for (source, &target) in row_ids.iter().enumerate() { rows[target] = incoming[source].clone(); }
-            },
-            _ => unreachable!("matching index metrics have matching prepared representations"),
+        for (source, &target) in row_ids.iter().enumerate() {
+            copy_prepared_row(&mut corpus, target, &replacements.corpus, source);
         }
         Ok(Self { corpus: Arc::new(corpus), measure: self.measure })
+    }
+}
+
+fn clear_prepared_row(corpus: &mut Corpus, row: usize) {
+    match corpus {
+        Corpus::Coordinates { candidates, prepared_norms } => {
+            candidates.row_mut(row).fill(f64::NAN);
+            if let Some(norms) = prepared_norms { norms[row] = f64::NAN; }
+        }
+        Corpus::Ranks { ranks, valid } => {
+            ranks.row_mut(row).fill(f64::NAN);
+            if let Some(valid) = valid { valid[row] = false; }
+        }
+        Corpus::Histograms { rows, .. } => rows[row] = None,
+    }
+}
+
+fn copy_prepared_row(corpus: &mut Corpus, target: usize, replacements: &Corpus, source: usize) {
+    match (corpus, replacements) {
+        (Corpus::Coordinates { candidates, prepared_norms },
+         Corpus::Coordinates { candidates: incoming, prepared_norms: incoming_norms }) => {
+            candidates.row_mut(target).assign(&incoming.row(source));
+            if let (Some(norms), Some(incoming)) = (prepared_norms, incoming_norms) {
+                norms[target] = incoming[source];
+            }
+        }
+        (Corpus::Ranks { ranks, valid }, Corpus::Ranks { ranks: incoming, valid: incoming_valid }) => {
+            ranks.row_mut(target).assign(&incoming.row(source));
+            if let (Some(valid), Some(incoming)) = (valid, incoming_valid) {
+                valid[target] = incoming[source];
+            }
+        }
+        (Corpus::Histograms { rows, .. }, Corpus::Histograms { rows: incoming, .. }) => {
+            rows[target] = incoming[source].clone();
+        }
+        _ => unreachable!("matching index metrics have matching prepared representations"),
+    }
+}
+
+impl SimilarityIndex {
+    // The file reader returns a newly owned index per chunk. Use its unique
+    // representation directly; untouched rows need neither a copy nor preparation.
+    pub(super) fn edit_decoded_chunk(
+        &mut self,
+        offset: usize,
+        edits: &[(usize, Option<usize>)],
+        replacements: Option<&Self>,
+    ) {
+        if edits.is_empty() { return; }
+        let corpus = Arc::get_mut(&mut self.corpus).expect("a freshly decoded chunk owns its corpus");
+        for &(id, source) in edits {
+            let target = id - offset;
+            if let Some(source) = source {
+                let replacements = replacements.expect("replacement count was validated");
+                copy_prepared_row(corpus, target, &replacements.corpus, source);
+            } else {
+                clear_prepared_row(corpus, target);
+            }
+        }
     }
 }
