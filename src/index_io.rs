@@ -34,6 +34,10 @@ pub use cluster_medoids::{cluster_medoids_file, k_medoids_file, k_medoids_file_w
 mod k_medoids_pam;
 pub use k_medoids_pam::{k_medoids_pam_file, k_medoids_pam_file_with_k};
 
+#[path = "k_medoids_clara.rs"]
+mod k_medoids_clara;
+pub use k_medoids_clara::{k_medoids_clara_file, ClaraResult};
+
 #[path = "pairwise_anchors.rs"]
 mod anchors;
 

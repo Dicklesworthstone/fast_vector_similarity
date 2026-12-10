@@ -212,3 +212,40 @@ fn fit_k_medoids(
     result.set_item("seed", fit.seed)?;
     Ok(result.into())
 }
+
+/// Fit medoids on bounded samples and select by full-corpus assignment cost.
+/// Each of sampling_rounds independent samples contains sample_size distinct
+/// original rows; its PAM fit uses at most max_iterations swap rounds. Defaults
+/// are 5 samples and 100 swap rounds. The returned sample_converged flag applies
+/// only to the winning sample, not the full corpus. All labels index the sorted
+/// original medoid IDs. Sampling and metric scores use separate seed streams.
+#[pyfunction]
+#[pyo3(signature = (index_path, k, sample_size, *, sampling_rounds=None, max_iterations=None, block_rows=None, seed=None))]
+pub(crate) fn k_medoids_clara_file(
+    py: Python<'_>, index_path: &PyAny, k: &PyAny, sample_size: &PyAny,
+    sampling_rounds: Option<&PyAny>, max_iterations: Option<&PyAny>,
+    block_rows: Option<&PyAny>, seed: Option<&PyAny>,
+) -> PyResult<PyObject> {
+    let k = python_index::nonnegative_size(k, "k")?;
+    let sample_size = python_index::nonnegative_size(sample_size, "sample_size")?;
+    let rounds = sampling_rounds.map_or(Ok(5), |value| python_index::nonnegative_size(value, "sampling_rounds"))?;
+    let iterations = max_iterations.map_or(Ok(100), |value| python_index::nonnegative_size(value, "max_iterations"))?;
+    let rows = crate::python_score_file::block_rows(block_rows, "block_rows")?;
+    let seed = python_stats::seed(seed)?;
+    let path = python_index::snapshot_path(py, index_path)?;
+    let fit = py.allow_threads(|| crate::k_medoids_clara_file(
+        path, k, sample_size, rounds, iterations, seed, rows,
+    )).map_err(score_error)?;
+    let result = PyDict::new(py);
+    result.set_item("medoids", fit.medoids)?;
+    result.set_item("labels", fit.labels)?;
+    result.set_item("inertia", fit.inertia)?;
+    result.set_item("seed", fit.seed)?;
+    result.set_item("best_round", fit.best_round)?;
+    result.set_item("sampling_rounds", fit.sampling_rounds)?;
+    result.set_item("sample_size", fit.sample_size)?;
+    result.set_item("sample_inertia", fit.sample_inertia)?;
+    result.set_item("sample_iterations", fit.sample_iterations)?;
+    result.set_item("sample_converged", fit.sample_converged)?;
+    Ok(result.into())
+}

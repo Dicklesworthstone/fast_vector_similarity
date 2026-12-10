@@ -151,7 +151,7 @@ pub struct KMedoidsResult {
     pub seed: u64,
 }
 
-fn assign(
+pub(super) fn assign(
     source: &mut PinnedSnapshot, medoids: &[usize], seed: u64, block_rows: usize,
 ) -> io::Result<(Vec<usize>, f64)> {
     let mut sorted = medoids.to_vec();

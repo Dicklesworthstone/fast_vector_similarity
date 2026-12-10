@@ -1377,6 +1377,57 @@ Rust exposes `k_medoids_pam_file(path, &initial_medoids, max_iterations,
 seed, block_rows)` and `k_medoids_pam_file_with_k(path, k, max_iterations,
 seed, block_rows)`, both returning `KMedoidsResult`.
 
+#### Sampled fitting for large corpora
+
+Use `k_medoids_clara_file` when evaluating every full-corpus medoid replacement
+would be too expensive. Each round draws a uniform sample of original rows,
+fits PAM on that sample, assigns the complete corpus to the resulting medoids,
+and measures the full-corpus distance sum. The candidate with the lowest
+full-corpus cost wins:
+
+```python
+fit = fvs.k_medoids_clara_file(
+    "embeddings.fvs", k=12, sample_size=512,
+    sampling_rounds=5, max_iterations=100, block_rows=128, seed=42,
+)
+representatives = [documents[row] for row in fit["medoids"]]
+assigned_representative = [representatives[slot] for slot in fit["labels"]]
+print(fit["inertia"], fit["best_round"], fit["sample_inertia"])
+```
+
+Choose `1 <= k <= sample_size <= number_of_rows`. Python defaults to five
+sampling rounds and 100 PAM swap rounds per sample. Samples contain distinct
+original rows; the first `k` draws initialize that sample's fit. Sampling uses
+an independent stream derived from the returned seed. Pair scores retain
+the original corpus row IDs and the root metric seed, so randomized metrics
+agree with the corresponding full-corpus pairwise distances.
+
+The result contains sorted original `medoids`, full-corpus `labels` and
+`inertia`, and the reusable `seed`. It also reports `sample_size`,
+`sampling_rounds`, the zero-based winning `best_round`, and that sample's
+`sample_inertia`, `sample_iterations`, and `sample_converged`. Sample convergence
+does not certify a local or global optimum on the complete corpus. Equal
+full-corpus costs favor the lexicographically smallest sorted medoid list,
+then the earliest sampling round. Medoids own their rows; other assignment
+ties favor the lowest original medoid ID.
+
+With the same seed and sample size, increasing `sampling_rounds` retains the
+earlier candidates, so the returned full-corpus inertia cannot increase.
+Set `max_iterations=0` to evaluate the initial medoids from each sample.
+When `sample_size == k`, each sampled row already represents itself and
+sample pair scores are skipped. Otherwise sampled pairs must have finite
+distances. Full-corpus assignment uses the existing k-medoids finite-distance
+rules. Every pass validates the same pinned snapshot, including early returns.
+
+For sample size `s`, each sampling round scores at most `s*(s-1)/2` sampled
+pairs plus `n*k` full-corpus assignment pairs. Sample PAM reuses an `s*s`
+distance matrix instead of rescoring pairs at each swap. Working memory is
+`O(n + s² + b*d)` plus metric scratch; the full corpus stays on disk.
+Sampling bounds scoring work, but scattered rows still require decoding
+intervening records during validated scans. Rust exposes
+`k_medoids_clara_file(path, k, sample_size, sampling_rounds, max_iterations,
+seed, block_rows)`, returning `ClaraResult` with the same fields.
+
 ### Evaluating a clustering from a saved index
 
 `silhouette_score_file` gives the mean silhouette for cluster labels in snapshot

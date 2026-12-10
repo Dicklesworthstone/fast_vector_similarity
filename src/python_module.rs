@@ -298,6 +298,7 @@ fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(python_silhouette::cluster_medoids_file, m)?)?;
     m.add_function(wrap_pyfunction!(python_silhouette::k_medoids_file, m)?)?;
     m.add_function(wrap_pyfunction!(python_silhouette::k_medoids_pam_file, m)?)?;
+    m.add_function(wrap_pyfunction!(python_silhouette::k_medoids_clara_file, m)?)?;
     m.add_function(wrap_pyfunction!(python_silhouette::silhouette_samples_file, m)?)?;
     m.add_function(wrap_pyfunction!(python_silhouette::silhouette_score_file, m)?)?;
     m.add_function(wrap_pyfunction!(python_silhouette::silhouette_scores_file, m)?)?;
