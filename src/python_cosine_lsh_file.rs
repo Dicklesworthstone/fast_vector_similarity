@@ -80,6 +80,24 @@ impl PyCosineLshFileIndex {
         )).map_err(error)
     }
 
+    /// Append a saved prepared cosine shard without loading or rehashing the
+    /// existing corpus. New rows follow all original slots. The actual saved
+    /// planes and old postings are reused, including retained empty generations.
+    /// block_rows bounds decoded rows and posting sort runs. Temporary incoming
+    /// data and runs sit beside destination, which is atomically replaced only
+    /// after complete validation. This handle stays on its original generation;
+    /// reopen destination to query the appended one, including same-path writes.
+    #[pyo3(signature = (source, destination, *, block_rows=None))]
+    fn append_from_file(
+        &self, py: Python<'_>, source: &PyAny, destination: &PyAny, block_rows: Option<&PyAny>,
+    ) -> PyResult<()> {
+        let index = self.require_open()?;
+        let source = python_index::snapshot_path(py, source)?;
+        let destination = python_index::snapshot_path(py, destination)?;
+        let block_rows = size(block_rows, "block_rows", 1024)?;
+        py.allow_threads(|| index.append_from_file(source, destination, block_rows)).map_err(error)
+    }
+
     /// Validate and open an existing v1 or v2 .fvslsh snapshot. This does not
     /// rewrite the file or regenerate its planes from the seed. Opening scans
     /// the complete snapshot; reuse the returned handle for repeated queries.

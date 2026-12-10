@@ -41,12 +41,18 @@ pub(super) struct Encoder<W: Write> {
 }
 
 impl<W: Write> Encoder<W> {
+    // Both the angular container and its embedded prepared corpus use the
+    // same streaming FNV-1a checksum, with the checksum excluded from itself.
+    pub(super) fn new(output: W) -> Self {
+        Self { inner: BufWriter::new(output), hash: HASH_OFFSET }
+    }
+
     pub(super) fn start(
         output: W, tables: usize, bits: usize, seed: u64, corpus_bytes: u64, retained_planes: bool,
     ) -> io::Result<Self> {
         let version = if retained_planes { VERSION_WITH_PLANE_FLAGS } else { VERSION };
         let flags = if retained_planes { HAS_PLANES } else { 0 };
-        let mut writer = Encoder { inner: BufWriter::new(output), hash: HASH_OFFSET };
+        let mut writer = Self::new(output);
         writer.write_all(MAGIC)?;
         writer.write_all(&version.to_le_bytes())?;
         writer.write_all(&flags.to_le_bytes())?;

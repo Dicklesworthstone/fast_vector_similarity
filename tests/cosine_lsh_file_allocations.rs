@@ -1,4 +1,4 @@
-//! Peak-allocation regression for disk-backed construction, opening and duplicate-heavy ranking.
+//! Peak-allocation regression for disk-backed construction, growth, opening and ranking.
 use fast_vector_similarity::{CosineLshFileIndex, SimilarityIndex, SimilarityMeasure};
 use ndarray::{array, Array2};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -155,4 +155,24 @@ fn building_opening_and_ranking_stay_bounded_for_large_saved_buckets() {
     assert!(many_peak < BUDGET, "batch shard append retained {many_peak} bytes");
     assert_eq!(streams.matches(), batch);
     assert_eq!(streams.rows_seen(), ROWS);
+
+    // Both the original and incoming corpus exceed the allocation budget.
+    // Appending must retain only bounded row/run blocks, not either corpus or
+    // the old/new posting arrays. Reuse the open handle so this measures the
+    // append itself independently of initial validation and Rayon startup.
+    let appended = path.with_extension("appended.fvslsh");
+    let _remove_appended = Remove(appended.clone());
+    let ((), append_peak, append_largest) = pool.install(|| measure(|| {
+        disk.append_from_file(&source, &appended, 128).unwrap()
+    }));
+    assert!(append_peak < BUDGET, "append retained {append_peak} bytes; budget {BUDGET}");
+    assert!(append_largest < BUDGET, "append requested {append_largest} bytes at once");
+    let grown = CosineLshFileIndex::open(&appended).unwrap();
+    assert_eq!(grown.len(), ROWS * 2);
+    let selected = fast_vector_similarity::CandidateSelection::new(ROWS * 2, [ROWS, ROWS + 1, ROWS * 2 - 1]).unwrap();
+    let options = fast_vector_similarity::SearchOptions {
+        selection: Some(&selected), ..fast_vector_similarity::SearchOptions::default()
+    };
+    assert_eq!(grown.top_k_filtered(&array![1.0], 11, 2, options).unwrap()
+        .iter().map(|hit| hit.index).collect::<Vec<_>>(), [ROWS, ROWS + 1, ROWS * 2 - 1]);
 }

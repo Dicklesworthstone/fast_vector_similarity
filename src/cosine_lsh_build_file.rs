@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 const FAN_IN: usize = 16;
 const POSTING_SIZE: u64 = 16;
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn create(parent: &Path) -> io::Result<Self> {
+    pub(super) fn create(parent: &Path) -> io::Result<Self> {
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -34,6 +34,8 @@ impl Scratch {
             }
         }
     }
+
+    pub(super) fn path(&self, name: &str) -> PathBuf { self.0.join(name) }
 }
 
 impl Drop for Scratch {
@@ -44,9 +46,13 @@ impl Drop for Scratch {
 
 // The embedded bytes must describe exactly the observations used for hashing.
 // Copy the stream as the validating decoder consumes it, including its checksum.
-struct CopyingReader<'a, W> {
+pub(super) struct CopyingReader<'a, W> {
     input: File,
     output: &'a mut W,
+}
+
+impl<'a, W> CopyingReader<'a, W> {
+    pub(super) fn new(input: File, output: &'a mut W) -> Self { Self { input, output } }
 }
 
 impl<W: Write> Read for CopyingReader<'_, W> {
@@ -62,20 +68,33 @@ fn write_posting(output: &mut impl Write, (key, row): (u64, u64)) -> io::Result<
     output.write_all(&row.to_le_bytes())
 }
 
-struct TableRuns {
+pub(super) struct TableRuns {
     table: Table,
     path: PathBuf,
     runs: BufWriter<File>,
 }
 
 impl TableRuns {
-    fn create(
+    pub(super) fn create(
         scratch: &Scratch, number: usize, dimensions: usize, bits: usize, seed: u64,
     ) -> io::Result<Self> {
+        let seed = crate::stats::derive_seed(seed, LSH_STREAM, number as u64);
+        Self::with_table(scratch, number, Table::with_planes(dimensions, bits, seed))
+    }
+
+    pub(super) fn from_table(scratch: &Scratch, number: usize, table: &Table) -> io::Result<Self> {
+        let mut planes = Vec::new();
+        planes.try_reserve_exact(table.planes.len()).map_err(|error| {
+            io::Error::new(io::ErrorKind::OutOfMemory, error.to_string())
+        })?;
+        planes.extend_from_slice(&table.planes);
+        Self::with_table(scratch, number, Table { planes, postings: Vec::new() })
+    }
+
+    fn with_table(scratch: &Scratch, number: usize, table: Table) -> io::Result<Self> {
         let path = scratch.0.join(number.to_string());
         let runs = BufWriter::new(File::create(&path)?);
-        let seed = crate::stats::derive_seed(seed, LSH_STREAM, number as u64);
-        Ok(Self { table: Table::with_planes(dimensions, bits, seed), path, runs })
+        Ok(Self { table, path, runs })
     }
 
     fn flush_run(&mut self) -> io::Result<()> {
@@ -86,7 +105,7 @@ impl TableRuns {
         Ok(())
     }
 
-    fn add_block(
+    pub(super) fn add_block(
         &mut self, candidates: &Array2<f64>, norms: &[f64], offset: usize, run_size: usize,
     ) -> io::Result<()> {
         for (local, &norm) in norms.iter().enumerate() {
@@ -101,15 +120,26 @@ impl TableRuns {
         Ok(())
     }
 
-    fn emit(
+    pub(super) fn write_planes(&self, output: &mut impl Write) -> io::Result<()> {
+        for coefficient in &self.table.planes {
+            output.write_all(&coefficient.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn emit(self, scratch: &Scratch, rows: usize, run_size: usize, output: &mut impl Write)
+        -> io::Result<()> {
+        self.write_planes(output)?;
+        self.emit_postings(scratch, rows, run_size, output)
+    }
+
+    pub(super) fn emit_postings(
         mut self, scratch: &Scratch, rows: usize, run_size: usize, output: &mut impl Write,
     ) -> io::Result<()> {
         self.flush_run()?;
         self.runs.flush()?;
         drop(self.runs);
-        for coefficient in self.table.planes {
-            output.write_all(&coefficient.to_le_bytes())?;
-        }
+        drop(self.table);
 
         // Intermediate passes alternate between two paths. The number of
         // paths, run cursors and open file handles never grows with the corpus.
