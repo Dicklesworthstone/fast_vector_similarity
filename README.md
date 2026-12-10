@@ -1329,6 +1329,54 @@ O(n + b*d + b²) plus metric scratch for vectors of dimension d. Rust exposes
 the same fields on `KMedoidsResult`. Use `k_medoids_file_with_k` for seeded
 count-based initialization.
 
+#### Refining a partition with global medoid swaps
+
+An alternating fit can reach a fixed point even when replacing one medoid
+with a row from another cluster would lower the total distance.
+`k_medoids_pam_file` evaluates every such replacement and accepts the one
+with the smallest strictly improved objective. Start from an existing fit
+to refine it, or supply initial row IDs or `k` directly:
+
+```python
+initial = fvs.k_medoids_file("embeddings.fvs", k=3, seed=42)
+refined = fvs.k_medoids_pam_file(
+    "embeddings.fvs", initial["medoids"], seed=initial["seed"],
+    max_iterations=100, block_rows=128,
+)
+print(initial["inertia"], refined["inertia"])
+```
+
+The result has the same fields as the alternating fit. `iterations` counts
+attempted swap rounds; `converged=True` means no single-medoid replacement
+improves the objective. This is a local optimum over all single replacements;
+different initial medoids can still lead to different results. If the round
+limit is reached after an accepted swap, labels and inertia describe that
+new medoid set and convergence remains false. A zero limit returns only the
+initial assignment.
+
+The incoming row inherits the outgoing medoid's cluster slot. Medoids own
+their rows, and other assignment ties favor the lowest original medoid ID.
+Equal replacement objectives favor the lowest incoming ID, then the lowest
+outgoing ID. Each objective adds distances in original row order, preserving
+results across block sizes without subtracting nearly equal total costs.
+Reuse the original fit's seed when refining a stochastic similarity measure.
+
+Global swaps require finite distances between distinct rows, including
+between current medoids. Undefined distances report the original row IDs.
+When every row is already a medoid, no pair scores are needed. Every call
+validates the full pinned snapshot, including zero-round evaluations.
+
+No all-pairs distance matrix is retained. For `n` rows, `k` medoids, dimension
+`d`, and block size `b`, each swap round uses at most `n*(n-k)` pair scores
+and `O(n*k*(n-k))` objective additions. An accepted swap requires at most
+`n*k` further assignment scores. Working storage is `O(n + b*k + b*d)` plus
+metric scratch. Batches share candidate scans; global refinement can still
+be expensive for large corpora or large `k`.
+
+Rust exposes `k_medoids_pam_file(path, &initial_medoids, max_iterations,
+seed, block_rows)` and `k_medoids_pam_file_with_k(path, k, max_iterations,
+seed, block_rows)`, both returning `KMedoidsResult`.
+
 ### Evaluating a clustering from a saved index
 
 `silhouette_score_file` gives the mean silhouette for cluster labels in snapshot

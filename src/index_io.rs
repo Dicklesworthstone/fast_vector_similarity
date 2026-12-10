@@ -30,6 +30,10 @@ pub use density_clusters::{dbscan_file, dbscan_file_many};
 mod cluster_medoids;
 pub use cluster_medoids::{cluster_medoids_file, k_medoids_file, k_medoids_file_with_k, KMedoidsResult};
 
+#[path = "k_medoids_pam.rs"]
+mod k_medoids_pam;
+pub use k_medoids_pam::{k_medoids_pam_file, k_medoids_pam_file_with_k};
+
 #[path = "pairwise_anchors.rs"]
 mod anchors;
 

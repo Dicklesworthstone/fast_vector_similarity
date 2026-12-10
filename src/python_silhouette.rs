@@ -158,6 +158,28 @@ pub(crate) fn k_medoids_file(
     py: Python<'_>, index_path: &PyAny, initial_medoids: Option<&PyAny>, k: Option<&PyAny>,
     max_iterations: Option<&PyAny>, block_rows: Option<&PyAny>, seed: Option<&PyAny>,
 ) -> PyResult<PyObject> {
+    fit_k_medoids(py, index_path, initial_medoids, k, max_iterations, block_rows, seed, false)
+}
+
+/// Fit or refine k-medoids by globally replacing one medoid per round.
+/// Supply distinct original row IDs, including medoids from k_medoids_file,
+/// or use k for seeded initialization. The default limit is 100 swap rounds;
+/// zero evaluates the initial assignment. Returns the same fields as
+/// k_medoids_file. Converged means no single replacement improves inertia.
+#[pyfunction]
+#[pyo3(signature = (index_path, initial_medoids=None, *, k=None, max_iterations=None, block_rows=None, seed=None))]
+pub(crate) fn k_medoids_pam_file(
+    py: Python<'_>, index_path: &PyAny, initial_medoids: Option<&PyAny>, k: Option<&PyAny>,
+    max_iterations: Option<&PyAny>, block_rows: Option<&PyAny>, seed: Option<&PyAny>,
+) -> PyResult<PyObject> {
+    fit_k_medoids(py, index_path, initial_medoids, k, max_iterations, block_rows, seed, true)
+}
+
+fn fit_k_medoids(
+    py: Python<'_>, index_path: &PyAny, initial_medoids: Option<&PyAny>, k: Option<&PyAny>,
+    max_iterations: Option<&PyAny>, block_rows: Option<&PyAny>, seed: Option<&PyAny>,
+    use_pam: bool,
+) -> PyResult<PyObject> {
     let rows = crate::python_score_file::block_rows(block_rows, "block_rows")?;
     let iterations = max_iterations.map_or(Ok(100), |value| python_index::nonnegative_size(value, "max_iterations"))?;
     let seed = python_stats::seed(seed)?;
@@ -165,11 +187,19 @@ pub(crate) fn k_medoids_file(
     let fit = match (initial_medoids, k) {
         (Some(ids), None) => {
             let initial = python_index::row_indices(ids, "initial_medoids")?;
-            py.allow_threads(|| crate::k_medoids_file(path, &initial, iterations, seed, rows))
+            py.allow_threads(|| if use_pam {
+                crate::k_medoids_pam_file(path, &initial, iterations, seed, rows)
+            } else {
+                crate::k_medoids_file(path, &initial, iterations, seed, rows)
+            })
         }
         (None, Some(count)) => {
             let count = python_index::nonnegative_size(count, "k")?;
-            py.allow_threads(|| crate::k_medoids_file_with_k(path, count, iterations, seed, rows))
+            py.allow_threads(|| if use_pam {
+                crate::k_medoids_pam_file_with_k(path, count, iterations, seed, rows)
+            } else {
+                crate::k_medoids_file_with_k(path, count, iterations, seed, rows)
+            })
         }
         _ => return Err(PyValueError::new_err("supply exactly one of initial_medoids and k")),
     }.map_err(score_error)?;

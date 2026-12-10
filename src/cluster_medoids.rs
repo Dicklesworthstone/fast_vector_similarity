@@ -134,7 +134,7 @@ fn medoid_update(
     }).collect())
 }
 
-/// Outcome of alternating nearest-medoid assignment and within-cluster medoid updates.
+/// Outcome of alternating medoid updates or global PAM replacement rounds.
 #[derive(Debug)]
 pub struct KMedoidsResult {
     /// One original row ID per cluster, in the original cluster-slot order.
@@ -143,9 +143,9 @@ pub struct KMedoidsResult {
     pub labels: Vec<usize>,
     /// Sum of distances to the returned medoids, accumulated in original row order.
     pub inertia: f64,
-    /// Number of medoid-update rounds attempted after the initial assignment.
+    /// Number of update or swap rounds attempted after the initial assignment.
     pub iterations: usize,
-    /// True when the fitted partition and medoids have reached a fixed point.
+    /// True at an alternating fixed point, or when no PAM swap improves inertia.
     pub converged: bool,
     /// Seed shared by every pair score during this fit.
     pub seed: u64,
@@ -256,7 +256,7 @@ pub fn k_medoids_file_with_k(
 // Partial Fisher–Yates on a virtual identity permutation. Keep only the
 // positions whose values changed, so a huge population costs O(k) space.
 // Each draw removes one uniformly chosen member of the shrinking prefix.
-fn sample_initial(rows: usize, k: usize, seed: u64) -> io::Result<Vec<usize>> {
+pub(super) fn sample_initial(rows: usize, k: usize, seed: u64) -> io::Result<Vec<usize>> {
     debug_assert!(k <= rows);
     const INITIALIZATION_STREAM: u64 = 0x4b4d_4544_494e_4954;
     let mut rng = StdRng::seed_from_u64(crate::stats::derive_seed(seed, INITIALIZATION_STREAM, 0));
