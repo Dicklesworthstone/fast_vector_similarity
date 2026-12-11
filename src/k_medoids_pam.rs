@@ -3,9 +3,10 @@
 use super::{
     allocation,
     anchors::read_anchors,
-    cluster_medoids::{sample_initial, KMedoidsResult},
+    cluster_medoids::KMedoidsResult,
     file_tiles::validate_block_rows,
     invalid,
+    k_medoids_build::{initialize, MedoidInitialization},
     pinned::PinnedSnapshot,
 };
 use crate::pairwise::prepare_pairwise_queries;
@@ -307,6 +308,25 @@ pub fn k_medoids_pam_file_with_k(
     seed: Option<u64>,
     block_rows: usize,
 ) -> io::Result<KMedoidsResult> {
+    k_medoids_pam_file_with_init(
+        path, k, max_iterations, seed, block_rows, MedoidInitialization::Random,
+    )
+}
+
+/// Fit PAM from k rows chosen by uniform sampling or exact greedy BUILD.
+/// BUILD adds the original row minimizing the complete remaining assignment
+/// cost, with lowest-row-ID ties. Initialization can cost O(k*n²) scores and
+/// additions but does not retain a full distance matrix. It shares one pinned
+/// snapshot and metric seed with the PAM fit. The iteration count and convergence
+/// flag describe PAM swap rounds only; zero returns the initial assignment.
+pub fn k_medoids_pam_file_with_init(
+    path: impl AsRef<Path>,
+    k: usize,
+    max_iterations: usize,
+    seed: Option<u64>,
+    block_rows: usize,
+    initialization: MedoidInitialization,
+) -> io::Result<KMedoidsResult> {
     validate_block_rows(block_rows)?;
     let (mut source, reader) = PinnedSnapshot::open(path)?;
     if k == 0 || k > source.len() {
@@ -317,6 +337,6 @@ pub fn k_medoids_pam_file_with_k(
     }
     source.drain_pass(reader, block_rows)?;
     let seed = seed.unwrap_or_else(rand::random);
-    let initial = sample_initial(source.len(), k, seed)?;
+    let initial = initialize(&mut source, k, seed, block_rows, initialization)?;
     fit(&mut source, &initial, max_iterations, seed, block_rows)
 }

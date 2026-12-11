@@ -6,6 +6,7 @@ use super::{
     cluster_medoids::{assign, sample_initial},
     file_tiles::validate_block_rows,
     invalid,
+    k_medoids_build::{build_sample, MedoidInitialization},
     pinned::PinnedSnapshot,
 };
 use rayon::prelude::*;
@@ -260,6 +261,30 @@ pub fn k_medoids_clara_file(
     seed: Option<u64>,
     block_rows: usize,
 ) -> io::Result<ClaraResult> {
+    k_medoids_clara_file_with_init(
+        path, k, sample_size, sampling_rounds, max_iterations, seed, block_rows,
+        MedoidInitialization::Random,
+    )
+}
+
+/// CLARA with uniform-draw or greedy BUILD initialization of each sample.
+/// The samples and their original-ID metric scores are identical for both
+/// methods. Build selects representatives using the already cached sample
+/// matrix, adding O(k*s²) objective additions per sample without extra pair
+/// scoring. Sample costs are summed in original row order and ties favor the
+/// lowest original row ID. Reported sample iterations and convergence describe
+/// only the following PAM swap rounds; max_iterations=0 evaluates BUILD alone.
+/// Increasing sampling_rounds retains the earlier candidate sequence.
+pub fn k_medoids_clara_file_with_init(
+    path: impl AsRef<Path>,
+    k: usize,
+    sample_size: usize,
+    sampling_rounds: usize,
+    max_iterations: usize,
+    seed: Option<u64>,
+    block_rows: usize,
+    initialization: MedoidInitialization,
+) -> io::Result<ClaraResult> {
     validate_block_rows(block_rows)?;
     if k == 0 || sample_size < k || sampling_rounds == 0 {
         return Err(io::Error::new(
@@ -289,7 +314,7 @@ pub fn k_medoids_clara_file(
     let mut best: Option<ClaraResult> = None;
     for round in 0..sampling_rounds {
         let mut ids = sample(source.len(), sample_size, seed, round)?;
-        let initial = ids[..k].to_vec();
+        let mut initial = ids[..k].to_vec();
         ids.sort_unstable();
         let fit = if sample_size == k {
             SampleFit {
@@ -300,6 +325,9 @@ pub fn k_medoids_clara_file(
             }
         } else {
             let distances = sample_distances(&mut source, &ids, seed, block_rows)?;
+            if initialization == MedoidInitialization::Build {
+                initial = build_sample(&distances, &ids, k);
+            }
             fit_sample(&distances, &ids, &initial, max_iterations)
         };
         let (labels, inertia) = assign(&mut source, &fit.medoids, seed, block_rows)?;
@@ -432,6 +460,60 @@ mod tests {
             iterations,
             converged,
         }
+    }
+
+    #[test]
+    fn build_samples_keep_original_ids_and_match_dense_greedy_selection() {
+        let path = std::env::temp_dir().join(format!("fvs-clara-build-{}.fvs", rand::random::<u64>()));
+        let population: Vec<_> = (0..9).collect();
+        for metric in SimilarityMeasure::ALL {
+            let dimensions = if metric == SimilarityMeasure::ApproximateDistanceCorrelation { 1023 } else { 41 };
+            let rows = Array2::from_shape_fn((9, dimensions), |(r, c)| {
+                ((c * c + (r + 3) * c + r * 31 + c / (r + 1)) % 149) as f64
+            });
+            let index = SimilarityIndex::new(rows, metric);
+            index.save(&path).unwrap();
+            let seed = 461;
+            let full = index.pairwise_distances(Some(seed));
+            let mut expected: Option<(f64, Vec<usize>, Vec<usize>, f64, usize)> = None;
+            for round in 0..2 {
+                let mut sampled = sample(9, 5, seed, round).unwrap();
+                sampled.sort_unstable();
+                let mut initial = Vec::new();
+                for _ in 0..2 {
+                    let incoming = sampled.iter().copied().filter(|row| !initial.contains(row)).map(|row| {
+                        let mut proposed = initial.clone();
+                        proposed.push(row);
+                        (dense_assignment(&full, &sampled, &proposed).1, row)
+                    }).min_by(|(a_cost, a), (b_cost, b)| a_cost.total_cmp(b_cost).then(a.cmp(b))).unwrap().1;
+                    initial.push(incoming);
+                }
+                let (mut source, reader) = PinnedSnapshot::open(&path).unwrap();
+                source.drain_pass(reader, 2).unwrap();
+                let cached = sample_distances(&mut source, &sampled, seed, 2).unwrap();
+                assert_eq!(build_sample(&cached, &sampled, 2), initial, "{metric:?}, round {round}");
+                initial.sort_unstable();
+                let sample_cost = dense_assignment(&full, &sampled, &initial).1;
+                let (labels, full_cost) = dense_assignment(&full, &population, &initial);
+                if expected.as_ref().is_none_or(|(cost, medoids, _, _, _)| {
+                    full_cost.total_cmp(cost).then(initial.cmp(medoids)).is_lt()
+                }) {
+                    expected = Some((full_cost, initial, labels, sample_cost, round));
+                }
+            }
+            let (cost, medoids, labels, sample_cost, round) = expected.unwrap();
+            let actual = k_medoids_clara_file_with_init(
+                &path, 2, 5, 2, 0, Some(seed), 3, MedoidInitialization::Build,
+            ).unwrap();
+            assert_eq!(actual.medoids, medoids, "{metric:?}");
+            assert_eq!(actual.labels, labels);
+            assert_eq!(actual.inertia.to_bits(), cost.to_bits());
+            assert_eq!(actual.sample_inertia.to_bits(), sample_cost.to_bits());
+            assert_eq!(actual.best_round, round);
+            assert_eq!(actual.sample_iterations, 0);
+            assert!(!actual.sample_converged);
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

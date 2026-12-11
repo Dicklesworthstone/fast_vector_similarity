@@ -57,8 +57,10 @@ pub use cosine_index::CosineIndex;
 pub use index::{CosineLshError, CosineLshFileIndex, CosineLshFileTopK, CosineLshIndex, CosineLshTopKRows, IndexEditError, SimilarityIndex};
 pub use index::persistence::{
     connected_components_file, single_linkage_file, SingleLinkageForest,
-    cluster_medoids_file, k_medoids_file, k_medoids_file_with_k, k_medoids_pam_file,
-    k_medoids_pam_file_with_k, k_medoids_clara_file, KMedoidsResult, ClaraResult,
+    cluster_medoids_file, k_medoids_file, k_medoids_file_with_k, k_medoids_file_with_init, k_medoids_pam_file,
+    k_medoids_pam_file_with_k, k_medoids_pam_file_with_init, k_medoids_clara_file,
+    k_medoids_clara_file_with_init, k_medoids_build_file, MedoidInitialization,
+    MedoidBuildResult, KMedoidsResult, ClaraResult,
     MedoidFilePredictions, MedoidModel, MedoidPrediction,
     dbscan_file, dbscan_file_many, PairwiseFileEdges, ScoreFileEdges, SimilarityEdge,
     silhouette_samples_file, silhouette_samples_file_selected, silhouette_score_file_selected, silhouette_score_file, silhouette_scores_file, silhouette_scores_file_selected,

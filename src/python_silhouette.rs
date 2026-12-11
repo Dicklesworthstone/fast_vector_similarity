@@ -150,15 +150,17 @@ pub(crate) fn cluster_medoids_file(
 
 /// Fit k-medoids from distinct original row IDs or a count k. The default
 /// limit is 100 alternating update rounds. Use zero for initial assignment only.
+/// With k, init="random" samples uniformly and init="build" greedily minimizes
+/// full-corpus assignment cost. BUILD can take O(k*n²) metric scores.
 /// Returns a dict containing medoids, labels, inertia, iterations, converged,
 /// and seed. Each label indexes the corresponding entry of medoids.
 #[pyfunction]
-#[pyo3(signature = (index_path, initial_medoids=None, *, k=None, max_iterations=None, block_rows=None, seed=None))]
+#[pyo3(signature = (index_path, initial_medoids=None, *, k=None, max_iterations=None, block_rows=None, seed=None, init="random"))]
 pub(crate) fn k_medoids_file(
     py: Python<'_>, index_path: &PyAny, initial_medoids: Option<&PyAny>, k: Option<&PyAny>,
-    max_iterations: Option<&PyAny>, block_rows: Option<&PyAny>, seed: Option<&PyAny>,
+    max_iterations: Option<&PyAny>, block_rows: Option<&PyAny>, seed: Option<&PyAny>, init: &str,
 ) -> PyResult<PyObject> {
-    fit_k_medoids(py, index_path, initial_medoids, k, max_iterations, block_rows, seed, false)
+    fit_k_medoids(py, index_path, initial_medoids, k, max_iterations, block_rows, seed, false, init)
 }
 
 /// Fit or refine k-medoids by globally replacing one medoid per round.
@@ -166,26 +168,40 @@ pub(crate) fn k_medoids_file(
 /// or use k for seeded initialization. The default limit is 100 swap rounds;
 /// zero evaluates the initial assignment. Returns the same fields as
 /// k_medoids_file. Converged means no single replacement improves inertia.
+/// With k, init="build" chooses greedy representatives before the swap rounds;
+/// init="random" retains uniform sampling. Explicit medoids need no BUILD step.
 #[pyfunction]
-#[pyo3(signature = (index_path, initial_medoids=None, *, k=None, max_iterations=None, block_rows=None, seed=None))]
+#[pyo3(signature = (index_path, initial_medoids=None, *, k=None, max_iterations=None, block_rows=None, seed=None, init="random"))]
 pub(crate) fn k_medoids_pam_file(
     py: Python<'_>, index_path: &PyAny, initial_medoids: Option<&PyAny>, k: Option<&PyAny>,
-    max_iterations: Option<&PyAny>, block_rows: Option<&PyAny>, seed: Option<&PyAny>,
+    max_iterations: Option<&PyAny>, block_rows: Option<&PyAny>, seed: Option<&PyAny>, init: &str,
 ) -> PyResult<PyObject> {
-    fit_k_medoids(py, index_path, initial_medoids, k, max_iterations, block_rows, seed, true)
+    fit_k_medoids(py, index_path, initial_medoids, k, max_iterations, block_rows, seed, true, init)
+}
+
+fn medoid_initialization(init: &str) -> PyResult<crate::MedoidInitialization> {
+    match init {
+        "random" => Ok(crate::MedoidInitialization::Random),
+        "build" => Ok(crate::MedoidInitialization::Build),
+        _ => Err(PyValueError::new_err("init must be 'random' or 'build'")),
+    }
 }
 
 fn fit_k_medoids(
     py: Python<'_>, index_path: &PyAny, initial_medoids: Option<&PyAny>, k: Option<&PyAny>,
     max_iterations: Option<&PyAny>, block_rows: Option<&PyAny>, seed: Option<&PyAny>,
-    use_pam: bool,
+    use_pam: bool, init: &str,
 ) -> PyResult<PyObject> {
+    let initialization = medoid_initialization(init)?;
     let rows = crate::python_score_file::block_rows(block_rows, "block_rows")?;
     let iterations = max_iterations.map_or(Ok(100), |value| python_index::nonnegative_size(value, "max_iterations"))?;
     let seed = python_stats::seed(seed)?;
     let path = python_index::snapshot_path(py, index_path)?;
     let fit = match (initial_medoids, k) {
         (Some(ids), None) => {
+            if initialization == crate::MedoidInitialization::Build {
+                return Err(PyValueError::new_err("init='build' requires k instead of initial_medoids"));
+            }
             let initial = python_index::row_indices(ids, "initial_medoids")?;
             py.allow_threads(|| if use_pam {
                 crate::k_medoids_pam_file(path, &initial, iterations, seed, rows)
@@ -196,9 +212,9 @@ fn fit_k_medoids(
         (None, Some(count)) => {
             let count = python_index::nonnegative_size(count, "k")?;
             py.allow_threads(|| if use_pam {
-                crate::k_medoids_pam_file_with_k(path, count, iterations, seed, rows)
+                crate::k_medoids_pam_file_with_init(path, count, iterations, seed, rows, initialization)
             } else {
-                crate::k_medoids_file_with_k(path, count, iterations, seed, rows)
+                crate::k_medoids_file_with_init(path, count, iterations, seed, rows, initialization)
             })
         }
         _ => return Err(PyValueError::new_err("supply exactly one of initial_medoids and k")),
@@ -213,19 +229,48 @@ fn fit_k_medoids(
     Ok(result.into())
 }
 
+/// Choose greedy BUILD representatives using complete original-row objectives.
+/// Return medoids in selection order, labels indexing those medoids, inertia,
+/// and the metric seed. Ties favor the lowest original row ID; medoids own their
+/// rows. This initializes representatives without claiming PAM convergence.
+/// Requires 1 <= k <= n. For k < n all distinct distances must be finite; k=n
+/// returns every row without pair scoring. Memory is bounded by row summaries
+/// and prepared blocks; exhaustive BUILD can take O(k*n²) metric scores.
+#[pyfunction]
+#[pyo3(signature = (index_path, k, *, block_rows=None, seed=None))]
+pub(crate) fn k_medoids_build_file(
+    py: Python<'_>, index_path: &PyAny, k: &PyAny,
+    block_rows: Option<&PyAny>, seed: Option<&PyAny>,
+) -> PyResult<PyObject> {
+    let k = python_index::nonnegative_size(k, "k")?;
+    let rows = crate::python_score_file::block_rows(block_rows, "block_rows")?;
+    let seed = python_stats::seed(seed)?;
+    let path = python_index::snapshot_path(py, index_path)?;
+    let fit = py.allow_threads(|| crate::k_medoids_build_file(path, k, seed, rows)).map_err(score_error)?;
+    let result = PyDict::new(py);
+    result.set_item("medoids", fit.medoids)?;
+    result.set_item("labels", fit.labels)?;
+    result.set_item("inertia", fit.inertia)?;
+    result.set_item("seed", fit.seed)?;
+    Ok(result.into())
+}
+
 /// Fit medoids on bounded samples and select by full-corpus assignment cost.
 /// Each of sampling_rounds independent samples contains sample_size distinct
 /// original rows; its PAM fit uses at most max_iterations swap rounds. Defaults
 /// are 5 samples and 100 swap rounds. The returned sample_converged flag applies
 /// only to the winning sample, not the full corpus. All labels index the sorted
 /// original medoid IDs. Sampling and metric scores use separate seed streams.
+/// init="build" greedily initializes each sample from its cached distances,
+/// without extra metric scoring. init="random" uses its first k sampled rows.
 #[pyfunction]
-#[pyo3(signature = (index_path, k, sample_size, *, sampling_rounds=None, max_iterations=None, block_rows=None, seed=None))]
+#[pyo3(signature = (index_path, k, sample_size, *, sampling_rounds=None, max_iterations=None, block_rows=None, seed=None, init="random"))]
 pub(crate) fn k_medoids_clara_file(
     py: Python<'_>, index_path: &PyAny, k: &PyAny, sample_size: &PyAny,
     sampling_rounds: Option<&PyAny>, max_iterations: Option<&PyAny>,
-    block_rows: Option<&PyAny>, seed: Option<&PyAny>,
+    block_rows: Option<&PyAny>, seed: Option<&PyAny>, init: &str,
 ) -> PyResult<PyObject> {
+    let initialization = medoid_initialization(init)?;
     let k = python_index::nonnegative_size(k, "k")?;
     let sample_size = python_index::nonnegative_size(sample_size, "sample_size")?;
     let rounds = sampling_rounds.map_or(Ok(5), |value| python_index::nonnegative_size(value, "sampling_rounds"))?;
@@ -233,8 +278,8 @@ pub(crate) fn k_medoids_clara_file(
     let rows = crate::python_score_file::block_rows(block_rows, "block_rows")?;
     let seed = python_stats::seed(seed)?;
     let path = python_index::snapshot_path(py, index_path)?;
-    let fit = py.allow_threads(|| crate::k_medoids_clara_file(
-        path, k, sample_size, rounds, iterations, seed, rows,
+    let fit = py.allow_threads(|| crate::k_medoids_clara_file_with_init(
+        path, k, sample_size, rounds, iterations, seed, rows, initialization,
     )).map_err(score_error)?;
     let result = PyDict::new(py);
     result.set_item("medoids", fit.medoids)?;

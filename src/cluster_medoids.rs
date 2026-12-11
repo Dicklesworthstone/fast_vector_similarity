@@ -1,6 +1,7 @@
 //! Observed representatives of labeled groups in a saved similarity index.
 
 use super::{allocation, anchors::read_anchors, file_tiles::validate_block_rows, invalid, pinned::PinnedSnapshot};
+use super::k_medoids_build::{initialize, MedoidInitialization};
 use crate::{pairwise::prepare_pairwise_queries, search::QueryScorer, SimilarityIndex};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use rayon::prelude::*;
@@ -242,6 +243,20 @@ pub fn k_medoids_file(
 pub fn k_medoids_file_with_k(
     path: impl AsRef<Path>, k: usize, max_iterations: usize, seed: Option<u64>, block_rows: usize,
 ) -> io::Result<KMedoidsResult> {
+    k_medoids_file_with_init(path, k, max_iterations, seed, block_rows, MedoidInitialization::Random)
+}
+
+/// Fit from k rows chosen by uniform sampling or exact greedy BUILD.
+/// BUILD repeatedly adds the original row minimizing the complete assignment
+/// objective, with lowest-row-ID ties. It can improve the starting solution at
+/// up to O(k*n²) initialization cost without storing a distance matrix.
+/// Initialization and all alternating updates share one pinned snapshot and
+/// one root metric seed. The iteration count includes only update rounds;
+/// zero returns the selected initial medoids and their assignment.
+pub fn k_medoids_file_with_init(
+    path: impl AsRef<Path>, k: usize, max_iterations: usize, seed: Option<u64>, block_rows: usize,
+    initialization: MedoidInitialization,
+) -> io::Result<KMedoidsResult> {
     validate_block_rows(block_rows)?;
     let (mut source, reader) = PinnedSnapshot::open(path)?;
     if k == 0 || k > source.len() {
@@ -249,7 +264,7 @@ pub fn k_medoids_file_with_k(
     }
     source.drain_pass(reader, block_rows)?;
     let seed = seed.unwrap_or_else(rand::random);
-    let initial = sample_initial(source.len(), k, seed)?;
+    let initial = initialize(&mut source, k, seed, block_rows, initialization)?;
     fit(&mut source, &initial, max_iterations, seed, block_rows)
 }
 

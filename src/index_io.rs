@@ -28,15 +28,20 @@ pub use density_clusters::{dbscan_file, dbscan_file_many};
 
 #[path = "cluster_medoids.rs"]
 mod cluster_medoids;
-pub use cluster_medoids::{cluster_medoids_file, k_medoids_file, k_medoids_file_with_k, KMedoidsResult};
+pub use cluster_medoids::{cluster_medoids_file, k_medoids_file, k_medoids_file_with_k,
+    k_medoids_file_with_init, KMedoidsResult};
+
+#[path = "k_medoids_build.rs"]
+mod k_medoids_build;
+pub use k_medoids_build::{k_medoids_build_file, MedoidBuildResult, MedoidInitialization};
 
 #[path = "k_medoids_pam.rs"]
 mod k_medoids_pam;
-pub use k_medoids_pam::{k_medoids_pam_file, k_medoids_pam_file_with_k};
+pub use k_medoids_pam::{k_medoids_pam_file, k_medoids_pam_file_with_k, k_medoids_pam_file_with_init};
 
 #[path = "k_medoids_clara.rs"]
 mod k_medoids_clara;
-pub use k_medoids_clara::{k_medoids_clara_file, ClaraResult};
+pub use k_medoids_clara::{k_medoids_clara_file, k_medoids_clara_file_with_init, ClaraResult};
 
 #[path = "medoid_model.rs"]
 mod medoid_model;
