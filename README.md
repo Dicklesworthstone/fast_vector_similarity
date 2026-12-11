@@ -1992,6 +1992,50 @@ of appending one row at a time. Rust exposes the instance method
 Opening the new generation still performs the loader's full validation,
 including checking every saved posting's signature against its embedding.
 
+#### Replacing and removing rows in a saved ANN index
+
+Update stale embeddings or remove documents while keeping the saved corpus and
+its postings on disk. Replacement row `i` is assigned to `row_ids[i]`, so the IDs
+may be supplied in any order. The prepared replacement shard must use cosine,
+match the original dimensions, and contain exactly one row per distinct target ID:
+
+```python
+fvs.CosineIndex(replacement_embeddings).save("replacements.fvs")
+with fvs.CosineLshFileIndex.open("embeddings.fvslsh") as current:
+    current.replace_from_file(
+        [8, 2], "replacements.fvs", "embeddings.fvslsh", block_rows=1024,
+    )
+
+# Reopen the updated generation before applying the next edit.
+with fvs.CosineLshFileIndex.open("embeddings.fvslsh") as current:
+    current.remove_rows([5, 19], "embeddings.fvslsh")
+```
+
+Both operations preserve the corpus length and original row IDs. Removed rows
+become undefined zero-vector slots, have no bucket postings, and can be revived
+by a later replacement. Repeated removal IDs are applied once; replacement IDs
+must be distinct. Undefined replacement vectors retain their slots without
+postings. Actual saved hyperplanes are reused, including after every active row
+has been removed. A never-populated index initializes planes on its first valid
+replacement.
+
+The writer hashes only valid replacement rows, sorts their postings externally,
+and merges them with the existing postings while excluding edited IDs. Untouched
+prepared coordinates and norms retain their exact bits. The result matches the
+corresponding in-memory `with_replaced_index` or `without_rows` operation.
+The original checksum and the complete replacement shard are validated before
+atomic publication; failures preserve the previous destination and clean up
+temporary files. The destination may be a separate path or the original index;
+replacement may also overwrite its input shard. Open readers remain on their
+previous generation until reopened.
+
+Working memory scales with distinct edited IDs, saved planes, the replacement
+block, and bounded merge buffers. The old corpus and postings are copied
+sequentially into the new snapshot, so batch related edits together. Reopening
+still performs the loader's complete validation. Rust exposes the same methods;
+Python defaults replacement `block_rows` to 1024 and releases the GIL during
+both operations.
+
 #### Searching one saved ANN index larger than memory
 
 `CosineLshFileIndex` searches an existing `.fvslsh` snapshot while keeping its

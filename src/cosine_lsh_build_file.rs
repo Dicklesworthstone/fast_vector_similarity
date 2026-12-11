@@ -108,10 +108,24 @@ impl TableRuns {
     pub(super) fn add_block(
         &mut self, candidates: &Array2<f64>, norms: &[f64], offset: usize, run_size: usize,
     ) -> io::Result<()> {
+        self.add_rows(candidates, norms, run_size, |local| offset + local)
+    }
+
+    pub(super) fn add_mapped_block(
+        &mut self, candidates: &Array2<f64>, norms: &[f64], row_ids: &[usize], run_size: usize,
+    ) -> io::Result<()> {
+        debug_assert_eq!(norms.len(), row_ids.len());
+        self.add_rows(candidates, norms, run_size, |local| row_ids[local])
+    }
+
+    fn add_rows(
+        &mut self, candidates: &Array2<f64>, norms: &[f64], run_size: usize,
+        row_id: impl Fn(usize) -> usize,
+    ) -> io::Result<()> {
         for (local, &norm) in norms.iter().enumerate() {
             if norm.is_finite() && norm > 0.0 {
                 let key = self.table.signature(candidates.row(local), |_, _| {});
-                self.table.postings.push((key, offset + local));
+                self.table.postings.push((key, row_id(local)));
                 if self.table.postings.len() == run_size {
                     self.flush_run()?;
                 }

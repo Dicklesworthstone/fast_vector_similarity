@@ -98,6 +98,40 @@ impl PyCosineLshFileIndex {
         py.allow_threads(|| index.append_from_file(source, destination, block_rows)).map_err(error)
     }
 
+    /// Replace stable original IDs with rows from a saved prepared cosine shard.
+    /// Incoming row i replaces row_ids[i]. IDs must be distinct and in bounds;
+    /// the shard's row count, measure and dimensions are validated even for an
+    /// empty edit. Only replacement rows are hashed, using the actual saved
+    /// planes. Memory scales with edited IDs, planes and block_rows, not the
+    /// complete original corpus. Both checksums are validated before atomically
+    /// replacing destination. This handle remains on its original generation.
+    #[pyo3(signature = (row_ids, source, destination, *, block_rows=None))]
+    fn replace_from_file(
+        &self, py: Python<'_>, row_ids: &PyAny, source: &PyAny, destination: &PyAny,
+        block_rows: Option<&PyAny>,
+    ) -> PyResult<()> {
+        let index = self.require_open()?;
+        let row_ids = python_index::row_indices(row_ids, "row_ids")?;
+        let source = python_index::snapshot_path(py, source)?;
+        let destination = python_index::snapshot_path(py, destination)?;
+        let block_rows = size(block_rows, "block_rows", 1024)?;
+        py.allow_threads(|| index.replace_from_file(&row_ids, source, destination, block_rows))
+            .map_err(error)
+    }
+
+    /// Atomically remove original IDs without loading the saved corpus or
+    /// postings. Removed slots become undefined zero-vector tombstones, keeping
+    /// length and all other IDs stable. Duplicates are applied once. Actual
+    /// planes survive deletion of all valid rows and later replacements can
+    /// revive removed IDs. Reopen destination to query the new generation.
+    #[pyo3(signature = (row_ids, destination))]
+    fn remove_rows(&self, py: Python<'_>, row_ids: &PyAny, destination: &PyAny) -> PyResult<()> {
+        let index = self.require_open()?;
+        let row_ids = python_index::row_indices(row_ids, "row_ids")?;
+        let destination = python_index::snapshot_path(py, destination)?;
+        py.allow_threads(|| index.remove_rows(&row_ids, destination)).map_err(error)
+    }
+
     /// Validate and open an existing v1 or v2 .fvslsh snapshot. This does not
     /// rewrite the file or regenerate its planes from the seed. Opening scans
     /// the complete snapshot; reuse the returned handle for repeated queries.

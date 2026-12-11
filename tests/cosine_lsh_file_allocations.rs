@@ -175,4 +175,33 @@ fn building_opening_and_ranking_stay_bounded_for_large_saved_buckets() {
     };
     assert_eq!(grown.top_k_filtered(&array![1.0], 11, 2, options).unwrap()
         .iter().map(|hit| hit.index).collect::<Vec<_>>(), [ROWS, ROWS + 1, ROWS * 2 - 1]);
+
+    // Sparse edits must not materialize the original corpus or its posting
+    // arrays. Replacement order differs from target order, and deletion's
+    // duplicate list is corpus-sized while its distinct edited set is tiny.
+    let replacement = path.with_extension("replacement.fvs");
+    let _remove_replacement = Remove(replacement.clone());
+    SimilarityIndex::new(array![[-1.0], [0.0]], SimilarityMeasure::CosineSimilarity)
+        .save(&replacement).unwrap();
+    let edited_path = path.with_extension("edited.fvslsh");
+    let _remove_edited = Remove(edited_path.clone());
+    let ((), replace_peak, replace_largest) = pool.install(|| measure(|| {
+        disk.replace_from_file(&[ROWS - 1, 0], &replacement, &edited_path, 1).unwrap()
+    }));
+    assert!(replace_peak < BUDGET, "replacement retained {replace_peak} bytes; budget {BUDGET}");
+    assert!(replace_largest < BUDGET, "replacement requested {replace_largest} bytes at once");
+    let edited = CosineLshFileIndex::open(&edited_path).unwrap();
+    assert_eq!(edited.len(), ROWS);
+    assert_eq!(edited.top_k(&array![-1.0], 1, 2, None, None).unwrap()[0].index, ROWS - 1);
+    let mut removed_ids = vec![1; ROWS];
+    removed_ids.push(ROWS - 1);
+    let ((), removal_peak, removal_largest) = pool.install(|| measure(|| {
+        edited.remove_rows(&removed_ids, &edited_path).unwrap()
+    }));
+    assert!(removal_peak < BUDGET, "removal retained {removal_peak} bytes; budget {BUDGET}");
+    assert!(removal_largest < BUDGET, "removal requested {removal_largest} bytes at once");
+    let removed = CosineLshFileIndex::open(&edited_path).unwrap();
+    assert_eq!(removed.len(), ROWS);
+    assert_eq!(removed.top_k(&array![1.0], 11, 2, None, None).unwrap()
+        .iter().map(|hit| hit.index).collect::<Vec<_>>(), (2..13).collect::<Vec<_>>());
 }

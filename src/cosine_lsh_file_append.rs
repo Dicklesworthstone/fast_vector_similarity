@@ -7,6 +7,7 @@ use crate::index::persistence::{write_atomically, SnapshotReader};
 use crate::index::Corpus;
 use crate::SimilarityMeasure;
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
@@ -34,7 +35,7 @@ fn copy_exact(input: &mut impl Read, output: &mut impl Write, length: u64) -> io
 // The external sorter produces a byte stream. Merge it immediately with the
 // original table, so the final sort pass needs neither a full candidate list
 // nor another complete sorted file. At most one old and one new posting wait.
-struct PostingMerge<'a, R: Read, W: Write> {
+pub(super) struct PostingMerge<'a, R: Read, W: Write> {
     input: &'a mut R,
     output: &'a mut W,
     remaining: usize,
@@ -42,10 +43,20 @@ struct PostingMerge<'a, R: Read, W: Write> {
     last: Option<(u64, u64)>,
     record: [u8; 16],
     filled: usize,
+    excluded: Option<&'a HashSet<usize>>,
 }
 
 impl<'a, R: Read, W: Write> PostingMerge<'a, R, W> {
     fn new(input: &'a mut R, output: &'a mut W, rows: usize) -> io::Result<Self> {
+        Self::with_exclusions(input, output, rows, None)
+    }
+
+    pub(super) fn with_exclusions(
+        input: &'a mut R,
+        output: &'a mut W,
+        rows: usize,
+        excluded: Option<&'a HashSet<usize>>,
+    ) -> io::Result<Self> {
         let mut merge = Self {
             input,
             output,
@@ -54,27 +65,33 @@ impl<'a, R: Read, W: Write> PostingMerge<'a, R, W> {
             last: None,
             record: [0; 16],
             filled: 0,
+            excluded,
         };
         merge.advance()?;
         Ok(merge)
     }
 
     fn advance(&mut self) -> io::Result<()> {
-        self.next = if self.remaining == 0 {
-            None
-        } else {
+        self.next = None;
+        while self.remaining != 0 {
             let mut bytes = [0; 16];
             self.input.read_exact(&mut bytes)?;
             self.remaining -= 1;
-            Some(decode_posting(&bytes))
-        };
+            let posting = decode_posting(&bytes);
+            let row = usize::try_from(posting.1)
+                .map_err(|_| invalid("angular posting row overflows"))?;
+            if !self.excluded.is_some_and(|ids| ids.contains(&row)) {
+                self.next = Some(posting);
+                break;
+            }
+        }
         Ok(())
     }
 
     fn emit(&mut self, posting: (u64, u64)) -> io::Result<()> {
         if self.last.is_some_and(|last| last >= posting) {
             return Err(invalid(
-                "appended angular postings are not strictly ordered",
+                "angular postings are not strictly ordered",
             ));
         }
         self.output.write_all(&posting.0.to_le_bytes())?;
@@ -83,9 +100,9 @@ impl<'a, R: Read, W: Write> PostingMerge<'a, R, W> {
         Ok(())
     }
 
-    fn finish(mut self) -> io::Result<()> {
+    pub(super) fn finish(mut self) -> io::Result<()> {
         if self.filled != 0 {
-            return Err(invalid("incomplete appended angular posting"));
+            return Err(invalid("incomplete angular posting"));
         }
         while let Some(posting) = self.next {
             self.emit(posting)?;

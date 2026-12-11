@@ -35,6 +35,8 @@ mod rerank;
 mod saved_rerank;
 #[path = "cosine_lsh_file_append.rs"]
 mod append;
+#[path = "cosine_lsh_file_edits.rs"]
+mod edits;
 use buckets::BucketUnion;
 
 fn invalid(message: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
