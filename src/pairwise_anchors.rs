@@ -13,6 +13,18 @@ pub(super) struct Anchor {
 }
 
 impl Anchor {
+    /// Retain a prepared representative with its original pairwise identity.
+    pub(super) fn from_prepared(
+        index: &SimilarityIndex, local: usize, original: usize, seed: u64,
+    ) -> Self {
+        Self {
+            original,
+            local,
+            index: index.clone(),
+            scorer: crate::pairwise::pair_scorer_at(index, local, original, seed).into_owned(),
+        }
+    }
+
     pub(super) fn distance(
         &self, candidates: &SimilarityIndex, local: usize, original: usize,
         candidate_scorers: Option<&[QueryScorer<'_>]>,

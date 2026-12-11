@@ -7,7 +7,7 @@ use crate::{
 };
 use crate::{
     python_components, python_cosine_lsh, python_cosine_lsh_file, python_density, python_index,
-    python_index_reader, python_index_writer, python_matrix_npy, python_pairwise, python_pairwise_edges,
+    python_index_reader, python_index_writer, python_matrix_npy, python_medoid_model, python_pairwise, python_pairwise_edges,
     python_pairwise_file, python_score_edges, python_score_file, python_score_top_k,
     python_silhouette, python_stats, python_streaming,
 };
@@ -299,6 +299,8 @@ fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(python_silhouette::k_medoids_file, m)?)?;
     m.add_function(wrap_pyfunction!(python_silhouette::k_medoids_pam_file, m)?)?;
     m.add_function(wrap_pyfunction!(python_silhouette::k_medoids_clara_file, m)?)?;
+    m.add_class::<python_medoid_model::PyMedoidModel>()?;
+    m.add_class::<python_medoid_model::PyMedoidFilePredictions>()?;
     m.add_function(wrap_pyfunction!(python_silhouette::silhouette_samples_file, m)?)?;
     m.add_function(wrap_pyfunction!(python_silhouette::silhouette_score_file, m)?)?;
     m.add_function(wrap_pyfunction!(python_silhouette::silhouette_scores_file, m)?)?;

@@ -38,6 +38,13 @@ pub use k_medoids_pam::{k_medoids_pam_file, k_medoids_pam_file_with_k};
 mod k_medoids_clara;
 pub use k_medoids_clara::{k_medoids_clara_file, ClaraResult};
 
+#[path = "medoid_model.rs"]
+mod medoid_model;
+pub use medoid_model::{MedoidFilePredictions, MedoidModel, MedoidPrediction};
+
+#[path = "medoid_model_io.rs"]
+mod medoid_model_io;
+
 #[path = "pairwise_anchors.rs"]
 mod anchors;
 

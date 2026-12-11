@@ -507,7 +507,7 @@ fn pair_scorer(
     pair_scorer_at(index, i, i, seed)
 }
 
-fn pair_scorer_at(
+pub(crate) fn pair_scorer_at(
     index: &SimilarityIndex,
     i: usize,
     row_id: usize,

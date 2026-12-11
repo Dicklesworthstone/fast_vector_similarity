@@ -23,6 +23,8 @@ mod python_index_writer;
 #[cfg(feature = "python")]
 mod python_matrix_npy;
 #[cfg(feature = "python")]
+mod python_medoid_model;
+#[cfg(feature = "python")]
 mod python_pairwise;
 #[cfg(feature = "python")]
 mod python_pairwise_edges;
@@ -55,6 +57,7 @@ pub use index::persistence::{
     connected_components_file, single_linkage_file, SingleLinkageForest,
     cluster_medoids_file, k_medoids_file, k_medoids_file_with_k, k_medoids_pam_file,
     k_medoids_pam_file_with_k, k_medoids_clara_file, KMedoidsResult, ClaraResult,
+    MedoidFilePredictions, MedoidModel, MedoidPrediction,
     dbscan_file, dbscan_file_many, PairwiseFileEdges, ScoreFileEdges, SimilarityEdge,
     silhouette_samples_file, silhouette_samples_file_selected, silhouette_score_file_selected, silhouette_score_file, silhouette_scores_file, silhouette_scores_file_selected,
     write_pairwise_condensed_npy, write_pairwise_matrix_npy, write_score_matrix_npy,

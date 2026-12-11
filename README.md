@@ -1428,6 +1428,83 @@ intervening records during validated scans. Rust exposes
 `k_medoids_clara_file(path, k, sample_size, sampling_rounds, max_iterations,
 seed, block_rows)`, returning `ClaraResult` with the same fields.
 
+### Reusing fitted medoids for prediction
+
+Turn the medoids from an alternating, PAM, or sampled fit into a reusable model.
+The constructor validates the complete training snapshot, copies only the
+selected prepared representatives, and releases the source file. It retains the
+original medoid IDs and cluster-slot order, so predictions can be mapped back to
+the actual representative documents:
+
+```python
+fit = fvs.k_medoids_clara_file(
+    "training.fvs", k=12, sample_size=512, sampling_rounds=5, seed=42,
+)
+model = fvs.MedoidModel.from_file(
+    "training.fvs", fit["medoids"], seed=fit["seed"], block_rows=128,
+)
+model.save("topics.fvsm")
+
+# Deployment needs only the saved model, not the original training corpus.
+model = fvs.MedoidModel.load("topics.fvsm")
+prediction = model.predict(incoming_embeddings)
+representative_ids = [model.medoids[slot] for slot in prediction["labels"]]
+print(prediction["distances"], prediction["inertia"])
+```
+
+`predict` prepares raw input rows once. `predict_index` reuses a `SimilarityIndex`
+or `CosineIndex` with the same measure and dimensions. Results contain cluster
+slots in `labels`, `max(0, 1 - similarity)` in `distances`, and their row-order sum
+in `inertia`. Ties favor the lowest original medoid ID, independently of cluster
+slot order. A non-medoid row must have a finite distance to every representative.
+All nine measures use the fit's original pairwise scoring convention and seed.
+
+**Row identities control randomized scores and medoid ownership.** By default,
+prediction gives incoming rows IDs beginning at `model.training_rows`. For
+successive calls or separate incoming shards, pass
+`row_offset=model.training_rows + rows_already_processed`. To reproduce the
+training assignment, use `model.predict_index(training_index, row_offset=0)`.
+An offset inside the training range asserts those original identities; a
+matching medoid owns its row with distance zero, even if its vector is undefined.
+The model does not compare coordinates to verify that identity assertion.
+
+For a prepared query file larger than memory, `predict_file` returns bounded
+batches and advances row identities automatically within that file:
+
+```python
+with model.predict_file("incoming.fvs", block_rows=1024) as batches:
+    for local_offset, prediction in batches:
+        stage_predictions(local_offset, prediction)
+# Publish the staged output after the context exits successfully.
+```
+
+Each item contains a local file offset and the same prediction dictionary;
+its inertia covers that batch. Labels and distances are independent of batch
+size. Earlier batches are provisional until successful exhaustion or `finish()`
+validates every input record, checksum, and exact EOF. `finish()` validates
+unread input without computing omitted predictions. The final batch is withheld
+on a late validation failure. Normal context exit finishes; exceptional exit or
+`close()` releases resources without claiming validation. The iterator owns a
+shared model and a pinned file handle, so it survives releasing the Python model
+or atomically replacing the input pathname.
+
+Model storage is proportional to the prepared medoids, `O(k*d + k)`. Prediction
+scores `n*k` pairs without retaining an `n`-by-`k` matrix; file prediction uses
+`O(k*d + b*d + b)` working storage plus metric scratch for block size `b`.
+Python defaults both construction and prediction blocks to 128 and releases
+the GIL during preparation, scoring, validation, and persistence.
+
+Portable `.fvsm` snapshots include prepared representative values, original
+medoid IDs, training row count, metric, dimensions, and seed. Loading preserves
+the exact prepared values without normalization, ranking, or binning again.
+The versioned format validates metadata, the embedded prepared index, both
+checksums, and exact EOF. `save` syncs a private temporary file and atomically
+replaces the destination, preserving existing permissions. `to_bytes()` and
+`from_bytes()` provide the same self-contained format for databases or object
+storage. Rust exposes `MedoidModel`, `MedoidPrediction`, and the fused
+`MedoidFilePredictions` iterator, including stream-oriented `write_to` and
+`read_from` persistence methods.
+
 ### Evaluating a clustering from a saved index
 
 `silhouette_score_file` gives the mean silhouette for cluster labels in snapshot
