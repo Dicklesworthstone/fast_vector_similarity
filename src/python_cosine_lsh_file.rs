@@ -6,7 +6,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::io;
 
-fn error(error: io::Error) -> PyErr {
+pub(crate) fn error(error: io::Error) -> PyErr {
     if error.kind() == io::ErrorKind::InvalidInput {
         PyValueError::new_err(error.to_string())
     } else {
@@ -14,7 +14,7 @@ fn error(error: io::Error) -> PyErr {
     }
 }
 
-fn size(value: Option<&PyAny>, name: &str, default: usize) -> PyResult<usize> {
+pub(crate) fn size(value: Option<&PyAny>, name: &str, default: usize) -> PyResult<usize> {
     value.filter(|value| !value.is_none())
         .map_or(Ok(default), |value| python_index::nonnegative_size(value, name))
 }
@@ -198,6 +198,20 @@ impl PyCosineLshFileIndex {
             .map_err(error)
     }
 
+    /// Return angular shortlists from a prepared cosine query index. Saved
+    /// coordinates and cached norms are reused without normalization.
+    #[pyo3(signature = (query_index, *, probes_per_table=None))]
+    fn candidates_index(&self, py: Python<'_>, query_index: &PyAny,
+                        probes_per_table: Option<&PyAny>)
+        -> PyResult<Vec<python_index::PyCandidateSelection>> {
+        let index = self.require_open()?;
+        let queries = python_index::prepared_index(query_index)?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        py.allow_threads(|| index.candidates_index(queries, probes))
+            .map(|rows| rows.into_iter().map(python_index::PyCandidateSelection::from_inner).collect())
+            .map_err(error)
+    }
+
     /// Return exact cosine scores for the approximate retrieved set, ordered
     /// by descending score and then original row ID. Candidate filters apply
     /// before bounded ranking. No full corpus or candidate union is loaded.
@@ -262,6 +276,32 @@ impl PyCosineLshFileIndex {
                     index.top_k_many_filtered(&queries, k, probes, options, excluded),
                 BatchOptions::PerQuery(options) =>
                     index.top_k_many_with_options(&queries, k, probes, options, excluded),
+            },
+        )?.map(|rows| rows.into_iter().map(python_index::matches).collect()).map_err(error)
+    }
+
+    /// Search prepared cosine query rows without normalizing them again.
+    /// Accepts CosineIndex or a cosine SimilarityIndex, including chunks from
+    /// SimilarityIndexReader. Shared/per-query filters and exclusions refer to
+    /// original candidate IDs. No complete angular shortlists are retained.
+    #[pyo3(signature = (query_index, k=None, *, probes_per_table=None, min_score=None, exclude_indices=None, candidate_indices=None, exclude_index=None, candidate_indices_by_query=None))]
+    fn top_k_index(
+        &self, py: Python<'_>, query_index: &PyAny, k: Option<&PyAny>,
+        probes_per_table: Option<&PyAny>, min_score: Option<&PyAny>,
+        exclude_indices: Option<&PyAny>, candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>, candidate_indices_by_query: Option<&PyAny>,
+    ) -> PyResult<Vec<Vec<(usize, f64)>>> {
+        let index = self.require_open()?;
+        let queries = python_index::prepared_index(query_index)?;
+        let k = size(k, "k", 10)?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        python_index::with_batch_options(
+            py, self.rows, queries.len(), candidate_indices, candidate_indices_by_query,
+            exclude_index, exclude_indices, min_score, |filters, excluded| match filters {
+                BatchOptions::Shared(options) =>
+                    index.top_k_index_filtered(queries, k, probes, options, excluded),
+                BatchOptions::PerQuery(options) =>
+                    index.top_k_index_with_options(queries, k, probes, options, excluded),
             },
         )?.map(|rows| rows.into_iter().map(python_index::matches).collect()).map_err(error)
     }

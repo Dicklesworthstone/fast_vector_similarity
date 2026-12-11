@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 #[path = "cosine_lsh.rs"]
 mod cosine_lsh;
-pub use cosine_lsh::{CosineLshError, CosineLshFileIndex, CosineLshIndex, CosineLshTopKRows};
+pub use cosine_lsh::{CosineLshError, CosineLshFileIndex, CosineLshFileTopK, CosineLshIndex, CosineLshTopKRows};
 
 #[path = "index_edits.rs"]
 mod edits;

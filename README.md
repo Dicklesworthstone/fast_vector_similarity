@@ -2176,6 +2176,84 @@ Rust exposes `CosineLshFileIndex::open`, `top_k`, `top_k_filtered`,
 or detected changes use `InvalidData` or an I/O error. Dropping the object
 releases the pinned file.
 
+#### Streaming a separate saved query corpus through ANN
+
+Prepared cosine queries can search the disk index directly. `top_k_index`
+reuses their saved coordinates and norms, including their exact score bits;
+`candidates_index` retrieves their sorted angular shortlists without scoring
+candidate vectors:
+
+```python
+prepared_queries = fvs.SimilarityIndex(query_batch, "cosine_similarity")
+with fvs.CosineLshFileIndex("embeddings.fvslsh") as disk:
+    matches = disk.top_k_index(prepared_queries, 10, probes_per_table=16)
+    shortlists = disk.candidates_index(prepared_queries, probes_per_table=16)
+```
+
+These methods also accept prepared chunks from `SimilarityIndexReader`, so
+original query vectors do not have to be retained or reconstructed. The query
+index must use cosine similarity and the candidate dimension. Shared and
+per-query candidate filters, exclusions and inclusive `min_score` thresholds
+have the same semantics as `top_k_many`. Ranking streams each candidate union;
+shortlist extraction retains the requested IDs in its returned selections.
+
+When both corpora exceed memory, `CosineLshFileTopK` reads a separate prepared
+query `.fvs` file in bounded blocks and searches the candidate `.fvslsh` file:
+
+```python
+with fvs.CosineLshFileTopK(
+    "queries.fvs", "embeddings.fvslsh", 10,
+    probes_per_table=16, query_block_rows=128, min_score=0.6,
+) as search:
+    for first_query, match_lists in search:
+        stage_results(first_query, match_lists)
+# Publish the staged results after successful exhaustion or context exit.
+```
+
+Each item contains the original first query row ID and a list of ranked
+matches for every query in that block. Candidate IDs retain their positions
+in the complete candidate corpus. `start_row` and `stop_row` select a
+half-open range for resumable or partitioned jobs. Skipped query prefixes and
+suffixes are still validated. `candidate_indices_by_query` and
+`exclude_indices` each have one entry per selected query, beginning at
+`start_row`; they reference global candidate IDs. Shared and per-query
+candidate selections are mutually exclusive. A per-query `None` selection
+searches all candidates, while an empty selection searches none.
+
+`exclude_index`, `exclude_indices` and `exclude_self=True` can be combined.
+Self exclusion removes the candidate with the original query row ID, when
+that candidate exists. Use it only when the files' row identities are aligned;
+equal row numbers remain eligible by default for independent corpora.
+
+Treat both inputs as immutable while the search is open. Both file handles
+pin their opened generations across atomic pathname replacement. The angular
+snapshot validates fully on opening, and its
+identity is checked around every batch. The query checksum and exact EOF
+validate at exhaustion or `finish()`. The final selected batch is withheld
+until the skipped suffix also validates; earlier batches should remain
+provisional until validation succeeds. `finish()` and normal context exit
+validate unread input without performing the remaining searches. `close()`
+and exceptional context exit release resources without claiming validation.
+The `closed` and `validated` properties expose this distinction. Malformed
+input ends iteration with an error, including zero-work and empty-range jobs.
+
+Besides the saved hyperplanes, working storage holds one decoded query block,
+active search workers' bounded posting buffers and top-k heaps, and up to
+`query_block_rows * k` returned matches. Neither complete corpus, all postings
+nor complete candidate unions are retained. Caller-supplied selections and
+output retained by the consumer add their own memory. Opening retains the
+same validation cost and probe/recall tradeoff as `CosineLshFileIndex`.
+Python defaults to 128 query rows per block and one probe per table, accepts
+path-like inputs, and releases the GIL for I/O and search.
+
+Rust exposes `CosineLshFileIndex::{candidates_index, top_k_index,
+top_k_index_filtered, top_k_index_with_options}` and the
+`CosineLshFileTopK` iterator. Its `open` constructor accepts query path,
+candidate path, `k`, probes per table, query block size and minimum score;
+`open_filtered`, `open_range` and `open_range_filtered` add filters or row
+ranges. Apply `with_query_selections` and `with_exclude_indices` before
+consuming it. Each item is an `io::Result<(usize, Vec<Vec<SimilarityMatch>>)>`.
+
 #### Reranking against a second saved index
 
 With raw query embeddings, `top_k_reranked_file_many` probes the saved angular
@@ -2200,8 +2278,9 @@ for an empty query batch or a zero `k`. Use `top_k_reranked_file` for a single
 query. Rust exposes both methods with explicit `SearchOptions` and chunk size.
 
 To reuse candidate selections or score queries from a separate prepared query
-snapshot, call `CosineLshFileIndex.candidates`
-or `candidates_many` to retrieve original candidate IDs from disk. Pass the
+snapshot, call `CosineLshFileIndex.candidates`, `candidates_many`, or
+`candidates_index` for prepared cosine queries to retrieve original candidate
+IDs from disk. Pass the
 resulting selections to `ScoreFileTopK` to rank those IDs with any supported
 measure. The angular index and the target candidate snapshot must have
 identical row IDs and order. The target query and candidate snapshots must use

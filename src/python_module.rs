@@ -6,7 +6,8 @@ use crate::{
     SearchOptions, SimilarityMeasure,
 };
 use crate::{
-    python_components, python_cosine_lsh, python_cosine_lsh_file, python_density, python_index,
+    python_components, python_cosine_lsh, python_cosine_lsh_file, python_cosine_lsh_file_queries,
+    python_density, python_index,
     python_index_reader, python_index_writer, python_matrix_npy, python_medoid_model, python_pairwise, python_pairwise_edges,
     python_pairwise_file, python_score_edges, python_score_file, python_score_top_k,
     python_silhouette, python_stats, python_streaming,
@@ -284,6 +285,7 @@ fn fast_vector_similarity(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_class::<python_index::PyCosineIndex>()?;
     m.add_class::<python_cosine_lsh::PyCosineLshIndex>()?;
     m.add_class::<python_cosine_lsh_file::PyCosineLshFileIndex>()?;
+    m.add_class::<python_cosine_lsh_file_queries::PyCosineLshFileTopK>()?;
     m.add_class::<python_cosine_lsh::PyCosineLshTopKRows>()?;
     m.add_class::<python_index::PySimilarityIndex>()?;
     m.add_class::<python_index_reader::PySimilarityIndexReader>()?;

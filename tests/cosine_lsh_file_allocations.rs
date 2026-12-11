@@ -1,5 +1,5 @@
 //! Peak-allocation regression for disk-backed construction, growth, opening and ranking.
-use fast_vector_similarity::{CosineLshFileIndex, SimilarityIndex, SimilarityMeasure};
+use fast_vector_similarity::{CosineLshFileIndex, CosineLshFileTopK, SimilarityIndex, SimilarityMeasure};
 use ndarray::{array, Array2};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ptr;
@@ -132,6 +132,27 @@ fn building_opening_and_ranking_stay_bounded_for_large_saved_buckets() {
     assert_eq!(batch[1].iter().map(|hit| hit.index).collect::<Vec<_>>(), (0..11).collect::<Vec<_>>());
     assert!(batch[1].iter().all(|hit| hit.score.to_bits() == (-1.0f64).to_bits()));
     assert!(batch[2].is_empty());
+
+    // Query and candidate snapshots both exceed this allocation budget. Seek
+    // to an original query range by bounded decoding and retain only current
+    // output batches, while the target corpus and postings remain on disk.
+    let (seen, saved_query_peak, saved_query_largest) = pool.install(|| measure(|| {
+        let mut search = CosineLshFileTopK::open_range(
+            &source, &path, 11, 1, 2, None, ROWS - 5..ROWS,
+        ).unwrap();
+        let mut seen = 0;
+        while let Some(batch) = search.next() {
+            let (offset, rows) = batch.unwrap();
+            assert_eq!(offset, ROWS - 5 + seen);
+            for row in &rows { assert_eq!(row, &matches); }
+            seen += rows.len();
+        }
+        assert!(search.is_validated());
+        seen
+    }));
+    assert_eq!(seen, 5);
+    assert!(saved_query_peak < BUDGET, "saved query retrieval retained {saved_query_peak} bytes; budget {BUDGET}");
+    assert!(saved_query_largest < BUDGET, "saved query retrieval requested {saved_query_largest} bytes at once");
 
     let (graph, graph_peak, _) = pool.install(|| measure(|| {
         disk.pairwise_top_k_rows(11, 1, None, ROWS - 1..ROWS).unwrap()

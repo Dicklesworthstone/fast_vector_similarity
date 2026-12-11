@@ -23,7 +23,7 @@ mod persistence;
 
 #[path = "cosine_lsh_file.rs"]
 mod file;
-pub use file::CosineLshFileIndex;
+pub use file::{CosineLshFileIndex, CosineLshFileTopK};
 
 #[path = "cosine_lsh_build_file.rs"]
 mod build_file;

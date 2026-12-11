@@ -13,6 +13,8 @@ mod python_cosine_lsh;
 #[cfg(feature = "python")]
 mod python_cosine_lsh_file;
 #[cfg(feature = "python")]
+mod python_cosine_lsh_file_queries;
+#[cfg(feature = "python")]
 mod python_density;
 #[cfg(feature = "python")]
 mod python_index;
@@ -52,7 +54,7 @@ mod streaming;
 
 pub use cosine::{cosine_similarity, pearson_correlation};
 pub use cosine_index::CosineIndex;
-pub use index::{CosineLshError, CosineLshFileIndex, CosineLshIndex, CosineLshTopKRows, IndexEditError, SimilarityIndex};
+pub use index::{CosineLshError, CosineLshFileIndex, CosineLshFileTopK, CosineLshIndex, CosineLshTopKRows, IndexEditError, SimilarityIndex};
 pub use index::persistence::{
     connected_components_file, single_linkage_file, SingleLinkageForest,
     cluster_medoids_file, k_medoids_file, k_medoids_file_with_k, k_medoids_pam_file,
