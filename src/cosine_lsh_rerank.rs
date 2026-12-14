@@ -7,7 +7,7 @@ use ndarray::{Array1, Array2, ArrayView1, Axis};
 use rayon::prelude::*;
 
 impl CosineLshIndex {
-    fn validate_rerank_index(
+    pub(super) fn validate_rerank_index(
         &self, query_dimensions: usize, scoring_index: &SimilarityIndex, probes: usize,
     ) -> Result<(), CosineLshError> {
         self.validate_query(query_dimensions, probes)?;

@@ -1885,6 +1885,28 @@ Rust exposes `top_k_reranked`, `top_k_reranked_filtered`,
 `top_k_reranked_many_with_options`, using the existing `SearchOptions` and
 optional original-row exclusions.
 
+Prepared query batches can also rerank entirely in memory. Supply a cosine
+query index for retrieval and a query index prepared with the scoring measure:
+
+```python
+angular_queries = fvs.SimilarityIndex.load("cosine_queries.fvs")
+scoring_queries = fvs.SimilarityIndex.load("spearman_queries.fvs")
+prepared_neighbors = lookup.top_k_reranked_index(
+    angular_queries, scoring_queries, scoring, 10,
+    probes_per_table=16, seed=42, min_score=0.5,
+)
+```
+
+`CosineLshIndex.top_k_reranked_index` reuses the saved query norms, ranks or
+histograms directly. The two query indexes must have matching dimensions,
+row counts and document order; the scoring queries and candidate index must
+use the same measure. Shared and per-query candidate filters and exclusions
+follow `top_k_reranked_many`. The candidate union still streams through bounded
+ranking heaps, and a fixed seed preserves scores across query batching and
+reordering. No temporary files or reconstructed raw observations are needed.
+Rust exposes `top_k_reranked_index` with shared `SearchOptions` and
+`top_k_reranked_index_with_options` for per-query filters.
+
 #### Metadata filters for approximate search
 
 Apply the same original-row metadata selections used by exact search directly

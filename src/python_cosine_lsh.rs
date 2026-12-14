@@ -266,6 +266,44 @@ impl PyCosineLshIndex {
         )?.map(|rows| rows.into_iter().map(python_index::matches).collect()).map_err(error)
     }
 
+    /// Retrieve with prepared cosine queries and rank using independently
+    /// prepared target-metric queries. Both query indexes have corresponding
+    /// rows; scoring_queries and scoring_index use the same measure. Shapes
+    /// and measures validate even for k=0 or empty batches. Semantic row
+    /// alignment remains the caller's responsibility.
+    ///
+    /// Cached coordinates, norms, ranks and histograms are reused directly.
+    /// Shared/per-query candidate selections, exclusions and min_score apply
+    /// to original candidate IDs and target-metric scores. Candidate unions
+    /// stream into bounded top-k heaps; raw queries and complete shortlists
+    /// are not reconstructed. Numerical work releases the GIL.
+    #[pyo3(signature = (angular_queries, scoring_queries, scoring_index, k=None, *, probes_per_table=None, seed=None, min_score=None, exclude_indices=None, candidate_indices=None, exclude_index=None, candidate_indices_by_query=None))]
+    fn top_k_reranked_index(
+        &self, py: Python<'_>, angular_queries: &PyAny, scoring_queries: &PyAny,
+        scoring_index: &PyAny, k: Option<&PyAny>, probes_per_table: Option<&PyAny>,
+        seed: Option<&PyAny>, min_score: Option<&PyAny>, exclude_indices: Option<&PyAny>,
+        candidate_indices: Option<&PyAny>, exclude_index: Option<&PyAny>,
+        candidate_indices_by_query: Option<&PyAny>,
+    ) -> PyResult<Vec<Vec<(usize, f64)>>> {
+        let angular_queries = python_index::prepared_index(angular_queries)?;
+        let scoring_queries = python_index::prepared_index(scoring_queries)?;
+        let scoring_index = python_index::prepared_index(scoring_index)?;
+        let k = size(k, "k", 10)?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        let seed = python_stats::seed(seed)?;
+        python_index::with_batch_options(
+            py, self.inner.len(), angular_queries.len(), candidate_indices, candidate_indices_by_query,
+            exclude_index, exclude_indices, min_score, |filters, excluded| match filters {
+                BatchOptions::Shared(options) => self.inner.top_k_reranked_index(
+                    angular_queries, scoring_queries, scoring_index, k, probes, seed, options, excluded,
+                ),
+                BatchOptions::PerQuery(options) => self.inner.top_k_reranked_index_with_options(
+                    angular_queries, scoring_queries, scoring_index, k, probes, seed, options, excluded,
+                ),
+            },
+        )?.map(|rows| rows.into_iter().map(python_index::matches).collect()).map_err(error)
+    }
+
     /// Return angular shortlists directly from a prepared cosine query index.
     #[pyo3(signature = (query_index, *, probes_per_table=None))]
     fn candidates_index(&self, py: Python<'_>, query_index: &PyAny,
