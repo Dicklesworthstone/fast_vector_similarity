@@ -1,5 +1,5 @@
 //! Peak-allocation regression for disk-backed construction, growth, opening and ranking.
-use fast_vector_similarity::{CosineLshFileIndex, CosineLshFileTopK, SimilarityIndex, SimilarityMeasure};
+use fast_vector_similarity::{CosineLshFileIndex, CosineLshFileRerankedTopK, CosineLshFileTopK, SimilarityIndex, SimilarityMeasure};
 use ndarray::{array, Array2};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ptr;
@@ -153,6 +153,27 @@ fn building_opening_and_ranking_stay_bounded_for_large_saved_buckets() {
     assert_eq!(seen, 5);
     assert!(saved_query_peak < BUDGET, "saved query retrieval retained {saved_query_peak} bytes; budget {BUDGET}");
     assert!(saved_query_largest < BUDGET, "saved query retrieval requested {saved_query_largest} bytes at once");
+
+    // Both query representations and both candidate indexes exceed this
+    // budget. Even exhaustive buckets must stream through bounded rerank state.
+    let (seen, rerank_peak, rerank_largest) = pool.install(|| measure(|| {
+        let mut search = CosineLshFileRerankedTopK::open_range(
+            &source, &source, &path, &source, 11, 1, 2, 128, Some(19), None,
+            ROWS - 5..ROWS,
+        ).unwrap();
+        let mut seen = 0;
+        while let Some(batch) = search.next() {
+            let (offset, rows) = batch.unwrap();
+            assert_eq!(offset, ROWS - 5 + seen);
+            for row in &rows { assert_eq!(row, &matches); }
+            seen += rows.len();
+        }
+        assert!(search.is_validated());
+        seen
+    }));
+    assert_eq!(seen, 5);
+    assert!(rerank_peak < BUDGET, "streamed reranking retained {rerank_peak} bytes");
+    assert!(rerank_largest < BUDGET, "streamed reranking allocated {rerank_largest} bytes at once");
 
     let (graph, graph_peak, _) = pool.install(|| measure(|| {
         disk.pairwise_top_k_rows(11, 1, None, ROWS - 1..ROWS).unwrap()

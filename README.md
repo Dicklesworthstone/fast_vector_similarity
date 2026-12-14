@@ -2412,6 +2412,63 @@ validates both target snapshots, and evaluates only shortlisted pairs. A
 smaller probe budget can leave true target-metric neighbors outside the lists.
 Rust exposes the same `candidates` and `candidates_many` methods.
 
+#### Streaming saved queries through cross-measure reranking
+
+`CosineLshFileRerankedTopK` joins all four saved indexes in bounded memory.
+It retrieves using prepared cosine queries and reranks with independently
+prepared target queries. All nine target measures reuse their saved
+representations, so original query vectors do not need to be reconstructed.
+
+```python
+with fvs.CosineLshFileRerankedTopK(
+    "cosine_queries.fvs", "pearson_queries.fvs",
+    "embeddings.fvslsh", "pearson_candidates.fvs", 10,
+    probes_per_table=8, query_block_rows=128,
+    candidate_block_rows=256, seed=42, min_score=0.5,
+) as search:
+    for first_query, match_lists in search:
+        stage_results(first_query, match_lists)
+# Publish staged results only after successful exhaustion or context exit.
+```
+
+The two query files must have matching row counts and document order, as must
+the two candidate files. All four dimensions must agree, and the scoring
+files must use the same measure. Matching shapes do not verify row identity;
+the caller must preserve alignment when replacing or removing rows.
+
+Each query block makes one complete sequential pass over the scoring corpus.
+Larger query blocks amortize that I/O while retaining more query state;
+larger candidate blocks reduce decoding overhead with more temporary memory.
+Working storage includes the current angular and scoring query blocks, one
+scoring candidate block, saved angular planes, and per-query bucket cursors
+and top-k heaps. Complete corpora and candidate unions are never retained.
+Consume each returned batch before requesting the next to bound output storage.
+
+`start_row`/`stop_row`, metadata filters and combined exclusions follow
+`CosineLshFileTopK`. Per-query selections and exclusions cover the selected
+query range and use original candidate IDs. Scores and inclusive `min_score`
+belong to the target measure. Use the same explicit `seed` and search settings
+across partitions to preserve scores; an omitted seed is chosen once and
+exposed by `search.seed` for replay. Angular probing can miss target neighbors.
+
+All four opened generations stay pinned across atomic pathname replacement;
+keep their opened contents immutable. Each scoring-candidate pass validates
+every row, its checksum and exact EOF, and must match the hash of previous
+validated passes. Both query files also validate skipped prefixes and suffixes.
+Earlier batches remain provisional until successful exhaustion or `finish()`.
+The final selected batch is withheld until the skipped suffixes validate.
+
+`finish()` and normal context exit validate unread inputs without performing
+remaining searches. `close()` and exceptional context exit release all inputs
+without claiming validation; `closed` and `validated` expose the distinction.
+Empty ranges, empty selections and `k=0` still validate complete inputs.
+File I/O and scoring release the Python GIL.
+
+Rust exposes `CosineLshFileRerankedTopK::{open, open_filtered, open_range,
+open_range_filtered}`. Before iteration, `with_query_selections` and
+`with_exclude_indices` add filters for individual queries. Items are
+`io::Result<(usize, Vec<Vec<SimilarityMatch>>)>`; lifecycle methods match Python.
+
 #### Exporting neighbor graph rows from a saved ANN index
 
 `pairwise_top_k_rows` uses the saved embeddings as queries. Request a

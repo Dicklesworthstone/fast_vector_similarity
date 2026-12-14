@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 // Cloning an OS file handle also shares its seek position. Keep logical
 // positions here instead, serializing seek/read while SnapshotReader buffers
 // input above this adapter. All passes retain the same opened file identity.
-pub(super) struct FileCursor {
+pub(crate) struct FileCursor {
     file: Arc<Mutex<File>>,
     position: u64,
 }
@@ -36,7 +36,7 @@ impl Read for FileCursor {
 }
 
 #[derive(Clone)]
-pub(super) struct PinnedSnapshot {
+pub(crate) struct PinnedSnapshot {
     file: Arc<Mutex<File>>,
     rows: usize,
     dimensions: usize,
@@ -45,7 +45,7 @@ pub(super) struct PinnedSnapshot {
 }
 
 impl PinnedSnapshot {
-    pub(super) fn open(
+    pub(crate) fn open(
         path: impl AsRef<Path>,
     ) -> io::Result<(Self, SnapshotReader<FileCursor>)> {
         let file = Arc::new(Mutex::new(File::open(path)?));
@@ -60,15 +60,15 @@ impl PinnedSnapshot {
         Ok((owner, reader))
     }
 
-    pub(super) fn len(&self) -> usize { self.rows }
+    pub(crate) fn len(&self) -> usize { self.rows }
 
-    pub(super) fn dimensions(&self) -> usize { self.dimensions }
+    pub(crate) fn dimensions(&self) -> usize { self.dimensions }
 
-    pub(super) fn measure(&self) -> SimilarityMeasure { self.measure }
+    pub(crate) fn measure(&self) -> SimilarityMeasure { self.measure }
 
-    pub(super) fn is_validated(&self) -> bool { self.validated_hash.is_some() }
+    pub(crate) fn is_validated(&self) -> bool { self.validated_hash.is_some() }
 
-    pub(super) fn reader(&self) -> io::Result<SnapshotReader<FileCursor>> {
+    pub(crate) fn reader(&self) -> io::Result<SnapshotReader<FileCursor>> {
         let reader = SnapshotReader::new(FileCursor::new(&self.file))?;
         if reader.len() != self.rows || reader.dimensions() != self.dimensions
             || reader.measure() != self.measure
@@ -78,7 +78,7 @@ impl PinnedSnapshot {
         Ok(reader)
     }
 
-    pub(super) fn validate_pass(&mut self, reader: SnapshotReader<FileCursor>) -> io::Result<()> {
+    pub(crate) fn validate_pass(&mut self, reader: SnapshotReader<FileCursor>) -> io::Result<()> {
         // Never accept a hash from an incomplete, corrupt, or extended stream.
         let hash = reader.decoder.hash;
         reader.finish()?;
@@ -89,7 +89,7 @@ impl PinnedSnapshot {
         Ok(())
     }
 
-    pub(super) fn skip_rows(
+    pub(crate) fn skip_rows(
         reader: &mut SnapshotReader<FileCursor>,
         mut rows: usize,
         chunk_rows: usize,
@@ -111,7 +111,7 @@ impl PinnedSnapshot {
         Ok(())
     }
 
-    pub(super) fn drain_pass(
+    pub(crate) fn drain_pass(
         &mut self,
         mut reader: SnapshotReader<FileCursor>,
         chunk_rows: usize,
@@ -123,7 +123,7 @@ impl PinnedSnapshot {
 }
 
 /// Normalize a caller-selected query row range against its pinned header.
-pub(super) fn query_row_range(rows: impl RangeBounds<usize>, count: usize) -> io::Result<Range<usize>> {
+pub(crate) fn query_row_range(rows: impl RangeBounds<usize>, count: usize) -> io::Result<Range<usize>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "query row range is out of bounds");
     let start = match rows.start_bound() {
         Bound::Included(&row) => row,

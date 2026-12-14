@@ -42,6 +42,9 @@ mod edits;
 #[path = "cosine_lsh_file_queries.rs"]
 mod queries;
 pub use queries::CosineLshFileTopK;
+#[path = "cosine_lsh_file_reranked.rs"]
+mod reranked_queries;
+pub use reranked_queries::CosineLshFileRerankedTopK;
 use buckets::BucketUnion;
 
 fn invalid(message: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
