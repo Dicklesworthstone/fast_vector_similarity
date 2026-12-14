@@ -369,6 +369,45 @@ impl PyCosineLshFileIndex {
         )?.map(|rows| rows.into_iter().map(python_index::matches).collect()).map_err(error)
     }
 
+    /// Retrieve with prepared cosine queries and rerank with separately prepared
+    /// queries for the scoring metric. Both query indexes must contain the same
+    /// number of rows in corresponding order. scoring_queries and scoring_index
+    /// must use the same measure; angular_queries must use cosine. CosineIndex
+    /// and SimilarityIndex arguments retain their saved coordinates, ranks,
+    /// histograms and validity without reconstructing raw observations.
+    ///
+    /// Both candidate indexes must contain corresponding rows. Shape and metric
+    /// compatibility are checked even for k=0 or an empty query batch; semantic
+    /// row alignment is the caller's responsibility. Filters and exclusions use
+    /// original candidate IDs. Scores and min_score use the scoring metric.
+    #[pyo3(signature = (angular_queries, scoring_queries, scoring_index, k=None, *, probes_per_table=None, seed=None, min_score=None, exclude_indices=None, candidate_indices=None, exclude_index=None, candidate_indices_by_query=None))]
+    fn top_k_reranked_index(
+        &self, py: Python<'_>, angular_queries: &PyAny, scoring_queries: &PyAny,
+        scoring_index: &PyAny, k: Option<&PyAny>, probes_per_table: Option<&PyAny>,
+        seed: Option<&PyAny>, min_score: Option<&PyAny>, exclude_indices: Option<&PyAny>,
+        candidate_indices: Option<&PyAny>, exclude_index: Option<&PyAny>,
+        candidate_indices_by_query: Option<&PyAny>,
+    ) -> PyResult<Vec<Vec<(usize, f64)>>> {
+        let index = self.require_open()?;
+        let angular_queries = python_index::prepared_index(angular_queries)?;
+        let scoring_queries = python_index::prepared_index(scoring_queries)?;
+        let scoring_index = python_index::prepared_index(scoring_index)?;
+        let k = size(k, "k", 10)?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        let seed = crate::python_stats::seed(seed)?;
+        python_index::with_batch_options(
+            py, self.rows, angular_queries.len(), candidate_indices, candidate_indices_by_query,
+            exclude_index, exclude_indices, min_score, |filters, excluded| match filters {
+                BatchOptions::Shared(options) => index.top_k_reranked_index(
+                    angular_queries, scoring_queries, scoring_index, k, probes, seed, options, excluded,
+                ),
+                BatchOptions::PerQuery(options) => index.top_k_reranked_index_with_options(
+                    angular_queries, scoring_queries, scoring_index, k, probes, seed, options, excluded,
+                ),
+            },
+        )?.map(|rows| rows.into_iter().map(python_index::matches).collect()).map_err(error)
+    }
+
     /// Rerank on-disk angular candidates by a second saved scoring index.
     /// The scoring snapshot is streamed and validated in full before return.
     #[pyo3(signature = (query, scoring_path, k=None, *, probes_per_table=None, seed=None, chunk_rows=None, min_score=None, exclude_index=None, candidate_indices=None))]
@@ -419,6 +458,46 @@ impl PyCosineLshFileIndex {
                 ),
                 BatchOptions::PerQuery(options) => index.top_k_reranked_file_many_with_options(
                     &queries, path, k, probes, seed, chunk_rows, options, excluded,
+                ),
+            },
+        )?.map(|rows| rows.into_iter().map(python_index::matches).collect()).map_err(error)
+    }
+
+    /// Rerank prepared query indexes against a second saved candidate index.
+    /// angular_queries supplies cosine bucket coordinates; scoring_queries
+    /// supplies the matching target-metric preparation. The two query indexes
+    /// have corresponding rows, and scoring_path has the same candidate row
+    /// numbering as this angular index. No raw query vectors are required.
+    ///
+    /// One sequential pass over scoring_path serves the entire query batch.
+    /// chunk_rows bounds decoded scoring rows, while bucket cursors and top-k
+    /// heaps are retained per query. The complete scoring snapshot is validated
+    /// before return, including when k=0 or the query batch is empty. Numerical
+    /// and file work release the GIL.
+    #[pyo3(signature = (angular_queries, scoring_queries, scoring_path, k=None, *, probes_per_table=None, seed=None, chunk_rows=None, min_score=None, exclude_indices=None, candidate_indices=None, exclude_index=None, candidate_indices_by_query=None))]
+    fn top_k_reranked_file_index(
+        &self, py: Python<'_>, angular_queries: &PyAny, scoring_queries: &PyAny,
+        scoring_path: &PyAny, k: Option<&PyAny>, probes_per_table: Option<&PyAny>,
+        seed: Option<&PyAny>, chunk_rows: Option<&PyAny>, min_score: Option<&PyAny>,
+        exclude_indices: Option<&PyAny>, candidate_indices: Option<&PyAny>,
+        exclude_index: Option<&PyAny>, candidate_indices_by_query: Option<&PyAny>,
+    ) -> PyResult<Vec<Vec<(usize, f64)>>> {
+        let index = self.require_open()?;
+        let angular_queries = python_index::prepared_index(angular_queries)?;
+        let scoring_queries = python_index::prepared_index(scoring_queries)?;
+        let path = python_index::snapshot_path(py, scoring_path)?;
+        let k = size(k, "k", 10)?;
+        let probes = size(probes_per_table, "probes_per_table", 1)?;
+        let seed = crate::python_stats::seed(seed)?;
+        let chunk_rows = size(chunk_rows, "chunk_rows", 256)?;
+        python_index::with_batch_options(
+            py, self.rows, angular_queries.len(), candidate_indices, candidate_indices_by_query,
+            exclude_index, exclude_indices, min_score, |filters, excluded| match filters {
+                BatchOptions::Shared(options) => index.top_k_reranked_file_index(
+                    angular_queries, scoring_queries, path, k, probes, seed, chunk_rows, options, excluded,
+                ),
+                BatchOptions::PerQuery(options) => index.top_k_reranked_file_index_with_options(
+                    angular_queries, scoring_queries, path, k, probes, seed, chunk_rows, options, excluded,
                 ),
             },
         )?.map(|rows| rows.into_iter().map(python_index::matches).collect()).map_err(error)

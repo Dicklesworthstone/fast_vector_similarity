@@ -33,6 +33,8 @@ mod buckets;
 mod rerank;
 #[path = "cosine_lsh_file_rerank_target.rs"]
 mod saved_rerank;
+#[path = "cosine_lsh_file_rerank_prepared.rs"]
+mod prepared_rerank;
 #[path = "cosine_lsh_file_append.rs"]
 mod append;
 #[path = "cosine_lsh_file_edits.rs"]

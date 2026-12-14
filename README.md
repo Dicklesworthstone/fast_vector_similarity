@@ -2337,6 +2337,50 @@ The entire scoring snapshot is validated before the batch returns, including
 for an empty query batch or a zero `k`. Use `top_k_reranked_file` for a single
 query. Rust exposes both methods with explicit `SearchOptions` and chunk size.
 
+For prepared query batches, supply a cosine query index for retrieval and a
+separate query index prepared with the scoring measure. Both representations
+are reused directly, so raw query vectors do not need to be reconstructed.
+All nine scoring measures are supported, including saved ranks, histograms,
+and reproducibly sampled statistics.
+
+```python
+angular_queries = fvs.SimilarityIndex.load("cosine_queries.fvs")
+scoring_queries = fvs.SimilarityIndex.load("pearson_queries.fvs")
+scoring_candidates = fvs.SimilarityIndex.load("pearson_candidates.fvs")
+
+with fvs.CosineLshFileIndex("embeddings.fvslsh") as angular:
+    matches = angular.top_k_reranked_index(
+        angular_queries, scoring_queries, scoring_candidates, 10,
+        probes_per_table=8, seed=42, min_score=0.5,
+    )
+
+# Keep larger scoring corpora on disk, using one pass for the query batch.
+with fvs.CosineLshFileIndex("embeddings.fvslsh") as angular:
+    matches = angular.top_k_reranked_file_index(
+        angular_queries, scoring_queries, "pearson_candidates.fvs", 10,
+        probes_per_table=8, chunk_rows=256, seed=42, min_score=0.5,
+    )
+```
+
+The two query indexes must have matching row counts, dimensions and document
+order. The scoring queries and scoring candidates must use the same measure;
+the angular queries must use cosine. Angular and scoring candidate indexes
+must also have matching counts, dimensions and document order. Shape checks
+do not establish row identity, so preserve these alignments when editing data.
+
+`min_score` is an inclusive threshold on finite target-metric scores. Shared
+`candidate_indices`, per-query `candidate_indices_by_query`, `exclude_index`
+and `exclude_indices` use the existing filter semantics and original candidate
+IDs. Bucket unions are streamed into bounded top-k heaps. The file method
+retains at most `chunk_rows` decoded scoring rows and validates the complete
+target schema, rows, checksum and exact EOF before returning, including when
+the query batch is empty, `k=0`, or no candidates are eligible.
+
+Rust exposes `CosineLshFileIndex::{top_k_reranked_index,
+top_k_reranked_file_index}` with `SearchOptions` and optional per-query
+exclusions. Their `*_with_options` counterparts accept a separate
+`SearchOptions` for each query.
+
 To reuse candidate selections or score queries from a separate prepared query
 snapshot, call `CosineLshFileIndex.candidates`, `candidates_many`, or
 `candidates_index` for prepared cosine queries to retrieve original candidate
