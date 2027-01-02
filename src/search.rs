@@ -416,6 +416,14 @@ impl<'a> QueryScorer<'a> {
         }
     }
 
+    /// Borrow prepared cosine or Pearson coordinates for contiguous slice scoring.
+    pub(crate) fn prepared_cosine(&self) -> Option<&PreparedCosine<'_>> {
+        match &self.preparation {
+            QueryPreparation::Cosine(query) | QueryPreparation::Pearson(query) => Some(query),
+            _ => None,
+        }
+    }
+
     /// Score saved marginal ranks without ranking either operand again.
     pub(crate) fn score_hoeffding(&self, ranks: ArrayView1<'_, f64>, valid: bool) -> f64 {
         match &self.preparation {

@@ -469,13 +469,34 @@ fn pairwise_index_top_k(
         let scan = |source: &mut BinaryHeap<RankedMatch>,
                     first: usize,
                     columns: &mut [BinaryHeap<RankedMatch>]| {
-            for (offset, column) in columns.iter_mut().enumerate() {
-                let j = first + offset;
-                let score = index.score(&scorer, j);
-                if score.is_finite() && min_score.map_or(true, |min| score >= min) {
-                    retain_best(source, RankedMatch(SimilarityMatch { index: j, score }), k);
-                    retain_best(column, RankedMatch(SimilarityMatch { index: i, score }), k);
+            const BLOCK_COLS: usize = 64;
+            let mut buf = [0.0_f64; BLOCK_COLS];
+            let mut offset = 0;
+            while offset < columns.len() {
+                let len = (columns.len() - offset).min(BLOCK_COLS);
+                if index.score_contiguous_range(&scorer, first + offset, &mut buf[..len]) {
+                    for (k_off, &score) in buf[..len].iter().enumerate() {
+                        let j = first + offset + k_off;
+                        if score.is_finite() && min_score.map_or(true, |min| score >= min) {
+                            retain_best(source, RankedMatch(SimilarityMatch { index: j, score }), k);
+                            retain_best(
+                                &mut columns[offset + k_off],
+                                RankedMatch(SimilarityMatch { index: i, score }),
+                                k,
+                            );
+                        }
+                    }
+                } else {
+                    for (k_off, column) in columns[offset..offset + len].iter_mut().enumerate() {
+                        let j = first + offset + k_off;
+                        let score = index.score(&scorer, j);
+                        if score.is_finite() && min_score.map_or(true, |min| score >= min) {
+                            retain_best(source, RankedMatch(SimilarityMatch { index: j, score }), k);
+                            retain_best(column, RankedMatch(SimilarityMatch { index: i, score }), k);
+                        }
+                    }
                 }
+                offset += len;
             }
         };
         // Keep short suffixes on one worker and bound the number of partial
@@ -623,8 +644,17 @@ fn score_condensed_range(
             while written < values.len() {
                 let scorer = pair_scorer(index, i, seed);
                 let count = (rows - j).min(values.len() - written);
-                for (offset, value) in values[written..written + count].iter_mut().enumerate() {
-                    *value = pair_value(index.score(&scorer, j + offset), distances);
+                let dest = &mut values[written..written + count];
+                if index.score_contiguous_range(&scorer, j, dest) {
+                    if distances {
+                        for value in dest.iter_mut() {
+                            *value = pair_value(*value, true);
+                        }
+                    }
+                } else {
+                    for (offset, value) in dest.iter_mut().enumerate() {
+                        *value = pair_value(index.score(&scorer, j + offset), distances);
+                    }
                 }
                 written += count;
                 i += 1;
@@ -813,12 +843,22 @@ fn fill_prepared_pairwise_tile(
                     owned_scorer = pair_scorer_at(queries, i, row_offset + i, seed);
                     &owned_scorer
                 };
-                for (j, value) in row.iter_mut().enumerate().skip(first) {
-                    let score = match prepared.candidates {
-                        Some(scorers) => scorer.score_prepared_distance(&scorers[j]),
-                        None => candidates.score_with_row_id(scorer, j, column_offset + j),
-                    };
-                    *value = pair_value(score, distances);
+                if prepared.candidates.is_none()
+                    && candidates.score_contiguous_range(scorer, first, &mut row[first..])
+                {
+                    if distances {
+                        for value in &mut row[first..] {
+                            *value = pair_value(*value, true);
+                        }
+                    }
+                } else {
+                    for (j, value) in row.iter_mut().enumerate().skip(first) {
+                        let score = match prepared.candidates {
+                            Some(scorers) => scorer.score_prepared_distance(&scorers[j]),
+                            None => candidates.score_with_row_id(scorer, j, column_offset + j),
+                        };
+                        *value = pair_value(score, distances);
+                    }
                 }
             }
         });
