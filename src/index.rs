@@ -4,13 +4,14 @@ use crate::cosine::prepare_in_place as prepare_cosine;
 use crate::histogram::PreparedHistogram;
 use crate::query_batch::SmallQueryPlan;
 use crate::search::{
-    select_top_k_filtered, validate_dimensions, validate_many_exclusions, QueryScorer, SearchError,
-    SearchOptions,
+    retain_best, select_top_k_filtered, sorted_matches, validate_dimensions,
+    validate_many_exclusions, QueryScorer, RankedMatch, SearchError, SearchOptions,
 };
 use crate::spearman::prepare_in_place as prepare_spearman;
 use crate::{SimilarityMatch, SimilarityMeasure};
 use ndarray::{Array1, Array2, Axis};
 use rayon::prelude::*;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 #[path = "cosine_lsh.rs"]
@@ -207,6 +208,40 @@ impl SimilarityIndex {
         self.score_with_row_id(scorer, index, index)
     }
 
+    /// Borrow contiguous prepared coordinate storage when the corpus has standard
+    /// row-major layout and cached norms (Cosine or Pearson).
+    fn contiguous_prepared_cosine<'a>(
+        &'a self,
+        scorer: &'a QueryScorer<'_>,
+    ) -> Option<(&'a crate::cosine::PreparedCosine<'a>, &'a [f64], &'a [f64], usize)> {
+        let query = scorer.prepared_cosine()?;
+        let Corpus::Coordinates {
+            candidates,
+            prepared_norms: Some(norms),
+        } = self.corpus.as_ref()
+        else {
+            return None;
+        };
+        let data = candidates.as_slice()?;
+        Some((query, data, norms.as_slice(), candidates.ncols()))
+    }
+
+    /// Fill `out` with scores for contiguous rows `start..start + out.len()` when
+    /// this index holds contiguous prepared Cosine or Pearson rows. Returns `false`
+    /// for other measures or non-contiguous layouts so callers use the generic path.
+    pub(crate) fn score_contiguous_range(
+        &self,
+        scorer: &QueryScorer<'_>,
+        start: usize,
+        out: &mut [f64],
+    ) -> bool {
+        let Some((query, data, norms, dims)) = self.contiguous_prepared_cosine(scorer) else {
+            return false;
+        };
+        query.score_prepared_contiguous(data, norms, dims, start, out);
+        true
+    }
+
     /// Score a prepared local row using its identity in a larger corpus.
     /// Streaming blocks retain global seeded streams without changing their
     /// local storage or preparing the query again. Callers validate row IDs.
@@ -233,6 +268,30 @@ impl SimilarityIndex {
         }
     }
 
+    fn score_parallel_contiguous(&self, scorer: &QueryScorer<'_>) -> Option<Vec<f64>> {
+        let (prepared, data, norms, dims) = self.contiguous_prepared_cosine(scorer)?;
+        let mut out = vec![0.0; self.len()];
+        let workers = rayon::current_num_threads().min(self.len());
+        if workers <= 1 || self.len() < 64 {
+            prepared.score_prepared_contiguous(data, norms, dims, 0, &mut out);
+        } else {
+            let chunk_rows =
+                (self.len() / workers + usize::from(self.len() % workers != 0)).max(64);
+            out.par_chunks_mut(chunk_rows)
+                .enumerate()
+                .for_each(|(chunk, slot)| {
+                    prepared.score_prepared_contiguous(
+                        data,
+                        norms,
+                        dims,
+                        chunk * chunk_rows,
+                        slot,
+                    );
+                });
+        }
+        Some(out)
+    }
+
     /// Score every corpus row in parallel, preserving original row order.
     /// Undefined scores are NaN. Dimensions must agree even for an empty corpus.
     /// A seed replays the corresponding one-shot batch scores exactly.
@@ -244,6 +303,9 @@ impl SimilarityIndex {
         let scorer = QueryScorer::new(query, self.measure, seed);
         if !scorer.valid_query {
             return vec![f64::NAN; self.len()];
+        }
+        if let Some(out) = self.score_parallel_contiguous(&scorer) {
+            return out;
         }
         (0..self.len())
             .into_par_iter()
@@ -307,9 +369,86 @@ impl SimilarityIndex {
         if !scorer.valid_query {
             return Vec::new();
         }
+        if options.selection.is_none() {
+            if let Some((prepared, data, norms, dims)) = self.contiguous_prepared_cosine(scorer) {
+                return Self::top_k_contiguous_prepared(
+                    prepared,
+                    data,
+                    norms,
+                    dims,
+                    k,
+                    parallel,
+                    options,
+                    query_exclusion,
+                );
+            }
+        }
         select_top_k_filtered(self.len(), k, parallel, options, query_exclusion, |index| {
             self.score(scorer, index)
         })
+    }
+
+    fn top_k_contiguous_prepared(
+        prepared: &crate::cosine::PreparedCosine<'_>,
+        data: &[f64],
+        norms: &[f64],
+        dims: usize,
+        k: usize,
+        parallel: bool,
+        options: SearchOptions<'_>,
+        query_exclusion: Option<usize>,
+    ) -> Vec<SimilarityMatch> {
+        const BLOCK_ROWS: usize = 64;
+        let count = norms.len();
+        let k = k.min(count);
+        if k == 0 {
+            return Vec::new();
+        }
+        let workers = if parallel {
+            rayon::current_num_threads().min(count)
+        } else {
+            1
+        };
+        let chunk = count / workers;
+        let remainder = count % workers;
+        let scan = |worker: usize| {
+            let start = worker * chunk + worker.min(remainder);
+            let end = start + chunk + usize::from(worker < remainder);
+            let mut heap = BinaryHeap::with_capacity(k.min(end - start));
+            let mut buf = [0.0_f64; BLOCK_ROWS];
+            let mut row = start;
+            while row < end {
+                let len = (end - row).min(BLOCK_ROWS);
+                prepared.score_prepared_contiguous(data, norms, dims, row, &mut buf[..len]);
+                for (offset, &score) in buf[..len].iter().enumerate() {
+                    let index = row + offset;
+                    if options.exclude_index == Some(index) || query_exclusion == Some(index) {
+                        continue;
+                    }
+                    if score.is_finite()
+                        && options.min_score.map_or(true, |minimum| score >= minimum)
+                    {
+                        retain_best(&mut heap, RankedMatch(SimilarityMatch { index, score }), k);
+                    }
+                }
+                row += len;
+            }
+            heap
+        };
+        let heap = if workers == 1 {
+            scan(0)
+        } else {
+            (0..workers)
+                .into_par_iter()
+                .map(scan)
+                .reduce(BinaryHeap::new, |mut left, right| {
+                    for candidate in right {
+                        retain_best(&mut left, candidate, k);
+                    }
+                    left
+                })
+        };
+        sorted_matches(heap)
     }
 
     /// Score a matrix of query rows, returning shape (queries, corpus rows).
@@ -374,12 +513,14 @@ impl SimilarityIndex {
                 Vec::new()
             } else {
                 let scorer = make_scorer(0);
-                if scorer.valid_query {
+                if !scorer.valid_query {
+                    vec![f64::NAN; self.len()]
+                } else if let Some(out) = self.score_parallel_contiguous(&scorer) {
+                    out
+                } else {
                     (0..self.len()).into_par_iter()
                         .map(|row| self.score_with_row_id(&scorer, row, candidate_offset + row))
                         .collect()
-                } else {
-                    vec![f64::NAN; self.len()]
                 }
             };
             return Array2::from_shape_vec(
@@ -419,6 +560,9 @@ impl SimilarityIndex {
                     let scorer = make_scorer(chunk * chunk_rows + offset);
                     if !scorer.valid_query {
                         scores.fill(f64::NAN);
+                        continue;
+                    }
+                    if self.score_contiguous_range(&scorer, 0, scores) {
                         continue;
                     }
                     for (index, score) in scores.iter_mut().enumerate() {

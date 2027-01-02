@@ -1,6 +1,6 @@
 use fast_vector_similarity::{
-    batch_similarity, cosine_similarity, top_k_similarity, CosineIndex, SimilarityMatch,
-    SimilarityMeasure,
+    batch_similarity, cosine_similarity, pearson_correlation, top_k_similarity, CosineIndex,
+    SearchOptions, SimilarityIndex, SimilarityMatch, SimilarityMeasure,
 };
 use ndarray::{s, Array1, Array2};
 use rayon::ThreadPoolBuilder;
@@ -384,4 +384,153 @@ fn empty_shapes_are_defined_and_dimensions_are_always_checked() {
         index.top_k_many(&Array2::zeros((2, 0)), 4),
         vec![Vec::<SimilarityMatch>::new(); 2]
     );
+}
+
+#[test]
+fn contiguous_batch_scan_matches_scalar_bits_across_tails_lanes_and_callers() {
+    // Exercise every 4-column block and remainder (0..3) and every 4-row lane (0..3),
+    // including invalid-norm fallback in each lane, heavy Neumaier cancellation in
+    // both main and tail coordinates, subnormals, and block-64 boundaries (> 64 rows).
+    for dims in [0, 1, 2, 3, 4, 5, 7, 15, 16, 37, 65] {
+        for rows in [1, 3, 4, 5, 9, 67] {
+            let mut candidates = Array2::from_shape_fn((rows, dims), |(r, c)| {
+                let raw = ((r * 31 + c * 17 + r * c * 3 + 5) % 97) as f64 - 48.0;
+                if c % 5 == 0 {
+                    raw * 1e-6
+                } else {
+                    raw
+                }
+            });
+            if dims >= 3 && rows >= 8 {
+                // Inject cancellation across both main-loop (0..3) and tail coordinates.
+                for r in 0..4 {
+                    candidates[(r, 0)] = if r % 2 == 0 { 1.0 } else { -1.0 };
+                    candidates[(r, 1)] = (r as f64 + 1.0) * 0.5;
+                    candidates[(r, 2)] = if r % 2 == 0 { 1.0 } else { -1.0 };
+                }
+                if dims >= 6 {
+                    candidates[(4, dims - 3)] = 1.0;
+                    candidates[(4, dims - 2)] = 1.0;
+                    candidates[(4, dims - 1)] = 1.0;
+                }
+            }
+            // Place an invalid (zero or NaN) row in every lane 0..4 when rows allow.
+            if dims > 0 && rows >= 9 {
+                candidates.row_mut(0).fill(0.0); // lane 0 of group 0
+                candidates[(5, dims - 1)] = f64::NAN; // lane 1 of group 1
+                candidates.row_mut(6).fill(-0.0); // lane 2 of group 1
+                candidates[(7, 0)] = f64::INFINITY; // lane 3 of group 1
+            }
+
+            let mut query = Array1::from_shape_fn(dims, |c| {
+                ((c * 23 + c * c * 7 + 11) % 89) as f64 - 44.0
+            });
+            if dims >= 3 {
+                query[0] = 1e16;
+                query[1] = 1.0;
+                query[2] = -1e16;
+            }
+            if dims >= 6 {
+                query[dims - 3] = 1e16;
+                query[dims - 2] = 0.25;
+                query[dims - 1] = -1e16;
+            }
+
+            let scalar: Vec<f64> = candidates
+                .rows()
+                .into_iter()
+                .map(|row| cosine_similarity(query.as_slice().unwrap(), row.as_slice().unwrap()))
+                .collect();
+            let index = CosineIndex::new(&candidates);
+            assert_score_bits(&index.scores(&query), &scalar);
+            assert_eq!(index.top_k(&query, 7), sorted_reference(&scalar, 7));
+
+            let opts = SearchOptions {
+                selection: None,
+                exclude_index: (rows > 2).then_some(2),
+                min_score: Some(-0.25),
+            };
+            let filtered_expected: Vec<SimilarityMatch> = scalar
+                .iter()
+                .enumerate()
+                .filter(|&(i, &s)| {
+                    opts.exclude_index != Some(i) && s.is_finite() && s >= -0.25
+                })
+                .map(|(index, &score)| SimilarityMatch { index, score })
+                .collect();
+            let mut filtered_sorted = filtered_expected;
+            filtered_sorted.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap()
+                    .then_with(|| a.index.cmp(&b.index))
+            });
+            filtered_sorted.truncate(5);
+            assert_eq!(
+                index.top_k_filtered(&query, 5, opts).unwrap(),
+                filtered_sorted
+            );
+        }
+    }
+
+    // Verify Pearson contiguous scan and pairwise cosine callers bit-for-bit.
+    let corpus = Array2::from_shape_fn((19, 23), |(r, c)| {
+        ((r * 13 + c * 19 + r * r + 3) % 41) as f64 - 20.0
+    });
+    let query = Array1::from_shape_fn(23, |c| ((c * 11 + 7) % 29) as f64 - 14.0);
+    let pearson_scalar: Vec<f64> = corpus
+        .rows()
+        .into_iter()
+        .map(|row| pearson_correlation(query.as_slice().unwrap(), row.as_slice().unwrap()))
+        .collect();
+    let pearson_index =
+        SimilarityIndex::new(corpus.clone(), SimilarityMeasure::PearsonCorrelation);
+    assert_score_bits(&pearson_index.scores(&query, None), &pearson_scalar);
+    assert_eq!(
+        pearson_index.top_k(&query, 6, None),
+        sorted_reference(&pearson_scalar, 6)
+    );
+
+    let cosine_index = SimilarityIndex::new(corpus.clone(), SimilarityMeasure::CosineSimilarity);
+    let pw_sim = cosine_index.pairwise_similarity(None);
+    let pw_dist = cosine_index.pairwise_distances(None);
+    let pw_cond = cosine_index.pairwise_similarity_condensed(None);
+    let pw_top = cosine_index.pairwise_top_k(4, None, None).unwrap();
+    let mut cond_pos = 0;
+    for i in 0..corpus.nrows() {
+        let mut row_scores = Vec::new();
+        for j in 0..corpus.nrows() {
+            // Pairwise scoring evaluates the upper triangle (min, max) and mirrors it.
+            let (lo, hi) = if i <= j { (i, j) } else { (j, i) };
+            let expected = cosine_similarity(
+                corpus.row(lo).as_slice().unwrap(),
+                corpus.row(hi).as_slice().unwrap(),
+            );
+            assert_eq!(pw_sim[(i, j)].to_bits(), expected.to_bits());
+            let expected_dist = if i == j {
+                0.0
+            } else {
+                (1.0 - expected).max(0.0)
+            };
+            assert_eq!(pw_dist[(i, j)].to_bits(), expected_dist.to_bits());
+            if j > i {
+                assert_eq!(pw_cond[cond_pos].to_bits(), expected.to_bits());
+                cond_pos += 1;
+            }
+            if j != i {
+                row_scores.push(SimilarityMatch {
+                    index: j,
+                    score: expected,
+                });
+            }
+        }
+        row_scores.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap()
+                .then_with(|| a.index.cmp(&b.index))
+        });
+        row_scores.truncate(4);
+        assert_eq!(pw_top[i], row_scores);
+    }
 }
